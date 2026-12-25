@@ -1,0 +1,276 @@
+/// <reference types="node" />
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  DEFAULT_SYNCED_SETTINGS,
+  syncedSettingsSchema,
+  type HealthSummary,
+  type PttTurnRecord,
+  type RingDeviceInfo,
+  type SyncedSettings,
+} from "../shared/contracts";
+
+interface HeartRateSample {
+  timestamp: number;
+  bpm: number;
+}
+
+interface Spo2Sample {
+  timestamp: number;
+  percent: number;
+}
+
+interface StepDay {
+  date: string;
+  steps: number;
+  distanceMeters?: number;
+  calories?: number;
+}
+
+interface SleepDay {
+  date: string;
+  totalMinutes: number;
+  deepMinutes?: number;
+  lightMinutes?: number;
+  remMinutes?: number;
+  awakeMinutes?: number;
+  segments?: Array<{
+    start: number;
+    end: number;
+    stage: "awake" | "light" | "deep" | "rem" | "unknown";
+  }>;
+}
+
+interface PersistedState {
+  orchestratorAgentId: string | null;
+  orchestratorWorkspaceId: string | null;
+  orchestratorLastActiveAt: number;
+  device: RingDeviceInfo | null;
+  lastSyncedAt: number | null;
+  syncedSettings: SyncedSettings;
+  heartRate: HeartRateSample[];
+  spo2: Spo2Sample[];
+  steps: StepDay[];
+  sleep: SleepDay[];
+  recentTurns: PttTurnRecord[];
+}
+
+const MAX_SAMPLES = 2000;
+const MAX_DAYS = 90;
+const MAX_TURNS = 40;
+
+function paseoHome(): string {
+  const configured = process.env.PASEO_HOME?.trim();
+  return configured ? path.resolve(configured) : path.join(os.homedir(), ".paseo");
+}
+
+function stateFilePath(): string {
+  return path.join(paseoHome(), "plugin-data", "ringly", "state.json");
+}
+
+function emptyState(): PersistedState {
+  return {
+    orchestratorAgentId: null,
+    orchestratorWorkspaceId: null,
+    orchestratorLastActiveAt: 0,
+    device: null,
+    lastSyncedAt: null,
+    syncedSettings: { ...DEFAULT_SYNCED_SETTINGS },
+    heartRate: [],
+    spo2: [],
+    steps: [],
+    sleep: [],
+    recentTurns: [],
+  };
+}
+
+let cached: PersistedState | null = null;
+
+function loadState(): PersistedState {
+  if (cached) return cached;
+  const file = stateFilePath();
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<PersistedState>;
+    const normalizedSettings = syncedSettingsSchema.parse(parsed.syncedSettings ?? {});
+    if (normalizedSettings.geminiModel === "gemini-helium") {
+      normalizedSettings.geminiModel = "gemini-4-helium";
+    }
+    cached = {
+      ...emptyState(),
+      ...parsed,
+      syncedSettings: normalizedSettings,
+      recentTurns: [],
+    };
+  } catch {
+    cached = emptyState();
+  }
+  return cached;
+}
+
+function saveState(state: PersistedState): void {
+  cached = state;
+  const file = stateFilePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+  fs.renameSync(tmp, file);
+}
+
+function mergeByTimestamp<T extends { timestamp: number }>(existing: T[], incoming: T[]): T[] {
+  const byTs = new Map<number, T>();
+  for (const item of existing) byTs.set(item.timestamp, item);
+  for (const item of incoming) byTs.set(item.timestamp, item);
+  return Array.from(byTs.values())
+    .sort((a, b) => a.timestamp - b.timestamp)
+    .slice(-MAX_SAMPLES);
+}
+
+function mergeByDate<T extends { date: string }>(existing: T[], incoming: T[]): T[] {
+  const byDate = new Map<string, T>();
+  for (const item of existing) byDate.set(item.date, item);
+  for (const item of incoming) byDate.set(item.date, item);
+  return Array.from(byDate.values())
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .slice(-MAX_DAYS);
+}
+
+export function getSavedOrchestratorAgentId(): string | null {
+  return loadState().orchestratorAgentId;
+}
+
+export function setSavedOrchestratorAgentId(agentId: string | null): void {
+  const state = loadState();
+  state.orchestratorAgentId = agentId;
+  saveState(state);
+}
+
+export function getSavedOrchestratorWorkspaceId(): string | null {
+  return loadState().orchestratorWorkspaceId;
+}
+
+export function setSavedOrchestratorSession(agentId: string | null, workspaceId: string | null): void {
+  const state = loadState();
+  state.orchestratorAgentId = agentId;
+  state.orchestratorWorkspaceId = workspaceId;
+  state.orchestratorLastActiveAt = agentId ? Date.now() : 0;
+  saveState(state);
+}
+
+export function getOrchestratorLastActiveAt(): number {
+  return loadState().orchestratorLastActiveAt || 0;
+}
+
+export function touchOrchestratorActivity(agentId?: string): void {
+  const state = loadState();
+  if (agentId && state.orchestratorAgentId && state.orchestratorAgentId !== agentId) return;
+  if (!state.orchestratorAgentId && agentId) {
+    state.orchestratorAgentId = agentId;
+  }
+  state.orchestratorLastActiveAt = Date.now();
+  saveState(state);
+}
+
+export function appendTurnRecord(_turn: PttTurnRecord): void {
+  // Intentionally do not store conversation history per user request.
+}
+
+export function getRecentTurns(_limit = 20): PttTurnRecord[] {
+  return [];
+}
+
+export function getSyncedSettings(): SyncedSettings {
+  return { ...loadState().syncedSettings };
+}
+
+export function updateSyncedSettings(
+  patch: Partial<SyncedSettings>,
+  updatedAt?: number,
+  _force = false,
+): SyncedSettings {
+  const state = loadState();
+  const current = state.syncedSettings;
+  const normalizedPatch = { ...patch };
+  if (normalizedPatch.geminiModel === "gemini-helium") {
+    normalizedPatch.geminiModel = "gemini-4-helium";
+  }
+  // Never drop live 2-way edits on phone/Mac wall-clock skew; MyRing pushes full state on reconnect.
+  const nextTs = Math.max(Date.now(), updatedAt ?? 0, current.updatedAt + 1);
+  const merged = syncedSettingsSchema.parse({
+    ...current,
+    ...normalizedPatch,
+    updatedAt: nextTs,
+  });
+  state.syncedSettings = merged;
+  saveState(state);
+  return { ...merged };
+}
+
+export function syncHealthBatch(input: {
+  device?: RingDeviceInfo;
+  heartRate?: HeartRateSample[];
+  spo2?: Spo2Sample[];
+  steps?: StepDay[];
+  sleep?: SleepDay[];
+}): {
+  syncedAt: number;
+  counts: { heartRate: number; spo2: number; steps: number; sleep: number };
+} {
+  const state = loadState();
+  const now = Date.now();
+  if (input.device) {
+    state.device = {
+      ...(state.device ?? {}),
+      ...input.device,
+      lastSeenAt: input.device.lastSeenAt ?? now,
+    };
+  }
+  if (input.heartRate?.length) {
+    state.heartRate = mergeByTimestamp(state.heartRate, input.heartRate);
+  }
+  if (input.spo2?.length) {
+    state.spo2 = mergeByTimestamp(state.spo2, input.spo2);
+  }
+  if (input.steps?.length) {
+    state.steps = mergeByDate(state.steps, input.steps);
+  }
+  if (input.sleep?.length) {
+    state.sleep = mergeByDate(state.sleep, input.sleep);
+  }
+  state.lastSyncedAt = now;
+  saveState(state);
+
+  return {
+    syncedAt: now,
+    counts: {
+      heartRate: input.heartRate?.length ?? 0,
+      spo2: input.spo2?.length ?? 0,
+      steps: input.steps?.length ?? 0,
+      sleep: input.sleep?.length ?? 0,
+    },
+  };
+}
+
+export function getHealthSummary(days = 7): HealthSummary {
+  const state = loadState();
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const latestHeartRate = state.heartRate.length ? state.heartRate[state.heartRate.length - 1]! : null;
+  const latestSpo2 = state.spo2.length ? state.spo2[state.spo2.length - 1]! : null;
+  const todaySteps =
+    state.steps.find((item) => item.date === todayKey) ??
+    (state.steps.length ? state.steps[state.steps.length - 1]! : null);
+  const latestSleep = state.sleep.length ? state.sleep[state.sleep.length - 1]! : null;
+
+  return {
+    device: state.device,
+    lastSyncedAt: state.lastSyncedAt,
+    latestHeartRate,
+    latestSpo2,
+    todaySteps,
+    latestSleep,
+    recentHeartRate: state.heartRate.slice(-120),
+    recentSpo2: state.spo2.slice(-120),
+    dailySteps: state.steps.slice(-days),
+    dailySleep: state.sleep.slice(-days),
+  };
+}

@@ -1,0 +1,674 @@
+/// <reference types="node" />
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { PaseoApi, PaseoAgentHandle } from "@getpaseo/client";
+import { execCommand } from "@getpaseo/plugin/server";
+import type { PaseoAccountOption, PaseoProjectOption, RinglyConfig } from "../shared/contracts";
+import { readDaemonConfig } from "./speech";
+import {
+  getOrchestratorLastActiveAt,
+  getSavedOrchestratorAgentId,
+  getSavedOrchestratorWorkspaceId,
+  getSyncedSettings,
+  setSavedOrchestratorSession,
+  touchOrchestratorActivity,
+} from "./store";
+
+export const RINGLY_ROLE_LABEL = "ringly.role";
+export const RINGLY_ROLE_ORCHESTRATOR = "orchestrator";
+const AGY_ACCOUNT_META_KEY = "antigravitly.agyAccountId";
+const WEB_ACCOUNT_META_KEY = "antigravitly.webAccountId";
+
+function paseoHome(): string {
+  const configured = process.env.PASEO_HOME?.trim();
+  return configured ? path.resolve(configured) : path.join(os.homedir(), ".paseo");
+}
+
+const SIGNED_IN_EMAIL_RE = /Signed in as\s+([^\s(]+@[^\s)]+)/i;
+
+function displayHarnessName(provider: string): string {
+  return provider.trim().toLowerCase() === "antigravitly" ? "gemini" : provider.trim();
+}
+
+function formatDisplayProviderSpec(spec: string): string {
+  const trimmed = spec.trim();
+  if (!trimmed) return trimmed;
+  const slash = trimmed.indexOf("/");
+  if (slash < 0) return displayHarnessName(trimmed);
+  return `${displayHarnessName(trimmed.slice(0, slash))}${trimmed.slice(slash)}`;
+}
+
+async function detectHostSignedInEmail(): Promise<string | null> {
+  // 1. Check Gemini CLI standard google_accounts.json if present (read-only, no tokens).
+  try {
+    const geminiAccounts = path.join(os.homedir(), ".gemini", "google_accounts.json");
+    if (fs.existsSync(geminiAccounts)) {
+      const parsed = JSON.parse(fs.readFileSync(geminiAccounts, "utf8")) as { active?: string };
+      const email = parsed.active?.trim().toLowerCase();
+      if (email && email.includes("@")) return email;
+    }
+  } catch {
+    // Ignore missing/unreadable file.
+  }
+
+  // 2. Check read-only `agy login status` if Antigravity CLI is installed on the host.
+  const candidates = [path.join(os.homedir(), ".local", "bin", "agy"), "agy"];
+  for (const bin of candidates) {
+    try {
+      const res = await execCommand(bin, ["login", "status"], { timeout: 2500 });
+      const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
+      const m = SIGNED_IN_EMAIL_RE.exec(combined);
+      if (m?.[1]) return m[1].trim().toLowerCase();
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null;
+}
+
+/**
+ * Lists Paseo Google accounts (emails only, never touches tokens).
+ * Uses Antigravitly multi-account metadata when present, and falls back to the
+ * host's signed-in Antigravity/Gemini email for users without Antigravitly.
+ */
+export async function listPaseoAccounts(): Promise<PaseoAccountOption[]> {
+  const root = path.join(paseoHome(), "plugin-data", "antigravitly");
+  const accountsDir = path.join(root, "accounts");
+  const out: PaseoAccountOption[] = [];
+
+  if (fs.existsSync(accountsDir)) {
+    let defaultWebId = "";
+    let activeAgyId = "";
+    try {
+      const rawSettings = JSON.parse(fs.readFileSync(path.join(root, "settings.json"), "utf8")) as {
+        defaultAccountId?: string;
+        activeAgyAccountId?: string;
+      };
+      defaultWebId = rawSettings.defaultAccountId?.trim() ?? "";
+      activeAgyId = rawSettings.activeAgyAccountId?.trim() ?? "";
+    } catch {
+      // Ignore missing settings.json.
+    }
+
+    try {
+      for (const entry of fs.readdirSync(accountsDir)) {
+        const file = path.join(accountsDir, entry, "account.json");
+        if (!fs.existsSync(file)) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as {
+            id?: string;
+            label?: string;
+            email?: string;
+          };
+          const id = (parsed.id ?? entry).trim();
+          if (!id) continue;
+          const email = parsed.email?.trim() || undefined;
+          const label = email || (parsed.label ?? id).trim();
+          out.push({
+            id,
+            label,
+            email,
+            isDefaultAgy: id === activeAgyId,
+            isDefaultWeb: id === defaultWebId,
+          });
+        } catch {
+          // Ignore malformed entry.
+        }
+      }
+    } catch {
+      // Fall through to host email fallback.
+    }
+  }
+
+  if (out.length > 0) {
+    return out.sort((a, b) => (a.email ?? a.label).localeCompare(b.email ?? b.label));
+  }
+
+  // Fallback for users who do not use Antigravitly: show the host's signed-in email if available.
+  const hostEmail = await detectHostSignedInEmail();
+  if (hostEmail) {
+    return [
+      {
+        id: "host-default",
+        label: hostEmail,
+        email: hostEmail,
+        isDefaultAgy: true,
+        isDefaultWeb: true,
+      },
+    ];
+  }
+  return [];
+}
+
+function accountMetadataKeyForProvider(providerSpec: string): string | null {
+  const root = providerSpec.trim().split("/")[0]?.toLowerCase() ?? "";
+  if (root === "antigravity") return AGY_ACCOUNT_META_KEY;
+  if (root === "antigravitly" || root === "gemini") return WEB_ACCOUNT_META_KEY;
+  return null;
+}
+
+const BASE_VOICE_PROMPT = [
+  "You are Ringly, a concise hands-free voice orchestrator for Paseo controlled from the user's smart ring.",
+  "Your reply will be read aloud into the user's earbuds immediately.",
+  "Rules:",
+  "- Use Paseo's native orchestration tools (list_hosts, list_agents, get_agent_activity, send_agent_prompt, create_agent, list_workspaces) and ringly_get_health whenever asked about agents, tasks, or ring health metrics.",
+  "- Reply in 1 to 2 crisp, natural spoken sentences (under 35 words) unless asked for more detail. Plain speech only: NO markdown, NO code fences, NO bullet lists, NO file paths unless essential.",
+  "- Match the language the user spoke (Italian or English).",
+  "- State concrete agent names, status, and outcomes — never guess.",
+].join("\n");
+
+export async function resolveOrchestratorProvider(paseo: PaseoApi, config: RinglyConfig): Promise<string> {
+  const configured = config.orchestratorProvider.trim();
+  if (configured && configured !== "auto") return configured;
+
+  // Prefer Paseo's own Voice Mode LLM setting if configured.
+  const daemonCfg = readDaemonConfig();
+  const llm = daemonCfg.features?.voiceMode?.llm;
+  if (llm && typeof llm.provider === "string" && llm.provider.trim()) {
+    const p = llm.provider.trim();
+    const m = typeof llm.model === "string" && llm.model.trim() ? llm.model.trim() : "";
+    return m && !p.includes("/") ? `${p}/${m}` : p;
+  }
+
+  // Prefer a provider that has a recent healthy agent (guarantees active login).
+  try {
+    const recent = await paseo.agents.list({ page: { limit: 15 } });
+    const healthy = recent.entries.find(
+      (e) =>
+        !e.agent.archivedAt &&
+        e.agent.status !== "error" &&
+        e.agent.labels?.[RINGLY_ROLE_LABEL] !== RINGLY_ROLE_ORCHESTRATOR,
+    );
+    if (healthy) {
+      const p = healthy.agent.provider;
+      const m = healthy.agent.model;
+      return m ? `${p}/${m}` : p;
+    }
+  } catch {
+    // Fall through to provider catalog check.
+  }
+
+  // Pick fastest available installed provider.
+  try {
+    const available = await paseo.providers.listAvailable();
+    const enabled = new Set(
+      available.providers
+        .filter((p) => p.available)
+        .map((p) => p.provider),
+    );
+    if (enabled.has("antigravity")) return "antigravity";
+    if (enabled.has("antigravitly")) return "antigravitly";
+    if (enabled.has("codex")) return "codex";
+    if (enabled.has("claude")) return "claude/haiku";
+    if (enabled.has("opencode")) return "opencode";
+    if (enabled.has("pi")) return "pi";
+    const first = Array.from(enabled)[0];
+    if (first) return first;
+  } catch {
+    // Fall through to safe default.
+  }
+  return "antigravity";
+}
+
+async function resolveLiveHandle(paseo: PaseoApi, agentId: string): Promise<PaseoAgentHandle | null> {
+  if (!agentId.trim()) return null;
+  try {
+    const handle = paseo.agents.ref(agentId.trim());
+    const result = await handle.refresh();
+    if (!result?.agent || result.agent.archivedAt || result.agent.status === "error") return null;
+    return handle;
+  } catch {
+    return null;
+  }
+}
+
+export interface ProviderModelEntry {
+  id: string;
+  label: string;
+  provider: string;
+  thinkingOptions?: Array<{ id: string; label: string }>;
+  defaultThinkingOptionId?: string;
+}
+
+export async function listAvailableProjects(paseo: PaseoApi): Promise<PaseoProjectOption[]> {
+  const out: PaseoProjectOption[] = [];
+  const seen = new Set<string>();
+  const add = (p: PaseoProjectOption) => {
+    const cleanPath = p.path.trim() || "/";
+    if (seen.has(cleanPath)) return;
+    seen.add(cleanPath);
+    out.push({ id: p.id, name: p.name.trim() || cleanPath, path: cleanPath });
+  };
+
+  try {
+    const res = await paseo.projects.list();
+    for (const p of res.projects ?? []) {
+      const rootPath = p.projectRootPath?.trim();
+      if (!rootPath) continue;
+      const name = p.projectCustomName?.trim() || p.projectDisplayName?.trim() || rootPath;
+      add({ id: p.projectId, name, path: rootPath });
+    }
+  } catch {
+    // Fall back to root entry below.
+  }
+
+  // Always guarantee "/" exists as the default option at the top.
+  if (!seen.has("/")) {
+    out.unshift({ id: "root", name: "/", path: "/" });
+  } else {
+    const idx = out.findIndex((p) => p.path === "/");
+    if (idx > 0) {
+      const [rootItem] = out.splice(idx, 1);
+      if (rootItem) out.unshift(rootItem);
+    }
+  }
+  return out;
+}
+
+export async function listAvailableModels(
+  paseo: PaseoApi,
+  config: RinglyConfig,
+): Promise<{
+  defaultProvider: string;
+  models: ProviderModelEntry[];
+  accounts: PaseoAccountOption[];
+  projects: PaseoProjectOption[];
+}> {
+  const defaultProvider = await resolveOrchestratorProvider(paseo, config);
+  const seen = new Set<string>();
+  const models: ProviderModelEntry[] = [];
+
+  const pushModel = (entry: ProviderModelEntry) => {
+    const key = entry.id.trim();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    models.push({ ...entry, id: key });
+  };
+
+  pushModel({
+    id: "auto",
+    label: `Auto (${formatDisplayProviderSpec(defaultProvider)})`,
+    provider: "auto",
+    thinkingOptions: [
+      { id: "auto", label: "Auto" },
+      { id: "low", label: "Low" },
+      { id: "medium", label: "Medium" },
+      { id: "high", label: "High" },
+      { id: "xhigh", label: "Extra High" },
+    ],
+    defaultThinkingOptionId: "auto",
+  });
+
+  try {
+    const avail = await paseo.providers.listAvailable();
+    const enabled = avail.providers.filter((p) => p.available).map((p) => p.provider);
+    await Promise.all(
+      enabled.map(async (prov) => {
+        const displayProv = displayHarnessName(prov);
+        try {
+          const res = await Promise.race([
+            paseo.providers.listModels(prov),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+          ]);
+          const list =
+            (
+              res as {
+                models?: Array<{
+                  id?: string;
+                  label?: string;
+                  name?: string;
+                  thinkingOptions?: Array<{ id?: string; label?: string }>;
+                  defaultThinkingOptionId?: string;
+                }>;
+              } | null
+            )?.models ?? [];
+          for (const m of list.slice(0, 14)) {
+            if (!m?.id) continue;
+            const fullId = m.id.includes("/") ? m.id : `${prov}/${m.id}`;
+            const label = m.label || m.name || fullId;
+            const thinkingOptions = (m.thinkingOptions ?? [])
+              .filter((t): t is { id: string; label?: string } => typeof t?.id === "string" && t.id.length > 0)
+              .map((t) => ({ id: t.id, label: t.label || t.id }));
+            pushModel({
+              id: fullId,
+              label: `${displayProv}: ${label}`,
+              provider: displayProv,
+              thinkingOptions: thinkingOptions.length ? thinkingOptions : undefined,
+              defaultThinkingOptionId: m.defaultThinkingOptionId,
+            });
+          }
+          if (list.length === 0) {
+            pushModel({ id: prov, label: `${displayProv} (default)`, provider: displayProv });
+          }
+        } catch {
+          pushModel({ id: prov, label: `${displayProv} (default)`, provider: displayProv });
+        }
+      }),
+    );
+  } catch {
+    // Keep default options.
+  }
+
+  // Ensure resolved default model inherits its real thinking options onto the "auto" row.
+  const defaultEntry = models.find((m) => m.id === defaultProvider);
+  if (defaultEntry?.thinkingOptions?.length && models[0]?.id === "auto") {
+    models[0].thinkingOptions = defaultEntry.thinkingOptions;
+    models[0].defaultThinkingOptionId = defaultEntry.defaultThinkingOptionId;
+  }
+
+  const [accounts, projects] = await Promise.all([listPaseoAccounts(), listAvailableProjects(paseo)]);
+  return { defaultProvider, models, accounts, projects };
+}
+
+function matchesProviderSpec(agent: { provider?: string; model?: string | null }, spec: string): boolean {
+  const trimmed = spec.trim();
+  if (!trimmed || trimmed === "auto") return true;
+  const [reqProv, ...rest] = trimmed.split("/");
+  const reqModel = rest.join("/");
+  if (agent.provider !== reqProv) return false;
+  if (!reqModel) return true;
+  return agent.model === reqModel;
+}
+
+function matchesAccountSpec(
+  agent: { provider?: string; metadata?: Record<string, unknown> },
+  accountId: string,
+): boolean {
+  if (!accountId) return true;
+  const metaKey = accountMetadataKeyForProvider(agent.provider ?? "");
+  if (!metaKey) return true;
+  const cur = typeof agent.metadata?.[metaKey] === "string" ? (agent.metadata[metaKey] as string).trim() : "";
+  return cur === accountId;
+}
+
+function normalizeThinkingLevel(raw?: string): string | undefined {
+  const trimmed = raw?.trim().toLowerCase() ?? "";
+  if (!trimmed || trimmed === "auto" || trimmed === "default") return undefined;
+  return trimmed;
+}
+
+async function syncThinkingOnHandle(handle: PaseoAgentHandle, thinkingOptionId?: string): Promise<void> {
+  if (!thinkingOptionId) return;
+  try {
+    const snap = await handle.refresh().catch(() => null);
+    if (snap?.agent?.thinkingOptionId === thinkingOptionId) return;
+    await handle.setOptions({ thinkingOptionId });
+  } catch {
+    // Provider may not support live thinkingOptionId switch; keep going cleanly.
+  }
+}
+
+function matchesProjectPath(agent: { cwd?: string | null }, targetPath: string): boolean {
+  const wanted = targetPath.trim() || "/";
+  const actual = (agent.cwd ?? "").trim() || "/";
+  return actual === wanted;
+}
+
+export async function archiveIdleOrchestratorIfExpired(paseo: PaseoApi): Promise<boolean> {
+  const synced = getSyncedSettings();
+  const timeoutMin = synced.paseoAutoArchiveMin ?? 0;
+  if (timeoutMin <= 0) return false;
+
+  const agentId = getSavedOrchestratorAgentId();
+  const workspaceId = getSavedOrchestratorWorkspaceId();
+  const lastActive = getOrchestratorLastActiveAt();
+  if (!agentId || lastActive <= 0) return false;
+
+  const elapsedMs = Date.now() - lastActive;
+  if (elapsedMs < timeoutMin * 60_000) return false;
+
+  // Check if agent is still mid-turn or already archived.
+  try {
+    const snap = await paseo.agents.ref(agentId).refresh().catch(() => null);
+    if (!snap?.agent || snap.agent.archivedAt) {
+      setSavedOrchestratorSession(null, null);
+      return false;
+    }
+    if (snap.agent.status === "running") {
+      // Still active — defer archiving until idle.
+      return false;
+    }
+  } catch {
+    setSavedOrchestratorSession(null, null);
+    return false;
+  }
+
+  const action = synced.paseoAutoArchiveAction === "delete" ? "delete" : "archive";
+  let handled = false;
+
+  if (action === "delete") {
+    // Hard-delete the agent via Paseo CLI, then archive its workspace shell if one was created.
+    try {
+      const cliArgs = process.env.PASEO_HOME?.trim()
+        ? ["--home", process.env.PASEO_HOME.trim(), "agent", "delete", agentId]
+        : ["agent", "delete", agentId];
+      await execCommand("paseo", cliArgs, { timeout: 15_000 });
+      handled = true;
+    } catch {
+      // Fall back to archive below if CLI is unavailable.
+    }
+    if (workspaceId) {
+      try {
+        await paseo.workspaces.archive(workspaceId, { force: true });
+      } catch {
+        // Ignore already-removed workspace.
+      }
+    }
+  }
+
+  if (!handled && workspaceId) {
+    try {
+      await paseo.workspaces.archive(workspaceId, { force: true });
+      handled = true;
+    } catch {
+      // Fall through to direct agent archive.
+    }
+  }
+  if (!handled) {
+    try {
+      await paseo.agents.ref(agentId).archive();
+      handled = true;
+    } catch {
+      // Ignore already-archived agent.
+    }
+  }
+  setSavedOrchestratorSession(null, null);
+  return handled;
+}
+
+export async function ensureOrchestratorAgent(
+  paseo: PaseoApi,
+  config: RinglyConfig,
+  targetAgentId?: string,
+  modelOverride?: string,
+  thinkingOverride?: string,
+  accountOverride?: string,
+): Promise<PaseoAgentHandle> {
+  const synced = getSyncedSettings();
+  const wantedModel = modelOverride?.trim() && modelOverride.trim() !== "auto" ? modelOverride.trim() : "";
+  const rawAcc = accountOverride?.trim() ?? "";
+  const wantedAccount = rawAcc && rawAcc !== "auto" && rawAcc !== "host-default" ? rawAcc : "";
+  const wantedProjectPath = synced.paseoProjectPath?.trim() || "/";
+  const wantedThinking =
+    normalizeThinkingLevel(thinkingOverride) ?? normalizeThinkingLevel(config.orchestratorThinkingLevel);
+
+  // If the previous Ringly session expired past the countdown before this turn, archive it first
+  // so this turn always opens a brand-new "Ringly" workspace + session rather than reusing it.
+  await archiveIdleOrchestratorIfExpired(paseo).catch(() => false);
+
+  // 1. Explicit per-turn override.
+  if (targetAgentId?.trim()) {
+    const explicit = await resolveLiveHandle(paseo, targetAgentId);
+    if (explicit) {
+      await syncThinkingOnHandle(explicit, wantedThinking);
+      touchOrchestratorActivity(explicit.id);
+      return explicit;
+    }
+  }
+
+  // 2. Settings pinned agent (when no per-turn model or account override).
+  if (!wantedModel && !wantedAccount && config.orchestratorAgentId.trim()) {
+    const pinned = await resolveLiveHandle(paseo, config.orchestratorAgentId);
+    if (pinned) {
+      await syncThinkingOnHandle(pinned, wantedThinking);
+      touchOrchestratorActivity(pinned.id);
+      return pinned;
+    }
+  }
+
+  // 3. Previously active Ringly orchestrator agent (reuse only if still unarchived & matching project/model/account).
+  const savedId = getSavedOrchestratorAgentId();
+  if (savedId) {
+    const saved = await resolveLiveHandle(paseo, savedId);
+    if (saved) {
+      const snap = await saved.refresh().catch(() => null);
+      if (
+        snap?.agent &&
+        snap.agent.title === "Ringly" &&
+        matchesProjectPath(snap.agent, wantedProjectPath) &&
+        (!wantedModel || matchesProviderSpec(snap.agent, wantedModel)) &&
+        matchesAccountSpec(snap.agent, wantedAccount)
+      ) {
+        await syncThinkingOnHandle(saved, wantedThinking);
+        touchOrchestratorActivity(saved.id);
+        return saved;
+      }
+    } else {
+      // Was manually archived or deleted — never unarchive; clear saved session so a new one opens.
+      setSavedOrchestratorSession(null, null);
+    }
+  }
+
+  // 4. Create a fresh workspace named "Ringly" inside the selected project (default "/") and a session named "Ringly".
+  const provider = wantedModel || (await resolveOrchestratorProvider(paseo, config));
+  const effectiveThinking = wantedThinking ?? (provider.startsWith("antigravity") ? "low" : undefined);
+  const systemPrompt = config.systemPromptExtra.trim()
+    ? `${BASE_VOICE_PROMPT}\n\nAdditional user instructions:\n${config.systemPromptExtra.trim()}`
+    : BASE_VOICE_PROMPT;
+
+  const metaKey = wantedAccount ? accountMetadataKeyForProvider(provider) : null;
+  const agentMetadata = metaKey ? { [metaKey]: wantedAccount } : undefined;
+
+  let projectId: string | undefined;
+  try {
+    const projects = await paseo.projects.list();
+    const match = (projects.projects ?? []).find((p) => p.projectRootPath?.trim() === wantedProjectPath);
+    if (match?.projectId) projectId = match.projectId;
+  } catch {
+    // Proceed with directory path directly.
+  }
+
+  try {
+    const ws = await paseo.workspaces.create({
+      title: "Ringly",
+      source: {
+        kind: "directory",
+        path: wantedProjectPath,
+        ...(projectId ? { projectId } : {}),
+      },
+      metadata: {
+        [RINGLY_ROLE_LABEL]: RINGLY_ROLE_ORCHESTRATOR,
+      },
+    });
+    const created = await ws.agents.create({
+      title: "Ringly",
+      config: {
+        provider,
+        thinkingOptionId: effectiveThinking,
+        systemPrompt,
+      },
+      labels: {
+        [RINGLY_ROLE_LABEL]: RINGLY_ROLE_ORCHESTRATOR,
+      },
+      ...(agentMetadata ? { metadata: agentMetadata } : {}),
+    });
+    setSavedOrchestratorSession(created.id, ws.id);
+    return created;
+  } catch {
+    // Fallback to direct agent create if workspace creation fails on older daemon.
+    const created = await paseo.agents.create({
+      cwd: wantedProjectPath,
+      title: "Ringly",
+      config: {
+        provider,
+        thinkingOptionId: effectiveThinking,
+        systemPrompt,
+      },
+      labels: {
+        [RINGLY_ROLE_LABEL]: RINGLY_ROLE_ORCHESTRATOR,
+      },
+      ...(agentMetadata ? { metadata: agentMetadata } : {}),
+    });
+    setSavedOrchestratorSession(created.id, null);
+    return created;
+  }
+}
+
+function extractAssistantTextFromTimeline(items: unknown[]): string {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i] as Record<string, unknown> | undefined;
+    if (!item) continue;
+    if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
+      return item.text.trim();
+    }
+    const content = item.content;
+    if (typeof content === "string" && content.trim() && item.role === "assistant") {
+      return content.trim();
+    }
+  }
+  return "";
+}
+
+export async function runOrchestratorTurn(params: {
+  paseo: PaseoApi;
+  config: RinglyConfig;
+  prompt: string;
+  targetAgentId?: string;
+  modelOverride?: string;
+  thinkingOverride?: string;
+  accountOverride?: string;
+}): Promise<{ agentId: string; replyText: string }> {
+  const handle = await ensureOrchestratorAgent(
+    params.paseo,
+    params.config,
+    params.targetAgentId,
+    params.modelOverride,
+    params.thinkingOverride,
+    params.accountOverride,
+  );
+  const res = await handle.run(params.prompt, { timeoutMs: 90_000 });
+  touchOrchestratorActivity(handle.id);
+
+  if (res.status === "error") {
+    throw new Error(res.error ?? "Orchestrator agent failed.");
+  }
+  if (res.status === "permission") {
+    return {
+      agentId: handle.id,
+      replyText: "An agent is waiting for your permission approval in Paseo.",
+    };
+  }
+  if (res.status === "timeout") {
+    return {
+      agentId: handle.id,
+      replyText: "The orchestrator is still working on that. Check Paseo or ask again in a moment.",
+    };
+  }
+
+  let reply = res.lastMessage?.trim() ?? "";
+  if (!reply) {
+    try {
+      const timeline = await handle.timeline.refetch({ direction: "tail", limit: 10, wholeTurns: true });
+      const items = (timeline as { entries?: Array<{ item?: unknown }> }).entries?.map((e) => e.item) ?? [];
+      reply = extractAssistantTextFromTimeline(items);
+    } catch {
+      // Fall back below.
+    }
+  }
+
+  return {
+    agentId: handle.id,
+    replyText: reply || "Done.",
+  };
+}

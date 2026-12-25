@@ -1,0 +1,14 @@
+{
+  "id": "ringly",
+  "name": "Ringly",
+  "description": "Hands-free smart ring voice orchestration, live 2-way MyRing companion sync, and chronological ring health telemetry for Paseo.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/hero.png",
+    "assets/platforms.png",
+    "assets/health-charts.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.22.4"
+  }
+}

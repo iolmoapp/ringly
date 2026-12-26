@@ -33,6 +33,15 @@ data class VitalSummaryRecord(
     val manual: Boolean = false,
 )
 
+/** Daily (or latest day's) Heart Rate Min / Avg / Max summary across all readings of that day. */
+data class DayHrSummary(
+    val dayKey: String,
+    val count: Int,
+    val min: Int,
+    val avg: Int,
+    val max: Int,
+)
+
 /** Unified chronological vitals record pairing Heart Rate (Min/Avg/Max) + Blood Oxygen in one entry. */
 data class CombinedVitalRecord(
     val timestampMs: Long,
@@ -137,6 +146,48 @@ class HealthRepository(context: Context) {
         }
         trimMap(spo2s, 500)
         save()
+    }
+
+    /**
+     * Ingests a 5-minute flash bucket record (0x0024, e.g. :x4:59 / :x9:59).
+     * If a recent manual session within the same 5-minute window captured SpO2 without live HR,
+     * backfills the flash HR directly into that manual record without creating a duplicate row.
+     * If a recent manual session already captured live HR Min/Avg/Max, skips duplicating the echo.
+     */
+    @Synchronized
+    fun ingestFlashHealthEntry(timestampMs: Long, heartRate: Int, spo2: Int): Boolean {
+        val validHr = heartRate in 30..240
+        val validSpo2 = spo2 in 50..100
+        if (!validHr && !validSpo2) return false
+        val ts = if (timestampMs > 0L) timestampMs else System.currentTimeMillis()
+
+        val backfillTargetTs = findManualBackfillTargetTs(
+            flashTsMs = ts,
+            manualSpo2Timestamps = spo2s.values.filter { it.manual }.map { it.timestampMs },
+            existingHrTimestamps = heartRates.keys.toList(),
+        )
+        if (backfillTargetTs != null && validHr) {
+            heartRates[backfillTargetTs] = HeartRatePoint(
+                timestampMs = backfillTargetTs,
+                bpm = heartRate,
+                minBpm = heartRate,
+                maxBpm = heartRate,
+                manual = true,
+            )
+            trimMap(heartRates, 500)
+            save()
+            return true
+        }
+
+        // Skip duplicating a 5-minute flash bucket echo if we already have a complete manual session for it.
+        val hasCompleteManualInBucket = heartRates.values.any {
+            it.manual && ts >= it.timestampMs - 30_000L && ts - it.timestampMs <= 5 * 60_000L
+        }
+        if (hasCompleteManualInBucket) return false
+
+        if (validHr) addHeartRate(ts, heartRate)
+        if (validSpo2) addSpo2(ts, spo2)
+        return false
     }
 
     /** Replaces an in-progress unified measurement session record (HR + SpO2) at one shared timestamp. */
@@ -562,6 +613,46 @@ class HealthRepository(context: Context) {
     }
 
     companion object {
+        /**
+         * Finds a recent manual SpO2-only session within the same 5-minute SR116 flash bucket
+         * (e.g., manual at 11:12 -> flash bucket at 11:14:59) so flash HR can backfill it cleanly.
+         */
+        fun findManualBackfillTargetTs(
+            flashTsMs: Long,
+            manualSpo2Timestamps: List<Long>,
+            existingHrTimestamps: List<Long>,
+        ): Long? {
+            return manualSpo2Timestamps
+                .filter { manualTs ->
+                    val delta = flashTsMs - manualTs
+                    delta in -60_000L..(5 * 60_000L + 15_000L) &&
+                        existingHrTimestamps.none { kotlin.math.abs(it - manualTs) <= 120_000L }
+                }
+                .maxOrNull()
+        }
+
+        /**
+         * Computes Min / Avg / Max across all HR readings of the latest recorded calendar day
+         * (matching LoraFit's daily KPI summary so Min/Avg/Max reflect real daily variation).
+         */
+        fun computeDayHrSummary(
+            records: List<VitalSummaryRecord>,
+            dayKeyFmt: SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US),
+        ): DayHrSummary? {
+            if (records.isEmpty()) return null
+            val sorted = records.sortedBy { it.timestampMs }
+            val latestDay = dayKeyFmt.format(Date(sorted.last().timestampMs))
+            val sameDay = sorted.filter { dayKeyFmt.format(Date(it.timestampMs)) == latestDay }
+            if (sameDay.isEmpty()) return null
+            return DayHrSummary(
+                dayKey = latestDay,
+                count = sameDay.size,
+                min = sameDay.minOf { it.min },
+                avg = sameDay.map { it.avg }.average().roundToInt(),
+                max = sameDay.maxOf { it.max },
+            )
+        }
+
         /**
          * Groups rapid per-second burst packets from a single measurement session (<= 90s apart)
          * into one clean chronological record carrying accurate latest timestamp + Min / Avg / Max.

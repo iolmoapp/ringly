@@ -225,8 +225,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        isForeground = true
         RingForegroundService.instance?.ensureHidMonitorStarted()
+        latestState = RingForegroundService.state.value
         render(latestState)
+        activeHealthDialogRefresher?.invoke()
         if (pendingShizukuAutoGrant && !shizukuGrantInFlight) {
             val st = ShizukuPermissionHelper.getState(this)
             if (st == ShizukuGrantState.READY || st == ShizukuGrantState.PERMISSION_REQUIRED) {
@@ -234,6 +237,11 @@ class MainActivity : AppCompatActivity() {
                 onGrantViaShizukuClicked()
             }
         }
+    }
+
+    override fun onPause() {
+        isForeground = false
+        super.onPause()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -1259,21 +1267,32 @@ class MainActivity : AppCompatActivity() {
             when (metric) {
                 "vitals" -> {
                     val combined = svc.getCombinedVitalsHistory()
+                    val hrHistory = svc.getHeartRateHistory()
+                    val spo2History = svc.getSpo2History()
+                    val dayHr = com.ringly.app.health.HealthRepository.computeDayHrSummary(hrHistory, dayKeyFmt)
                     val latest = combined.lastOrNull()
-                    if (latest != null) {
-                        val manualTag = if (latest.manual) " · Manual" else ""
-                        kpiHeader.text = "LATEST MEASUREMENT · ${formatLogTimestamp(latest.timestampMs)}$manualTag"
+                    val latestHrVal = latest?.hrAvg ?: hrHistory.lastOrNull()?.avg
+                    val latestOxyVal = latest?.spo2 ?: spo2History.lastOrNull()?.avg
+                    if (dayHr != null || latest != null) {
+                        val todayStr = dayKeyFmt.format(Date())
+                        val dayLabel = if (dayHr?.dayKey == todayStr) "TODAY" else (dayHr?.dayKey ?: "LATEST")
+                        val latestNote = latest?.let {
+                            val manualTag = if (it.manual) " · Manual" else ""
+                            " · Latest ${formatLogTimestamp(it.timestampMs)}$manualTag"
+                        } ?: ""
+                        val countNote = dayHr?.let { if (it.count > 1) " (${it.count})" else "" } ?: ""
+                        kpiHeader.text = "$dayLabel$countNote$latestNote"
                         kpiHeader.visibility = View.VISIBLE
                     } else {
                         kpiHeader.visibility = View.GONE
                     }
 
-                    kpiRow.addView(makeMiniKpi("MIN", latest?.hrMin?.let { "$it" } ?: "--", COLOR_CYAN), weightLp(1f, right = 5))
-                    kpiRow.addView(makeMiniKpi("AVG", latest?.hrAvg?.let { "$it" } ?: "--", COLOR_EMERALD), weightLp(1f, right = 5))
-                    kpiRow.addView(makeMiniKpi("MAX", latest?.hrMax?.let { "$it" } ?: "--", COLOR_ICE_BLUE), weightLp(1f, right = 5))
-                    kpiRow.addView(makeMiniKpi("OXY", latest?.spo2?.let { "$it%" } ?: "--", COLOR_TEAL_BRIGHT), weightLp(1f))
+                    kpiRow.addView(makeMiniKpi("MIN", dayHr?.min?.toString() ?: latestHrVal?.toString() ?: "--", COLOR_CYAN), weightLp(1f, right = 5))
+                    kpiRow.addView(makeMiniKpi("AVG", dayHr?.avg?.toString() ?: latestHrVal?.toString() ?: "--", COLOR_EMERALD), weightLp(1f, right = 5))
+                    kpiRow.addView(makeMiniKpi("MAX", dayHr?.max?.toString() ?: latestHrVal?.toString() ?: "--", COLOR_ICE_BLUE), weightLp(1f, right = 5))
+                    kpiRow.addView(makeMiniKpi("OXY", latestOxyVal?.let { "$it%" } ?: "--", COLOR_TEAL_BRIGHT), weightLp(1f))
 
-                    val series = if (vitalsChartMode == "hr") svc.getHeartRateHistory() else svc.getSpo2History()
+                    val series = if (vitalsChartMode == "hr") hrHistory else spo2History
                     val unit = if (vitalsChartMode == "hr") "bpm" else "%"
                     val grouped = LinkedHashMap<String, MutableList<com.ringly.app.health.VitalSummaryRecord>>()
                     series.forEach { rec ->
@@ -1673,7 +1692,12 @@ class MainActivity : AppCompatActivity() {
                 st.vitalsMeasureStatus.ifBlank { "Optical sensor active…" }
             } else {
                 val latestTs = maxOf(st.latestHr?.timestampMs ?: 0L, st.latestSpo2?.timestampMs ?: 0L)
-                if (latestTs > 0L && st.latestHr != null) {
+                val dayHr = RingForegroundService.instance?.let {
+                    com.ringly.app.health.HealthRepository.computeDayHrSummary(it.getHeartRateHistory(), dayKeyFmt)
+                }
+                if (latestTs > 0L && dayHr != null) {
+                    "${formatLogTimestamp(latestTs)} · Min ${dayHr.min} · Avg ${dayHr.avg} · Max ${dayHr.max}"
+                } else if (latestTs > 0L && st.latestHr != null) {
                     val hr = st.latestHr
                     "${formatLogTimestamp(latestTs)} · Min ${hr.minBpm} · Avg ${hr.bpm} · Max ${hr.maxBpm}"
                 } else {
@@ -2643,6 +2667,8 @@ class MainActivity : AppCompatActivity() {
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
     companion object {
+        @Volatile var isForeground = false
+
         // Saturn Superwallpaper Emerald -> Jade Teal -> Glacial Sky Blue Palette (zero orange/amber)
         private val COLOR_BG = Color.parseColor("#050C0B")
         private val COLOR_NAV_BG = Color.parseColor("#081412")

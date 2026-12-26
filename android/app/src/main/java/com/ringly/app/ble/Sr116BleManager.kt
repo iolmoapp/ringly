@@ -96,6 +96,12 @@ class Sr116BleManager(
 
     fun isConnected(): Boolean = connected
 
+    fun requestHighPriority() {
+        handler.post {
+            runCatching { gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+        }
+    }
+
     fun getDeviceName(): String? = targetName
     fun getDeviceAddress(): String? = targetAddress
 

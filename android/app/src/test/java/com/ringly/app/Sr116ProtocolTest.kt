@@ -251,4 +251,39 @@ class Sr116ProtocolTest {
         assertEquals(81, combined[2].hrAvg)
         assertNull(combined[2].spo2)
     }
+
+    @Test
+    fun computesDailyHrSummaryAndBackfillsManualSessionFromFlashBucket() {
+        val dayBase = 1_798_271_999_000L // 2026-12-26 08:59:59
+        val recs = listOf(
+            VitalSummaryRecord(dayBase - 36_000_000L, 131, 131, 131, manual = false), // previous day
+            VitalSummaryRecord(dayBase, 68, 68, 68, manual = false),
+            VitalSummaryRecord(dayBase + 3_600_000L, 76, 74, 80, manual = true),
+            VitalSummaryRecord(dayBase + 7_200_000L, 92, 92, 92, manual = false),
+        )
+        val summary = HealthRepository.computeDayHrSummary(recs)
+        assertNotNull(summary)
+        assertEquals(3, summary!!.count)
+        assertEquals(68, summary.min)
+        assertEquals(79, summary.avg)
+        assertEquals(92, summary.max)
+
+        // Manual SpO2-only session at 11:12 backfilled by ring's 11:14:59 5-min flash bucket
+        val manualTs = 1_798_279_920_000L
+        val flashTs = manualTs + 179_000L
+        val target = HealthRepository.findManualBackfillTargetTs(
+            flashTsMs = flashTs,
+            manualSpo2Timestamps = listOf(manualTs),
+            existingHrTimestamps = listOf(dayBase),
+        )
+        assertEquals(manualTs, target)
+
+        // Already has HR for that manual session -> should NOT return a backfill target
+        val alreadyFilled = HealthRepository.findManualBackfillTargetTs(
+            flashTsMs = flashTs,
+            manualSpo2Timestamps = listOf(manualTs),
+            existingHrTimestamps = listOf(dayBase, manualTs),
+        )
+        assertNull(alreadyFilled)
+    }
 }

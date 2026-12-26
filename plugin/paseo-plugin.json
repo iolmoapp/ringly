@@ -10,5 +10,13 @@
   ],
   "requirements": {
     "paseo": ">=0.22.4"
-  }
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts"
+    ]
+  ]
 }

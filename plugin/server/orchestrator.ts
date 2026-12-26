@@ -2,9 +2,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { PaseoApi, PaseoAgentHandle } from "@getpaseo/client";
+import type { PaseoApi, PaseoAgentHandle, PaseoWorkspace } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
 import type { PaseoAccountOption, PaseoProjectOption, RinglyConfig } from "../shared/contracts";
+import { createLocalDaemonPool, type LocalDaemonClient } from "./local-daemon";
 import { readDaemonConfig } from "./speech";
 import {
   getOrchestratorLastActiveAt,
@@ -19,6 +20,15 @@ export const RINGLY_ROLE_LABEL = "ringly.role";
 export const RINGLY_ROLE_ORCHESTRATOR = "orchestrator";
 const AGY_ACCOUNT_META_KEY = "antigravitly.agyAccountId";
 const WEB_ACCOUNT_META_KEY = "antigravitly.webAccountId";
+const DEFAULT_RINGLY_TITLE = "Ringly";
+
+let localDaemonPool = createLocalDaemonPool();
+
+export function disposeOrchestratorDaemonPool(): void {
+  const pool = localDaemonPool;
+  localDaemonPool = createLocalDaemonPool();
+  void pool.stop().catch(() => undefined);
+}
 
 function paseoHome(): string {
   const configured = process.env.PASEO_HOME?.trim();
@@ -457,24 +467,270 @@ export async function archiveIdleOrchestratorIfExpired(paseo: PaseoApi): Promise
     }
   }
 
-  if (!handled && workspaceId) {
-    try {
-      await paseo.workspaces.archive(workspaceId, { force: true });
-      handled = true;
-    } catch {
-      // Fall through to direct agent archive.
-    }
-  }
   if (!handled) {
+    // Archive the agent BEFORE archiving the workspace so the old chat stays archived if the workspace is later restored.
     try {
       await paseo.agents.ref(agentId).archive();
       handled = true;
     } catch {
       // Ignore already-archived agent.
     }
+    if (workspaceId) {
+      try {
+        await paseo.workspaces.archive(workspaceId, { force: true });
+        handled = true;
+      } catch {
+        // Ignore already-archived workspace.
+      }
+    }
   }
   setSavedOrchestratorSession(null, null);
   return handled;
+}
+
+function workspaceMatchesProject(
+  ws: { projectId?: string | null; projectRootPath?: string | null; workspaceDirectory?: string | null; projectName?: string | null },
+  wantedProjectPath: string,
+  projectId?: string,
+): boolean {
+  if (projectId && ws.projectId) {
+    return ws.projectId === projectId;
+  }
+  const root = ws.projectRootPath?.trim() || ws.workspaceDirectory?.trim() || ws.projectName?.trim() || "/";
+  return root === wantedProjectPath;
+}
+
+async function findActiveWorkspaceByTitle(
+  paseo: PaseoApi,
+  title: string,
+  wantedProjectPath: string,
+  projectId?: string,
+): Promise<PaseoWorkspace | null> {
+  try {
+    const listed = await paseo.workspaces.list({
+      ...(projectId ? { filter: { projectId } } : {}),
+      page: { limit: 100 },
+    });
+    const matches = (listed.entries ?? []).filter(
+      (ws) => ws.name.trim() === title && workspaceMatchesProject(ws, wantedProjectPath, projectId),
+    );
+    if (matches.length === 0) return null;
+    const tagged = matches.find(
+      (ws) => ws.metadata?.[RINGLY_ROLE_LABEL] === RINGLY_ROLE_ORCHESTRATOR,
+    );
+    return tagged ?? matches[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function collectWorkspaceArchivedAgentIds(
+  daemon: LocalDaemonClient,
+  workspaceId: string,
+  seedIds: readonly string[],
+): Promise<Set<string>> {
+  const ids = new Set<string>(seedIds.filter(Boolean));
+  let cursor: string | undefined;
+  for (let page = 0; page < 4; page += 1) {
+    const res = await daemon
+      .fetchAgents({
+        filter: { workspaceId, archivedOnly: true, includeBackground: false },
+        page: { limit: 100, ...(cursor ? { cursor } : {}) },
+      })
+      .catch(() => null);
+    if (!res || res.entries.length === 0) break;
+    for (const entry of res.entries) {
+      if (entry.agent.archivedAt) ids.add(entry.agent.id);
+    }
+    if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) break;
+    cursor = res.pageInfo.nextCursor;
+  }
+  return ids;
+}
+
+interface ArchivedWorkspaceCandidate {
+  workspaceId: string;
+  previouslyArchivedAgentIds: Set<string>;
+}
+
+async function findAndRestoreArchivedWorkspace(
+  title: string,
+  wantedProjectPath: string,
+  projectId?: string,
+): Promise<ArchivedWorkspaceCandidate | null> {
+  try {
+    return await localDaemonPool.call(async (daemon) => {
+      let before: { archivedAt: string; workspaceId: string } | undefined;
+      const matches: Array<{
+        workspaceId: string;
+        hasAgents: boolean;
+        agentIds: string[];
+      }> = [];
+
+      for (let page = 0; page < 3; page += 1) {
+        const res = await daemon.listArchivedWorkspaces({
+          limit: 50,
+          query: title,
+          includeBackground: false,
+          ...(before ? { before } : {}),
+        });
+        for (const ws of res.workspaces ?? []) {
+          if (ws.name.trim() !== title) continue;
+          if (!workspaceMatchesProject(ws, wantedProjectPath, projectId)) continue;
+          matches.push({
+            workspaceId: ws.workspaceId,
+            hasAgents: (ws.agents?.length ?? 0) > 0,
+            agentIds: (ws.agents ?? []).map((a) => a.id),
+          });
+        }
+        const last = res.workspaces?.[res.workspaces.length - 1];
+        if (!res.hasMore || !last) break;
+        before = { archivedAt: last.archivedAt, workspaceId: last.workspaceId };
+      }
+
+      // Prefer the newest archived workspace that already holds past sessions over empty tombstones.
+      const chosen = matches.find((m) => m.hasAgents) ?? matches[0];
+      if (!chosen) return null;
+
+      const previouslyArchivedAgentIds = await collectWorkspaceArchivedAgentIds(
+        daemon,
+        chosen.workspaceId,
+        chosen.agentIds,
+      );
+
+      try {
+        await daemon.restoreWorkspace(chosen.workspaceId);
+      } catch {
+        await daemon.undoWorkspaceArchive(chosen.workspaceId);
+      }
+
+      return {
+        workspaceId: chosen.workspaceId,
+        previouslyArchivedAgentIds,
+      };
+    }, 20_000);
+  } catch {
+    return null;
+  }
+}
+
+async function reArchiveRestoredOldAgents(
+  workspaceId: string,
+  previouslyArchivedAgentIds: Set<string>,
+  keepActiveAgentId: string,
+): Promise<void> {
+  if (previouslyArchivedAgentIds.size === 0) return;
+  try {
+    await localDaemonPool.call(async (daemon) => {
+      const res = await daemon
+        .fetchAgents({
+          filter: { workspaceId, includeBackground: false },
+          page: { limit: 100 },
+        })
+        .catch(() => null);
+      const toArchive = (res?.entries ?? [])
+        .map((e) => e.agent)
+        .filter((a) => !a.archivedAt && a.id !== keepActiveAgentId && previouslyArchivedAgentIds.has(a.id))
+        .map((a) => a.id);
+
+      await Promise.allSettled(toArchive.map((id) => daemon.archiveAgent(id)));
+    }, 15_000);
+  } catch {
+    // Non-fatal: new session is already created in the restored workspace.
+  }
+}
+
+export async function createAgentInRinglyWorkspace(params: {
+  paseo: PaseoApi;
+  workspaceTitle?: string;
+  agentTitle?: string;
+  wantedProjectPath: string;
+  projectId?: string;
+  provider: string;
+  thinkingOptionId?: string;
+  systemPrompt?: string;
+  agentMetadata?: Record<string, string>;
+}): Promise<{ agent: PaseoAgentHandle; workspaceId: string | null; reused: "active" | "restored" | "created" | "direct" }> {
+  const wsTitle = params.workspaceTitle?.trim() || DEFAULT_RINGLY_TITLE;
+  const agTitle = params.agentTitle?.trim() || DEFAULT_RINGLY_TITLE;
+  const agentCreatePayload = {
+    title: agTitle,
+    config: {
+      provider: params.provider,
+      ...(params.thinkingOptionId ? { thinkingOptionId: params.thinkingOptionId } : {}),
+      ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
+    },
+    labels: {
+      [RINGLY_ROLE_LABEL]: RINGLY_ROLE_ORCHESTRATOR,
+    },
+    ...(params.agentMetadata ? { metadata: params.agentMetadata } : {}),
+  };
+
+  // 4a. Reuse an existing active "Ringly" workspace in this project if one is open.
+  const activeWs = await findActiveWorkspaceByTitle(
+    params.paseo,
+    wsTitle,
+    params.wantedProjectPath,
+    params.projectId,
+  );
+  if (activeWs) {
+    try {
+      const wsHandle = params.paseo.workspaces.ref(activeWs);
+      const created = await wsHandle.agents.create(agentCreatePayload);
+      return { agent: created, workspaceId: activeWs.id, reused: "active" };
+    } catch {
+      // Fall through to archived restore / fresh create.
+    }
+  }
+
+  // 4b. Reuse an archived "Ringly" workspace in this project so all Ringly chats stay in one workspace.
+  const restored = await findAndRestoreArchivedWorkspace(
+    wsTitle,
+    params.wantedProjectPath,
+    params.projectId,
+  );
+  if (restored) {
+    try {
+      const wsHandle = params.paseo.workspaces.ref(restored.workspaceId);
+      // Create the new session BEFORE re-archiving cascade-unarchived old chats so the workspace never hits 0 active tabs.
+      const created = await wsHandle.agents.create(agentCreatePayload);
+      await reArchiveRestoredOldAgents(
+        restored.workspaceId,
+        restored.previouslyArchivedAgentIds,
+        created.id,
+      );
+      await wsHandle
+        .setMetadata({ [RINGLY_ROLE_LABEL]: RINGLY_ROLE_ORCHESTRATOR })
+        .catch(() => undefined);
+      return { agent: created, workspaceId: restored.workspaceId, reused: "restored" };
+    } catch {
+      // Fall through to fresh workspace creation if restore raced or failed.
+    }
+  }
+
+  // 4c. No active or archived "Ringly" workspace exists in this project — create a new one.
+  try {
+    const ws = await params.paseo.workspaces.create({
+      title: wsTitle,
+      source: {
+        kind: "directory",
+        path: params.wantedProjectPath,
+        ...(params.projectId ? { projectId: params.projectId } : {}),
+      },
+      metadata: {
+        [RINGLY_ROLE_LABEL]: RINGLY_ROLE_ORCHESTRATOR,
+      },
+    });
+    const created = await ws.agents.create(agentCreatePayload);
+    return { agent: created, workspaceId: ws.id, reused: "created" };
+  } catch {
+    // Fallback to direct agent create if workspace creation fails on older daemon.
+    const created = await params.paseo.agents.create({
+      cwd: params.wantedProjectPath,
+      ...agentCreatePayload,
+    });
+    return { agent: created, workspaceId: null, reused: "direct" };
+  }
 }
 
 export async function ensureOrchestratorAgent(
@@ -540,7 +796,7 @@ export async function ensureOrchestratorAgent(
     }
   }
 
-  // 4. Create a fresh workspace named "Ringly" inside the selected project (default "/") and a session named "Ringly".
+  // 4. Open a new "Ringly" session inside an existing active/archived "Ringly" workspace (or create one if none exists).
   const provider = wantedModel || (await resolveOrchestratorProvider(paseo, config));
   const effectiveThinking = wantedThinking ?? (provider.startsWith("antigravity") ? "low" : undefined);
   const systemPrompt = config.systemPromptExtra.trim()
@@ -559,50 +815,17 @@ export async function ensureOrchestratorAgent(
     // Proceed with directory path directly.
   }
 
-  try {
-    const ws = await paseo.workspaces.create({
-      title: "Ringly",
-      source: {
-        kind: "directory",
-        path: wantedProjectPath,
-        ...(projectId ? { projectId } : {}),
-      },
-      metadata: {
-        [RINGLY_ROLE_LABEL]: RINGLY_ROLE_ORCHESTRATOR,
-      },
-    });
-    const created = await ws.agents.create({
-      title: "Ringly",
-      config: {
-        provider,
-        thinkingOptionId: effectiveThinking,
-        systemPrompt,
-      },
-      labels: {
-        [RINGLY_ROLE_LABEL]: RINGLY_ROLE_ORCHESTRATOR,
-      },
-      ...(agentMetadata ? { metadata: agentMetadata } : {}),
-    });
-    setSavedOrchestratorSession(created.id, ws.id);
-    return created;
-  } catch {
-    // Fallback to direct agent create if workspace creation fails on older daemon.
-    const created = await paseo.agents.create({
-      cwd: wantedProjectPath,
-      title: "Ringly",
-      config: {
-        provider,
-        thinkingOptionId: effectiveThinking,
-        systemPrompt,
-      },
-      labels: {
-        [RINGLY_ROLE_LABEL]: RINGLY_ROLE_ORCHESTRATOR,
-      },
-      ...(agentMetadata ? { metadata: agentMetadata } : {}),
-    });
-    setSavedOrchestratorSession(created.id, null);
-    return created;
-  }
+  const { agent: created, workspaceId } = await createAgentInRinglyWorkspace({
+    paseo,
+    wantedProjectPath,
+    projectId,
+    provider,
+    thinkingOptionId: effectiveThinking,
+    systemPrompt,
+    agentMetadata,
+  });
+  setSavedOrchestratorSession(created.id, workspaceId);
+  return created;
 }
 
 function extractAssistantTextFromTimeline(items: unknown[]): string {

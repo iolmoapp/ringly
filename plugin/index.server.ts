@@ -22,6 +22,7 @@ import {
   RINGLY_ROLE_LABEL,
   RINGLY_ROLE_ORCHESTRATOR,
   archiveIdleOrchestratorIfExpired,
+  disposeOrchestratorDaemonPool,
   listAvailableModels,
   resolveOrchestratorProvider,
 } from "./server/orchestrator";
@@ -219,5 +220,6 @@ export default function contribute(server: PluginServerContext) {
     stopSettingsWatch();
     listeners.clear();
     disposeSpeechEngines();
+    disposeOrchestratorDaemonPool();
   };
 }

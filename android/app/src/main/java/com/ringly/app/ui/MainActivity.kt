@@ -899,7 +899,7 @@ class MainActivity : AppCompatActivity() {
                 VoicePlatformId.PHONE_ASSISTANT -> {
                     card.addView(
                         TextView(this).apply {
-                            text = "Launches your phone's default Assistant (Gemini / Google via ACTION_WEB_SEARCH & ACTION_ASSIST). Grant Overlay + HyperOS background pop-up permission once for instant launch from your ring."
+                            text = "Launches your phone's default Assistant via ACTION_ASSIST (Android Digital Assistant Role). Grant Overlay + HyperOS background pop-up permission once for instant launch from your ring."
                             textSize = 12f
                             setTextColor(COLOR_MUTED)
                             setPadding(0, dp(8), 0, dp(10))

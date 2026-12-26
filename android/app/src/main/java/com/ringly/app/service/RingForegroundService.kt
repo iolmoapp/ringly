@@ -1773,88 +1773,39 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
-    private fun getDeviceAssistantPackageName(): String? {
-        val settingValue = runCatching {
-            Settings.Secure.getString(contentResolver, "assistant")
-        }.getOrNull()
-        if (settingValue.isNullOrBlank()) return null
-        return settingValue.substringBefore("/")
-    }
-
-    private fun isGoogleDeviceAssistant(): Boolean = when (getDeviceAssistantPackageName()) {
-        "com.google.android.googlequicksearchbox", "com.google.android.apps.bard" -> true
-        else -> false
-    }
-
-    private fun resolveExternalActivity(intent: Intent): ComponentName? {
-        return runCatching {
-            packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
-                .mapNotNull { it.activityInfo }
-                .firstOrNull { it.packageName != packageName }
-                ?.let { ComponentName(it.packageName, it.name) }
-        }.getOrNull()
-    }
-
     /**
-     * Exact KeyMapper (#2317) Assistant launcher:
-     * - Gemini ignores ACTION_VOICE_COMMAND on several Android 15/HyperOS devices, but responds to
-     *   RecognizerIntent.ACTION_WEB_SEARCH (what Android sends for KEYCODE_VOICE_ASSIST) and ACTION_ASSIST.
-     * - Resolves the explicit external ComponentName, uses FLAG_ACTIVITY_NEW_TASK only, and passes Android 14/15
-     *   sender BAL opt-in (setPendingIntentBackgroundActivityStartMode) when triggered from background.
+     * Exact KeyMapper `launchDeviceAssistant()` implementation:
+     * Launches pure implicit `Intent(Intent.ACTION_ASSIST)` FIRST (no explicit component override so Android's
+     * Digital Assistant Role / VoiceInteractionService intercepts it and opens Gemini directly).
+     * Falls back to VOICE_ASSIST -> VOICE_COMMAND -> Gemini app only if ACTION_ASSIST throws ActivityNotFoundException.
      */
     fun launchSystemGeminiAssistant(callerActivity: Context? = null): String {
         val hasOverlay = queryOverlayPermissionGranted()
         val locked = isDeviceLocked()
-        val isGoogle = isGoogleDeviceAssistant()
-        appendLog("ASST", "Launching Assistant (fromActivity=${callerActivity != null}, googleAsst=$isGoogle, overlay=$hasOverlay, locked=$locked)")
+        appendLog("ASST", "Launching Assistant via ACTION_ASSIST (fromActivity=${callerActivity != null}, overlay=$hasOverlay, locked=$locked)")
 
-        val orderedActions = if (isGoogle) {
-            listOf(
-                "ACTION_WEB_SEARCH" to Intent(RecognizerIntent.ACTION_WEB_SEARCH),
-                "ACTION_ASSIST" to Intent(Intent.ACTION_ASSIST),
-                "ACTION_VOICE_COMMAND" to Intent(Intent.ACTION_VOICE_COMMAND),
-                "ACTION_VOICE_ASSIST" to Intent("android.intent.action.VOICE_ASSIST"),
-            )
-        } else {
-            listOf(
-                "ACTION_VOICE_COMMAND" to Intent(Intent.ACTION_VOICE_COMMAND),
-                "ACTION_WEB_SEARCH" to Intent(RecognizerIntent.ACTION_WEB_SEARCH),
-                "ACTION_ASSIST" to Intent(Intent.ACTION_ASSIST),
-                "ACTION_VOICE_ASSIST" to Intent("android.intent.action.VOICE_ASSIST"),
-            )
-        }
-
-        val toTry = ArrayList<Triple<String, Intent, String>>()
-        for ((label, rawIntent) in orderedActions) {
-            val comp = resolveExternalActivity(rawIntent)
-            if (comp != null) {
-                val explicit = Intent(rawIntent.action).apply { component = comp }
-                toTry.add(Triple(label, explicit, comp.packageName))
+        val candidates = ArrayList<Pair<String, Intent>>().apply {
+            add("ACTION_ASSIST" to Intent(Intent.ACTION_ASSIST))
+            add("ACTION_VOICE_ASSIST" to Intent("android.intent.action.VOICE_ASSIST"))
+            add("ACTION_VOICE_COMMAND" to Intent(Intent.ACTION_VOICE_COMMAND))
+            packageManager.getLaunchIntentForPackage("com.google.android.apps.bard")?.let {
+                add("Gemini App" to it)
             }
-        }
-        // Fallback if <queries> / OEM hides intent resolution: try raw implicit actions + Gemini/Google launcher.
-        if (toTry.isEmpty()) {
-            toTry.add(Triple("ACTION_WEB_SEARCH", Intent(RecognizerIntent.ACTION_WEB_SEARCH), "implicit"))
-            toTry.add(Triple("ACTION_ASSIST", Intent(Intent.ACTION_ASSIST), "implicit"))
-            toTry.add(Triple("ACTION_VOICE_COMMAND", Intent(Intent.ACTION_VOICE_COMMAND), "implicit"))
-        }
-        packageManager.getLaunchIntentForPackage("com.google.android.apps.bard")?.let {
-            toTry.add(Triple("Gemini App", it, "com.google.android.apps.bard"))
         }
 
         var chosenIntent: Intent? = null
-        var launchSummary = "No assistant handler found"
+        var launchSummary = "No assistant app found"
         var launched = false
 
-        for ((label, baseIntent, pkg) in toTry) {
+        for ((label, baseIntent) in candidates) {
             val intent = Intent(baseIntent).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
             }
             val ok = runCatching {
                 if (callerActivity != null) {
                     callerActivity.startActivity(intent)
                 } else if (Build.VERSION.SDK_INT >= 34) {
-                    // Try KeyMapper's exact Android 14/15 PendingIntent SENDER BAL opt-in; fall back to direct startActivity.
+                    // Exact KeyMapper PendingIntent sender BAL opt-in (Android 14/15).
                     val pi = PendingIntent.getActivity(
                         this,
                         4107,
@@ -1872,12 +1823,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 }
                 true
             }.getOrElse { err ->
-                appendLog("ASST", "$label ($pkg) threw ${err.javaClass.simpleName}: ${err.message}")
+                appendLog("ASST", "$label threw ${err.javaClass.simpleName}: ${err.message}")
                 false
             }
             if (ok) {
                 chosenIntent = intent
-                launchSummary = "Launched $label ($pkg)"
+                launchSummary = "Launched $label"
                 launched = true
                 appendLog("ASST", launchSummary)
                 break

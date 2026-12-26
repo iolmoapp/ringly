@@ -6,7 +6,7 @@ export const RINGLY_SETTINGS_ID = "ringly";
 export const speakPolicySchema = z.enum(["always", "earbuds", "never"]);
 export const ttsModeSchema = z.enum(["phone_neural", "paseo_server"]);
 export const voiceLanguageSchema = z.enum(["auto", "it", "en"]);
-export const voicePlatformIdSchema = z.enum(["paseo", "phone_assistant", "gemini_api"]);
+export const voicePlatformIdSchema = z.enum(["paseo", "phone_assistant", "gemini_api", "tasker_intent"]);
 export const micSourceIdSchema = z.enum(["ring", "earbuds", "phone"]);
 export const idleChatActionSchema = z.enum(["archive", "delete"]);
 export const gestureActionSchema = z.enum([
@@ -22,14 +22,15 @@ export const gestureActionSchema = z.enum([
 ]);
 
 export const syncedSettingsSchema = z.object({
-  // 3 Voice Platforms: individual enable toggles + priority order
+  // 4 Voice Platforms: individual enable toggles + priority order
   paseoEnabled: z.boolean().catch(true),
   phoneAssistantEnabled: z.boolean().catch(true),
   geminiApiEnabled: z.boolean().catch(true),
+  taskerInputEnabled: z.boolean().catch(false),
   platformPriority: z
     .array(voicePlatformIdSchema)
     .min(1)
-    .catch(["paseo", "phone_assistant", "gemini_api"]),
+    .catch(["paseo", "phone_assistant", "gemini_api", "tasker_intent"]),
 
   // Paseo model, account, project, idle chat timeout/action, thinking, TTS & output
   paseoModel: z.string().catch("auto"),
@@ -79,7 +80,8 @@ export const DEFAULT_SYNCED_SETTINGS: Readonly<SyncedSettings> = {
   paseoEnabled: true,
   phoneAssistantEnabled: true,
   geminiApiEnabled: true,
-  platformPriority: ["paseo", "phone_assistant", "gemini_api"],
+  taskerInputEnabled: false,
+  platformPriority: ["paseo", "phone_assistant", "gemini_api", "tasker_intent"],
   paseoModel: "auto",
   paseoAccountId: "auto",
   paseoProjectPath: "/",
@@ -165,6 +167,7 @@ export const ringDeviceSchema = z.object({
   batteryUnrestricted: z.boolean().optional(),
   autostartConfigured: z.boolean().optional(),
   companionBound: z.boolean().optional(),
+  overlayPermissionGranted: z.boolean().optional(),
   measuringHr: z.boolean().optional(),
   measuringSpo2: z.boolean().optional(),
   vitalsStatusText: z.string().optional(),
@@ -404,6 +407,8 @@ export const ringCommandTypeSchema = z.enum([
   "reconnect_ring",
   "disconnect_ring",
   "export_health_connect",
+  "test_assistant",
+  "test_tasker_input",
 ]);
 
 export const ringlyCommandRpc = defineRpc({

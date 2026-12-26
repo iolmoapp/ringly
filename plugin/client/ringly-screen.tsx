@@ -18,7 +18,7 @@ import {
 
 type TabId = "platforms" | "orbit" | "settings";
 type HealthMetricId = "vitals" | "steps" | "sleep";
-type VoicePlatformId = "paseo" | "phone_assistant" | "gemini_api";
+type VoicePlatformId = "paseo" | "phone_assistant" | "gemini_api" | "tasker_intent";
 type MicSourceId = "ring" | "earbuds" | "phone";
 type GestureSlotId = "holdAction" | "tap1Action" | "tap2Action" | "tap3Action" | "tap4Action";
 
@@ -153,6 +153,7 @@ const PLATFORM_META: Record<VoicePlatformId, { label: string; subtitle: string }
   paseo: { label: "Paseo Relay", subtitle: "Mac agents + native tools via E2EE" },
   phone_assistant: { label: "Phone Gemini Assistant", subtitle: "On-device assistant overlay (default fallback)" },
   gemini_api: { label: "Gemini API", subtitle: "Direct multimodal API (encrypted key)" },
+  tasker_intent: { label: "Tasker Input", subtitle: "Broadcasts com.ringly.VOICE_INPUT to Tasker" },
 };
 
 const MIC_META: Record<MicSourceId, { label: string; detail: string }> = {
@@ -588,7 +589,9 @@ export function createRinglyScreen(
           | "measure_spo2"
           | "reconnect_ring"
           | "disconnect_ring"
-          | "export_health_connect",
+          | "export_health_connect"
+          | "test_assistant"
+          | "test_tasker_input",
       ) => {
         await sendCommandRpc({ command });
         return command;
@@ -615,6 +618,8 @@ export function createRinglyScreen(
           reconnect_ring: "Connecting to SR116…",
           disconnect_ring: "Disconnected ring",
           export_health_connect: "Exporting vitals to Health Connect…",
+          test_assistant: "Launching Phone Gemini Assistant on phone…",
+          test_tasker_input: "Broadcasted com.ringly.VOICE_INPUT on phone",
         };
         showToast(labels[cmd] ?? "Sent to Ringly Android");
       },
@@ -632,6 +637,7 @@ export function createRinglyScreen(
     const isBatteryUnrestricted = Boolean(device?.batteryUnrestricted);
     const isAutostartConfigured = Boolean(device?.autostartConfigured);
     const isCompanionBound = Boolean(device?.companionBound);
+    const isOverlayGranted = Boolean(device?.overlayPermissionGranted);
     const isFinding = findingLocal ?? Boolean(device?.findingRing);
 
     const measuringVitals = Boolean(device?.measuringHr || device?.measuringSpo2) || optimisticMeasuring.vitals;
@@ -661,6 +667,7 @@ export function createRinglyScreen(
           "paseo",
           "phone_assistant",
           "gemini_api",
+          "tasker_intent",
         ]),
       [synced.platformPriority],
     );
@@ -1830,7 +1837,9 @@ export function createRinglyScreen(
                       ? synced.paseoEnabled
                       : plat === "phone_assistant"
                         ? synced.phoneAssistantEnabled
-                        : synced.geminiApiEnabled;
+                        : plat === "gemini_api"
+                          ? synced.geminiApiEnabled
+                          : synced.taskerInputEnabled;
                   return (
                     <View key={plat} style={cardStyle}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1871,7 +1880,8 @@ export function createRinglyScreen(
                           onValueChange={(v) => {
                             if (plat === "paseo") patchSettings({ paseoEnabled: v });
                             else if (plat === "phone_assistant") patchSettings({ phoneAssistantEnabled: v });
-                            else patchSettings({ geminiApiEnabled: v });
+                            else if (plat === "gemini_api") patchSettings({ geminiApiEnabled: v });
+                            else patchSettings({ taskerInputEnabled: v });
                           }}
                         />
                       </View>
@@ -1974,10 +1984,111 @@ export function createRinglyScreen(
                       )}
 
                       {plat === "phone_assistant" && (
-                        <Text style={{ color: C_MUTED, fontSize: 12, marginTop: 8 }}>
-                          Launches your phone's built-in Gemini Assistant overlay whenever higher-priority
-                          platforms are offline or disabled.
-                        </Text>
+                        <View style={{ marginTop: 8, gap: 10 }}>
+                          <Text style={{ color: C_MUTED, fontSize: 12 }}>
+                            Launches your phone's built-in Gemini Assistant via ACTION_VOICE_COMMAND. Grant Overlay
+                            permission once on your phone so Android 15 / HyperOS allows instant background launch.
+                          </Text>
+                          <View style={{ flexDirection: "row", gap: 8 }}>
+                            <Pressable
+                              onPress={() =>
+                                showToast(
+                                  isOverlayGranted
+                                    ? "Overlay permission granted on phone"
+                                    : "Open Ringly on phone → Platforms → Overlay Perm to allow background Assistant launch",
+                                )
+                              }
+                              style={({ pressed }) => ({
+                                flex: 1,
+                                paddingVertical: 11,
+                                borderRadius: 13,
+                                alignItems: "center",
+                                backgroundColor: isOverlayGranted ? C_EMERALD_SOFT : C_EMERALD,
+                                borderWidth: isOverlayGranted ? 1 : 0,
+                                borderColor: C_EMERALD,
+                                opacity: pressed ? 0.82 : 1,
+                              })}
+                            >
+                              <Text
+                                style={{
+                                  color: isOverlayGranted ? C_EMERALD : C_DARK_INK,
+                                  fontSize: 13,
+                                  fontWeight: "700",
+                                }}
+                                numberOfLines={1}
+                              >
+                                {isOverlayGranted ? "Overlay OK" : "Overlay Perm"}
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              onPress={() => commandMutation.mutate("test_assistant")}
+                              style={({ pressed }) => ({
+                                flex: 1,
+                                paddingVertical: 11,
+                                borderRadius: 13,
+                                alignItems: "center",
+                                backgroundColor: C_SURFACE,
+                                borderWidth: 1,
+                                borderColor: C_SURFACE_BORDER,
+                                opacity: pressed ? 0.82 : 1,
+                              })}
+                            >
+                              <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
+                                Test Assistant
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      )}
+
+                      {plat === "tasker_intent" && (
+                        <View style={{ marginTop: 8, gap: 8 }}>
+                          <Text style={{ color: C_MUTED, fontSize: 12 }}>
+                            Fires com.ringly.VOICE_INPUT when your ring triggers voice input (or as fallback). Pair
+                            with Tasker's Voice Command action to launch Phone AI Assistant or custom flows.
+                          </Text>
+                          <Pressable
+                            onPress={() => commandMutation.mutate("test_tasker_input")}
+                            style={({ pressed }) => ({
+                              paddingVertical: 11,
+                              borderRadius: 13,
+                              alignItems: "center",
+                              backgroundColor: C_SURFACE,
+                              borderWidth: 1,
+                              borderColor: C_SURFACE_BORDER,
+                              opacity: pressed ? 0.82 : 1,
+                            })}
+                          >
+                            <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }}>Test Tasker Input</Text>
+                          </Pressable>
+                          <View
+                            style={{
+                              paddingHorizontal: 12,
+                              paddingVertical: 10,
+                              borderRadius: 12,
+                              backgroundColor: C_INPUT,
+                              borderWidth: 1,
+                              borderColor: C_CARD_BORDER,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                color: C_CYAN,
+                                fontSize: 10.5,
+                                fontWeight: "700",
+                                letterSpacing: 0.8,
+                              }}
+                            >
+                              TASKER VOICE COMMAND SETUP
+                            </Text>
+                            <Text style={{ color: C_MUTED, fontSize: 11.5, lineHeight: 17, marginTop: 4 }}>
+                              {"1. Open Tasker → Profiles → + → Event → System → Intent Received\n" +
+                                "2. Set Action to com.ringly.VOICE_INPUT (leave other fields blank)\n" +
+                                "3. Link a Task → + → App → Voice Command (opens Phone AI Assistant)\n" +
+                                "4. Ensure Tasker has Display over other apps enabled for background launch"}
+                            </Text>
+                          </View>
+                        </View>
                       )}
 
                       {plat === "gemini_api" && (

@@ -116,6 +116,7 @@ class MainActivity : AppCompatActivity() {
     private var tvGeminiModelVal: TextView? = null
     private var tvGeminiThinkingVal: TextView? = null
     private var tvGeminiTestStatus: TextView? = null
+    private var btnAssistantOverlayPerm: Button? = null
     private val platformSwitches = HashMap<VoicePlatformId, Switch>()
 
     // Tab 1: Orbit
@@ -338,6 +339,29 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             toast("Battery optimization already unrestricted")
+        }
+    }
+
+    private fun openOverlayPermissionSettings() {
+        if (Settings.canDrawOverlays(this)) {
+            toast("Overlay permission already granted — background Assistant launch enabled")
+            return
+        }
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                    data = Uri.parse("package:$packageName")
+                },
+            )
+            toast("Enable Display over other apps for Ringly")
+        }.onFailure {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                    },
+                )
+            }
         }
     }
 
@@ -674,6 +698,7 @@ class MainActivity : AppCompatActivity() {
         tvGeminiModelVal = null
         tvGeminiThinkingVal = null
         tvGeminiTestStatus = null
+        btnAssistantOverlayPerm = null
 
         normalized.forEachIndexed { idx, plat ->
             val card = makeCard(topMarginDp = 10)
@@ -729,6 +754,7 @@ class MainActivity : AppCompatActivity() {
                         VoicePlatformId.PASEO -> cur.copy(paseoEnabled = checked)
                         VoicePlatformId.PHONE_ASSISTANT -> cur.copy(phoneAssistantEnabled = checked)
                         VoicePlatformId.GEMINI_API -> cur.copy(geminiApiEnabled = checked)
+                        VoicePlatformId.TASKER_INTENT -> cur.copy(taskerInputEnabled = checked)
                     }
                     RingForegroundService.instance?.updateSettings(updated)
                 }
@@ -851,12 +877,72 @@ class MainActivity : AppCompatActivity() {
                 VoicePlatformId.PHONE_ASSISTANT -> {
                     card.addView(
                         TextView(this).apply {
-                            text = "Launches your phone's built-in Gemini Assistant overlay whenever higher-priority platforms are offline or disabled."
+                            text = "Launches your phone's built-in Gemini Assistant via ACTION_VOICE_COMMAND. Grant Overlay permission once so Android 15 / HyperOS allows instant background launch from your ring."
                             textSize = 12f
                             setTextColor(COLOR_MUTED)
-                            setPadding(0, dp(8), 0, 0)
+                            setPadding(0, dp(8), 0, dp(10))
                         },
                     )
+                    val asstBtns = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    }
+                    val overlayBtn = makeGradientButton("Overlay Perm", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+                        openOverlayPermissionSettings()
+                    }
+                    btnAssistantOverlayPerm = overlayBtn
+                    asstBtns.addView(overlayBtn, weightLp(1f, right = 6))
+                    asstBtns.addView(
+                        makeSecondaryButton("Test Assistant") {
+                            RingForegroundService.instance?.launchSystemGeminiAssistant()
+                        },
+                        weightLp(1f),
+                    )
+                    card.addView(asstBtns)
+                }
+
+                VoicePlatformId.TASKER_INTENT -> {
+                    card.addView(
+                        TextView(this).apply {
+                            text = "Fires com.ringly.VOICE_INPUT when your ring triggers voice input (or as fallback). Pair with Tasker's Voice Command action to launch Phone AI Assistant or custom flows."
+                            textSize = 12f
+                            setTextColor(COLOR_MUTED)
+                            setPadding(0, dp(8), 0, dp(10))
+                        },
+                    )
+                    card.addView(
+                        makeSecondaryButton("Test Tasker Input") {
+                            RingForegroundService.instance?.triggerTaskerVoiceInput(source = "ui_test")
+                            toast("Broadcasted com.ringly.VOICE_INPUT")
+                        },
+                    )
+                    val taskerVoiceGuide = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = makeRoundedRect(COLOR_INPUT, COLOR_CARD_BORDER, 12)
+                        addView(
+                            TextView(this@MainActivity).apply {
+                                text = "TASKER VOICE COMMAND SETUP"
+                                textSize = 10.5f
+                                setTextColor(COLOR_CYAN)
+                                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                                letterSpacing = 0.08f
+                            },
+                        )
+                        addView(
+                            TextView(this@MainActivity).apply {
+                                text = "1. Open Tasker → Profiles → + → Event → System → Intent Received\n" +
+                                    "2. Set Action to com.ringly.VOICE_INPUT (leave other fields blank)\n" +
+                                    "3. Link a Task → + → App → Voice Command (opens Phone AI Assistant)\n" +
+                                    "4. Ensure Tasker has Display over other apps enabled for background launch"
+                                textSize = 11.5f
+                                setTextColor(COLOR_MUTED)
+                                setLineSpacing(dp(2).toFloat(), 1.15f)
+                                setPadding(0, dp(4), 0, 0)
+                            },
+                        )
+                    }
+                    card.addView(taskerVoiceGuide, marginLp(top = 8))
                 }
 
                 VoicePlatformId.GEMINI_API -> {
@@ -1780,6 +1866,13 @@ class MainActivity : AppCompatActivity() {
             platformSwitches[VoicePlatformId.PASEO]?.isChecked = st.settings.paseoEnabled
             platformSwitches[VoicePlatformId.PHONE_ASSISTANT]?.isChecked = st.settings.phoneAssistantEnabled
             platformSwitches[VoicePlatformId.GEMINI_API]?.isChecked = st.settings.geminiApiEnabled
+            platformSwitches[VoicePlatformId.TASKER_INTENT]?.isChecked = st.settings.taskerInputEnabled
+
+            btnAssistantOverlayPerm?.let { btn ->
+                val overlayOk = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(st.overlayPermissionGranted)
+                btn.text = if (overlayOk) "Overlay OK" else "Overlay Perm"
+                styleConnectButton(btn, connected = overlayOk)
+            }
 
             tvPaseoStatus?.apply {
                 text = when (st.relayState) {

@@ -28,10 +28,11 @@ enum class TtsEngineMode(val id: String, val label: String) {
 enum class VoicePlatformId(val id: String, val label: String, val subtitle: String) {
     PASEO("paseo", "Paseo Relay", "Mac agents + native tools via E2EE"),
     PHONE_ASSISTANT("phone_assistant", "Phone Gemini Assistant", "On-device assistant overlay (default fallback)"),
-    GEMINI_API("gemini_api", "Gemini API", "Direct multimodal API (encrypted key)");
+    GEMINI_API("gemini_api", "Gemini API", "Direct multimodal API (encrypted key)"),
+    TASKER_INTENT("tasker_intent", "Tasker Input", "Broadcasts com.ringly.VOICE_INPUT to Tasker");
 
     companion object {
-        val DEFAULT_ORDER = listOf(PASEO, PHONE_ASSISTANT, GEMINI_API)
+        val DEFAULT_ORDER = listOf(PASEO, PHONE_ASSISTANT, GEMINI_API, TASKER_INTENT)
         fun fromId(id: String?): VoicePlatformId? = entries.firstOrNull { it.id == id }
         fun normalize(list: List<VoicePlatformId>): List<VoicePlatformId> {
             val out = ArrayList<VoicePlatformId>()
@@ -118,10 +119,11 @@ data class PaseoModelOption(
 )
 
 data class PlatformSettings(
-    // 3 Voice Platforms: independent switches + priority order
+    // 4 Voice Platforms: independent switches + priority order
     val paseoEnabled: Boolean = true,
     val phoneAssistantEnabled: Boolean = true,
     val geminiApiEnabled: Boolean = true,
+    val taskerInputEnabled: Boolean = false,
     val platformPriority: List<VoicePlatformId> = VoicePlatformId.DEFAULT_ORDER,
 
     // Paseo config (pairingUrl encrypted locally only)
@@ -168,6 +170,7 @@ data class PlatformSettings(
         VoicePlatformId.PASEO -> paseoEnabled
         VoicePlatformId.PHONE_ASSISTANT -> phoneAssistantEnabled
         VoicePlatformId.GEMINI_API -> geminiApiEnabled
+        VoicePlatformId.TASKER_INTENT -> taskerInputEnabled
     }
 }
 
@@ -233,6 +236,7 @@ class RinglySettingsStore(context: Context) {
             paseoEnabled = plainPrefs.getBoolean(KEY_PASEO_ENABLED, true),
             phoneAssistantEnabled = plainPrefs.getBoolean(KEY_PHONE_ASST_ENABLED, true),
             geminiApiEnabled = plainPrefs.getBoolean(KEY_GEMINI_API_ENABLED, true),
+            taskerInputEnabled = plainPrefs.getBoolean(KEY_TASKER_INPUT_ENABLED, false),
             platformPriority = VoicePlatformId.parseCsv(plainPrefs.getString(KEY_PLATFORM_PRIORITY, null)),
             paseoPairingUrl = securePrefs.getString(KEY_PASEO_URL, "").orEmpty(),
             paseoModel = plainPrefs.getString(KEY_PASEO_MODEL, "auto").orEmpty().ifBlank { "auto" },
@@ -278,6 +282,7 @@ class RinglySettingsStore(context: Context) {
             .putBoolean(KEY_PASEO_ENABLED, settings.paseoEnabled)
             .putBoolean(KEY_PHONE_ASST_ENABLED, settings.phoneAssistantEnabled)
             .putBoolean(KEY_GEMINI_API_ENABLED, settings.geminiApiEnabled)
+            .putBoolean(KEY_TASKER_INPUT_ENABLED, settings.taskerInputEnabled)
             .putString(KEY_PLATFORM_PRIORITY, VoicePlatformId.toCsv(settings.platformPriority))
             .putString(KEY_PASEO_MODEL, settings.paseoModel.trim().ifBlank { "auto" })
             .putString(KEY_PASEO_ACCOUNT, settings.paseoAccountId.trim().ifBlank { "auto" })
@@ -334,6 +339,7 @@ class RinglySettingsStore(context: Context) {
         private const val KEY_PASEO_ENABLED = "paseo_enabled"
         private const val KEY_PHONE_ASST_ENABLED = "phone_assistant_enabled"
         private const val KEY_GEMINI_API_ENABLED = "gemini_api_enabled"
+        private const val KEY_TASKER_INPUT_ENABLED = "tasker_input_enabled"
         private const val KEY_PLATFORM_PRIORITY = "platform_priority"
         private const val KEY_PASEO_MODEL = "paseo_model"
         private const val KEY_PASEO_ACCOUNT = "paseo_account_id"

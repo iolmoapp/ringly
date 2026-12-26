@@ -79,9 +79,11 @@ class Sr116ProtocolTest {
     fun defaultsMatchUserPriorityAndRoutingSpec() {
         val defaults = PlatformSettings()
         assertEquals(
-            listOf(VoicePlatformId.PASEO, VoicePlatformId.PHONE_ASSISTANT, VoicePlatformId.GEMINI_API),
+            listOf(VoicePlatformId.PASEO, VoicePlatformId.PHONE_ASSISTANT, VoicePlatformId.GEMINI_API, VoicePlatformId.TASKER_INTENT),
             defaults.platformPriority,
         )
+        assertFalse(defaults.taskerInputEnabled)
+        assertEquals("com.ringly.VOICE_INPUT", RingForegroundService.ACTION_TASKER_VOICE_INPUT)
         assertEquals(
             listOf(MicSourceId.RING, MicSourceId.EARBUDS, MicSourceId.PHONE),
             defaults.micInputOrder,

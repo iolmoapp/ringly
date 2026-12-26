@@ -433,6 +433,7 @@ class HealthRepository(context: Context) {
         batteryUnrestricted: Boolean = false,
         autostartConfigured: Boolean = false,
         companionBound: Boolean = false,
+        overlayPermissionGranted: Boolean = false,
         measuringHr: Boolean = false,
         measuringSpo2: Boolean = false,
         vitalsStatusText: String = "",
@@ -456,6 +457,7 @@ class HealthRepository(context: Context) {
             put("batteryUnrestricted", batteryUnrestricted)
             put("autostartConfigured", autostartConfigured)
             put("companionBound", companionBound)
+            put("overlayPermissionGranted", overlayPermissionGranted)
             put("measuringHr", measuringHr)
             put("measuringSpo2", measuringSpo2)
             if (vitalsStatusText.isNotBlank()) put("vitalsStatusText", vitalsStatusText)

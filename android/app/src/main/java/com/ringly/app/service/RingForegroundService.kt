@@ -1,5 +1,6 @@
 package com.ringly.app.service
 
+import android.app.ActivityOptions
 import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.Notification
@@ -11,6 +12,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.companion.CompanionDeviceManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -22,6 +24,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Base64
 import android.util.Log
 import android.view.InputDevice
@@ -83,6 +86,7 @@ data class RinglyUiState(
     val batteryUnrestricted: Boolean = false,
     val autostartConfigured: Boolean = false,
     val companionBound: Boolean = false,
+    val overlayPermissionGranted: Boolean = false,
     val earbudsConnected: Boolean = false,
     val earbudsHasMic: Boolean = false,
     val relayState: String = "disconnected",
@@ -572,6 +576,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 batteryUnrestricted = queryBatteryUnrestricted(),
                 autostartConfigured = store.getAutostartConfigured(),
                 companionBound = queryCompanionBound(),
+                overlayPermissionGranted = queryOverlayPermissionGranted(),
                 earbudsConnected = audio.isEarbudsOrHeadsetConnected(),
                 earbudsHasMic = audio.hasEarbudsWithMic(),
                 latestHr = health.latestHeartRate(),
@@ -926,6 +931,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             put("paseoEnabled", cfg.paseoEnabled)
             put("phoneAssistantEnabled", cfg.phoneAssistantEnabled)
             put("geminiApiEnabled", cfg.geminiApiEnabled)
+            put("taskerInputEnabled", cfg.taskerInputEnabled)
             put("platformPriority", JSONArray(cfg.platformPriority.map { it.id }))
             put("paseoModel", cfg.paseoModel)
             put("paseoAccountId", cfg.paseoAccountId)
@@ -1026,18 +1032,27 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val bat = queryBatteryUnrestricted()
         val auto = store.getAutostartConfigured()
         val bound = queryCompanionBound()
+        val overlay = queryOverlayPermissionGranted()
         val prev = currentState()
         updateState {
             copy(
                 batteryUnrestricted = bat,
                 autostartConfigured = auto,
                 companionBound = bound,
+                overlayPermissionGranted = overlay,
             )
         }
-        if (prev.batteryUnrestricted != bat || prev.autostartConfigured != auto || prev.companionBound != bound) {
+        if (prev.batteryUnrestricted != bat ||
+            prev.autostartConfigured != auto ||
+            prev.companionBound != bound ||
+            prev.overlayPermissionGranted != overlay
+        ) {
             scheduleHealthSync()
         }
     }
+
+    private fun queryOverlayPermissionGranted(): Boolean =
+        runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
 
     private fun queryBatteryUnrestricted(): Boolean =
         runCatching { powerManager.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
@@ -1721,18 +1736,115 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     }
 
     fun launchSystemGeminiAssistant() {
-        appendLog("ASST", "Launching Phone Gemini Assistant")
-        val voiceIntent = Intent(Intent.ACTION_VOICE_COMMAND).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        appendLog("ASST", "Launching Phone Gemini Assistant (overlay=${queryOverlayPermissionGranted()}, locked=${isDeviceLocked()})")
+        val baseFlags = Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+            Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+
+        val candidates = listOf(
+            Intent(Intent.ACTION_VOICE_COMMAND).apply { addFlags(baseFlags) },
+            Intent("android.speech.action.VOICE_SEARCH_HANDS_FREE").apply { addFlags(baseFlags) },
+            Intent(Intent.ACTION_ASSIST).apply { addFlags(baseFlags) },
+            Intent(Intent.ACTION_VOICE_COMMAND).apply {
+                setPackage("com.google.android.googlequicksearchbox")
+                addFlags(baseFlags)
+            },
+            Intent().apply {
+                component = ComponentName(
+                    "com.google.android.googlequicksearchbox",
+                    "com.google.android.apps.search.assistant.surfaces.voice.robin.main.MainActivity",
+                )
+                addFlags(baseFlags)
+            },
+        )
+
+        val chosen = candidates.firstOrNull { cand ->
+            runCatching { packageManager.resolveActivity(cand, 0) != null }.getOrDefault(false)
+        } ?: candidates.first()
+
+        val hasOverlay = queryOverlayPermissionGranted()
+        val locked = isDeviceLocked()
+
+        // Android 14/15 BAL opt-in bundle for PendingIntent / startActivity.
+        val balBundle = if (Build.VERSION.SDK_INT >= 34) {
+            runCatching {
+                ActivityOptions.makeBasic()
+                    .setPendingIntentCreatorBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+                    )
+                    .toBundle()
+            }.getOrNull()
+        } else {
+            null
         }
-        val assistIntent = Intent(Intent.ACTION_ASSIST).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { startActivity(voiceIntent) }.onFailure {
-            runCatching { startActivity(assistIntent) }.onFailure { err ->
-                appendLog("ERR", "Could not launch system assistant: ${err.message}")
+
+        val pi = PendingIntent.getActivity(
+            this,
+            4107,
+            chosen,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            balBundle,
+        )
+
+        val launchedDirect = runCatching {
+            if (Build.VERSION.SDK_INT >= 34 && balBundle != null) {
+                pi.send(this, 0, null, null, null, null, balBundle)
+            } else {
+                startActivity(chosen)
             }
+            true
+        }.getOrElse { err ->
+            appendLog("ASST", "PendingIntent send fallback (${err.message}); trying direct startActivity")
+            runCatching {
+                startActivity(chosen)
+                true
+            }.getOrDefault(false)
         }
+
+        // On Android 14/15 + HyperOS without Overlay permission (or when screen is locked), direct background
+        // startActivity can be silently dropped by BAL — also trigger a brief high-priority FullScreenIntent!
+        if (!hasOverlay || locked || !launchedDirect) {
+            postAssistantFullScreenLaunch(pi)
+        }
+    }
+
+    private fun postAssistantFullScreenLaunch(pi: PendingIntent) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notif = NotificationCompat.Builder(this, ASSIST_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("Ringly · Phone Gemini Assistant")
+            .setContentText("Tap to open Gemini Assistant (enable Overlay perm for instant launch)")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setTimeoutAfter(4_000L)
+            .setContentIntent(pi)
+            .setFullScreenIntent(pi, true)
+            .build()
+        runCatching { nm.notify(ASSIST_NOTIFICATION_ID, notif) }
+    }
+
+    fun triggerTaskerVoiceInput(source: String = "ring_hold", extraText: String = "") {
+        val st = currentState()
+        audio.playToneTap()
+        val extras = HashMap<String, String>().apply {
+            put("trigger", "voice_input")
+            put("source", source)
+            put("ring_name", st.ringName ?: "SR116")
+            put("battery", st.battery?.toString() ?: "-1")
+            put("steps", st.todaySteps?.steps?.toString() ?: "0")
+            put("hr", st.latestHr?.bpm?.toString() ?: "0")
+            put("connected", st.ringConnected.toString())
+            put("earbuds", st.earbudsConnected.toString())
+            if (extraText.isNotBlank()) put("text", extraText)
+        }
+        emitTaskerBroadcast(ACTION_TASKER_VOICE_INPUT, extras)
+        if (st.settings.taskerBroadcastsEnabled) {
+            emitTaskerBroadcast(ACTION_TASKER_GESTURE, extras + ("gesture" to "voice_input"))
+        }
+        updateState { copy(pttActive = false, pttStatusText = "Sent com.ringly.VOICE_INPUT to Tasker") }
+        appendLog("TASKER", "Broadcasted $ACTION_TASKER_VOICE_INPUT (source=$source)")
     }
 
     // --- Priority-Ordered Platform & Microphone Selection ---
@@ -1749,6 +1861,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 VoicePlatformId.PASEO -> if (relay.isConnected()) return VoicePlatformId.PASEO
                 VoicePlatformId.PHONE_ASSISTANT -> return VoicePlatformId.PHONE_ASSISTANT
                 VoicePlatformId.GEMINI_API -> if (cfg.geminiApiKey.isNotBlank()) return VoicePlatformId.GEMINI_API
+                VoicePlatformId.TASKER_INTENT -> return VoicePlatformId.TASKER_INTENT
             }
         }
         return null
@@ -1817,11 +1930,15 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             return
         }
 
-        // If the highest-priority available platform is Phone Gemini Assistant, launch immediately!
+        // If the highest-priority available platform is Phone Gemini Assistant or Tasker Input, fire immediately!
         if (target == VoicePlatformId.PHONE_ASSISTANT) {
             audio.playToneTap()
             updateState { copy(pttActive = false, pttStatusText = "Launched Phone Gemini Assistant") }
             launchSystemGeminiAssistant()
+            return
+        }
+        if (target == VoicePlatformId.TASKER_INTENT) {
+            triggerTaskerVoiceInput(source = if (fromRing) "ring_hold" else "app_ptt")
             return
         }
 
@@ -1913,6 +2030,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             "paseo" -> VoicePlatformId.PASEO
             "gemini", "gemini_api" -> VoicePlatformId.GEMINI_API
             "phone_assistant" -> VoicePlatformId.PHONE_ASSISTANT
+            "tasker_intent" -> VoicePlatformId.TASKER_INTENT
             else -> null
         }
         val target = resolveActivePlatform(cfg, forced)
@@ -1920,6 +2038,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             VoicePlatformId.PASEO -> sendToPaseo(pcmBytes = null, textPrompt = prompt, sourceLabel = "phone_mic")
             VoicePlatformId.GEMINI_API -> runGeminiApi(pcm16 = null, textPrompt = prompt)
             VoicePlatformId.PHONE_ASSISTANT -> launchSystemGeminiAssistant()
+            VoicePlatformId.TASKER_INTENT -> triggerTaskerVoiceInput(source = "text_ptt", extraText = prompt)
             null -> {
                 updateState { copy(pttStatusText = "No enabled voice platform available") }
                 audio.playToneError()
@@ -1945,6 +2064,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             VoicePlatformId.PHONE_ASSISTANT -> {
                 lastCapturedPcmForFallback = null
                 launchSystemGeminiAssistant()
+            }
+            VoicePlatformId.TASKER_INTENT -> {
+                lastCapturedPcmForFallback = null
+                triggerTaskerVoiceInput(source = sourceLabel)
             }
             null -> {
                 lastCapturedPcmForFallback = null
@@ -2114,6 +2237,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 batteryUnrestricted = queryBatteryUnrestricted(),
                 autostartConfigured = store.getAutostartConfigured(),
                 companionBound = queryCompanionBound(),
+                overlayPermissionGranted = queryOverlayPermissionGranted(),
                 earbudsConnected = audio.isEarbudsOrHeadsetConnected(),
                 earbudsHasMic = audio.hasEarbudsWithMic(),
                 measuringHr = if (connected) measuringHr else false,
@@ -2658,6 +2782,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     lastCapturedPcmForFallback = null
                     appendLog("WARN", "Paseo error ($error) -> falling back to Phone Gemini Assistant")
                     launchSystemGeminiAssistant()
+                } else if (nextPlatform == VoicePlatformId.TASKER_INTENT) {
+                    lastCapturedPcmForFallback = null
+                    appendLog("WARN", "Paseo error ($error) -> falling back to Tasker Input")
+                    triggerTaskerVoiceInput(source = "paseo_fallback", extraText = transcript)
                 } else {
                     lastCapturedPcmForFallback = null
                     audio.playToneError()
@@ -2740,6 +2868,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     paseoEnabled = o.optBoolean("paseoEnabled", cur.paseoEnabled),
                     phoneAssistantEnabled = o.optBoolean("phoneAssistantEnabled", cur.phoneAssistantEnabled),
                     geminiApiEnabled = o.optBoolean("geminiApiEnabled", cur.geminiApiEnabled),
+                    taskerInputEnabled = o.optBoolean("taskerInputEnabled", cur.taskerInputEnabled),
                     platformPriority = parsedPrio,
                     paseoModel = o.optString("paseoModel", cur.paseoModel).ifBlank { cur.paseoModel },
                     paseoAccountId = o.optString("paseoAccountId", cur.paseoAccountId).ifBlank { "auto" },
@@ -2787,6 +2916,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 "reconnect_ring" -> connectRing()
                 "disconnect_ring" -> disconnectRing()
                 "export_health_connect" -> exportHealthConnect(manual = true)
+                "test_assistant" -> launchSystemGeminiAssistant()
+                "test_tasker_input" -> triggerTaskerVoiceInput(source = "paseo_test")
             }
         }
     }
@@ -2822,6 +2953,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             batteryUnrestricted = st.batteryUnrestricted,
             autostartConfigured = st.autostartConfigured,
             companionBound = st.companionBound,
+            overlayPermissionGranted = st.overlayPermissionGranted,
             measuringHr = st.measuringHr,
             measuringSpo2 = st.measuringSpo2,
             vitalsStatusText = st.vitalsMeasureStatus,
@@ -2873,6 +3005,14 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         if (nm.getNotificationChannel(REPLY_CHANNEL_ID) == null) {
             nm.createNotificationChannel(
                 NotificationChannel(REPLY_CHANNEL_ID, "Ringly Voice Replies", NotificationManager.IMPORTANCE_DEFAULT),
+            )
+        }
+        if (nm.getNotificationChannel(ASSIST_CHANNEL_ID) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(ASSIST_CHANNEL_ID, "Ringly Assistant Launch", NotificationManager.IMPORTANCE_HIGH).apply {
+                    setSound(null, null)
+                    enableVibration(false)
+                },
             )
         }
     }
@@ -3054,9 +3194,11 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         private const val EXTRA_PREV_VOLUME_STREAM_VALUE = "android.media.EXTRA_PREV_VOLUME_STREAM_VALUE"
         private const val CHANNEL_ID = "ringly_service"
         private const val REPLY_CHANNEL_ID = "ringly_replies"
+        private const val ASSIST_CHANNEL_ID = "ringly_assistant_launch"
         private const val NOTIFICATION_ID = 4101
         private const val REPLY_NOTIFICATION_ID = 4102
         private const val VITALS_RESULT_NOTIFICATION_ID = 4106
+        private const val ASSIST_NOTIFICATION_ID = 4107
         private const val NOTIFICATION_WATCHDOG_MS = 3_000L
         private const val ACTION_NOTIFICATION_DISMISSED = "com.ringly.action.NOTIFICATION_DISMISSED"
 
@@ -3144,6 +3286,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         // Tasker Event Intents
         const val ACTION_TASKER_GESTURE = "com.ringly.GESTURE"
         const val ACTION_TASKER_PTT = "com.ringly.PTT"
+        const val ACTION_TASKER_VOICE_INPUT = "com.ringly.VOICE_INPUT"
         const val ACTION_TASKER_TAP_1 = "com.ringly.TAP_1"
         const val ACTION_TASKER_TAP_2 = "com.ringly.TAP_2"
         const val ACTION_TASKER_TAP_3 = "com.ringly.TAP_3"

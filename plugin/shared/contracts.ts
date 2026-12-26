@@ -159,6 +159,7 @@ export const ringDeviceSchema = z.object({
   findingRing: z.boolean().optional(),
   earbudsConnected: z.boolean().optional(),
   earbudsHasMic: z.boolean().optional(),
+  readLogsGranted: z.boolean().optional(),
   measuringHr: z.boolean().optional(),
   measuringSpo2: z.boolean().optional(),
   syncingSteps: z.boolean().optional(),

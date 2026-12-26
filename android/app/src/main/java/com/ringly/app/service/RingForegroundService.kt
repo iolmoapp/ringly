@@ -494,8 +494,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     // --- Public control API ---
 
     fun ensureHidMonitorStarted(): Boolean {
+        val prev = currentState().physicalTapCaptureActive
         val active = if (hidMonitor.isActive()) true else hidMonitor.start()
         updateState { copy(physicalTapCaptureActive = active) }
+        if (active != prev) scheduleHealthSync()
         return active
     }
 
@@ -1729,6 +1731,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             findingRing = st.findingRing,
             earbudsConnected = st.earbudsConnected,
             earbudsHasMic = st.earbudsHasMic,
+            readLogsGranted = st.physicalTapCaptureActive,
             measuringHr = st.measuringHr,
             measuringSpo2 = st.measuringSpo2,
             syncingSteps = st.syncingSteps,

@@ -570,6 +570,7 @@ export function createRinglyScreen(
     const isPaseoConnected = !statusQuery.isError && Boolean(data);
     const isBudsConnected = Boolean(device?.earbudsConnected);
     const isBudsHasMic = Boolean(device?.earbudsHasMic);
+    const isLogsGranted = Boolean(device?.readLogsGranted);
     const isFinding = findingLocal ?? Boolean(device?.findingRing);
 
     const measuringHr = Boolean(device?.measuringHr) || optimisticMeasuring.hr;
@@ -1501,6 +1502,7 @@ export function createRinglyScreen(
             <StatusPill text={ringPillText} active={isRingConnected} />
             <StatusPill text="Paseo" active={isPaseoConnected} />
             <StatusPill text="Buds" active={isBudsConnected} />
+            <StatusPill text="Logs" active={isLogsGranted} />
           </View>
 
           {toastText && (

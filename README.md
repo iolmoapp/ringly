@@ -51,7 +51,7 @@ paseo plugin install github:iolmoapp/ringly:plugin --ref main
 
 ### 2. Install the Ringly Android App
 
-1. Download **`Ringly-v1.1.0.apk`** from [GitHub Releases](https://github.com/iolmoapp/ringly/releases/latest) (Android 8.0+ / API 26+).
+1. Download the latest **`Ringly-v*.apk`** from [GitHub Releases](https://github.com/iolmoapp/ringly/releases/latest) (Android 8.0+ / API 26+).
 2. Open **Ringly**, grant Bluetooth, Microphone, and Notification permissions, and let it connect to your `SR116` smart ring.
 3. Pair with Paseo under **Platforms → Paseo Relay** by pasting your Paseo pairing URL and tapping **Connect**.
 4. *(Optional, for global background 1×–3× physical tap capture without AccessibilityService)* Grant `READ_LOGS` **once** (persists across reboots and in-place updates):

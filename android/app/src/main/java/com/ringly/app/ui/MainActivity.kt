@@ -77,10 +77,11 @@ class MainActivity : AppCompatActivity() {
     private val tabContainers = ArrayList<View>()
     private val tabButtons = ArrayList<TextView>()
 
-    // Header pills (strictly green = connected, grey = not connected)
+    // Header pills (strictly green = active/allowed, grey = inactive)
     private lateinit var tvRingPill: TextView
     private lateinit var tvRelayPill: TextView
     private lateinit var tvBudsPill: TextView
+    private lateinit var tvLogsPill: TextView
 
     // Tab 0: Platforms
     private lateinit var tvVoiceLangVal: TextView
@@ -308,11 +309,11 @@ class MainActivity : AppCompatActivity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(14), dp(16), dp(10))
+            setPadding(dp(14), dp(14), dp(12), dp(10))
         }
         val brand = TextView(this).apply {
             text = "Ringly"
-            textSize = 22f
+            textSize = 21f
             setTextColor(COLOR_TEXT)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -320,11 +321,23 @@ class MainActivity : AppCompatActivity() {
         tvRingPill = makeStatusPill("Ring OFF")
         tvRelayPill = makeStatusPill("Paseo")
         tvBudsPill = makeStatusPill("Buds")
+        tvLogsPill = makeStatusPill("Logs").apply {
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                if (latestState.physicalTapCaptureActive) {
+                    toast("READ_LOGS allowed (1x–4x background taps active)")
+                } else {
+                    onGrantViaShizukuClicked()
+                }
+            }
+            attachPressScale(this)
+        }
 
         header.addView(brand)
-        header.addView(tvRingPill, wrapLp(left = 6))
-        header.addView(tvRelayPill, wrapLp(left = 6))
-        header.addView(tvBudsPill, wrapLp(left = 6))
+        header.addView(tvRingPill, wrapLp(left = 4))
+        header.addView(tvRelayPill, wrapLp(left = 4))
+        header.addView(tvBudsPill, wrapLp(left = 4))
+        header.addView(tvLogsPill, wrapLp(left = 4))
         root.addView(header)
 
         // Content container: 0 = Platforms (left), 1 = Orbit (middle), 2 = Settings (right)
@@ -1436,6 +1449,7 @@ class MainActivity : AppCompatActivity() {
                 if (relayActive) COLOR_EMERALD else COLOR_GREY_OFF,
             )
             updatePill(tvBudsPill, "Buds", if (st.earbudsConnected) COLOR_EMERALD else COLOR_GREY_OFF)
+            updatePill(tvLogsPill, "Logs", if (st.physicalTapCaptureActive) COLOR_EMERALD else COLOR_GREY_OFF)
 
             // Tab 0: Platforms
             tvVoiceLangVal.text = when (st.settings.voiceLanguage) {
@@ -2346,11 +2360,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun makeStatusPill(text: String): TextView = TextView(this).apply {
         this.text = text
-        textSize = 11f
+        textSize = 10.5f
         maxLines = 1
         setTextColor(COLOR_GREY_OFF)
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        setPadding(dp(9), dp(4), dp(9), dp(4))
+        setPadding(dp(8), dp(4), dp(8), dp(4))
         background = makeRoundedRect(COLOR_SURFACE, COLOR_SURFACE_BORDER, 99)
     }
 

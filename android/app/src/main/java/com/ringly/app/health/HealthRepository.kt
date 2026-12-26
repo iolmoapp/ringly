@@ -168,6 +168,7 @@ class HealthRepository(context: Context) {
         findingRing: Boolean = false,
         earbudsConnected: Boolean = false,
         earbudsHasMic: Boolean = false,
+        readLogsGranted: Boolean = false,
         measuringHr: Boolean = false,
         measuringSpo2: Boolean = false,
         syncingSteps: Boolean = false,
@@ -185,6 +186,7 @@ class HealthRepository(context: Context) {
             put("findingRing", findingRing)
             put("earbudsConnected", earbudsConnected)
             put("earbudsHasMic", earbudsHasMic)
+            put("readLogsGranted", readLogsGranted)
             put("measuringHr", measuringHr)
             put("measuringSpo2", measuringSpo2)
             put("syncingSteps", syncingSteps)

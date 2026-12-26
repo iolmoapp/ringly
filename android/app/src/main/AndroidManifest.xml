@@ -72,6 +72,15 @@
             android:exported="true"
             android:foregroundServiceType="connectedDevice|microphone" />
 
+        <receiver
+            android:name=".service.RingReconnectReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"

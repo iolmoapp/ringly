@@ -136,6 +136,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnShizukuGrant: Button
     private lateinit var btnRingConnect: Button
     private var shizukuGrantInFlight = false
+    private var pendingShizukuAutoGrant = false
     private lateinit var tvRowHoldVal: TextView
     private lateinit var tvRowTap1Val: TextView
     private lateinit var tvRowTap2Val: TextView
@@ -162,7 +163,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
-        runOnUiThread { render(latestState) }
+        runOnUiThread {
+            render(latestState)
+            if (pendingShizukuAutoGrant && !shizukuGrantInFlight && !ShizukuPermissionHelper.hasReadLogs(this)) {
+                pendingShizukuAutoGrant = false
+                onGrantViaShizukuClicked()
+            }
+        }
     }
 
     private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
@@ -215,6 +222,13 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         RingForegroundService.instance?.ensureHidMonitorStarted()
         render(latestState)
+        if (pendingShizukuAutoGrant && !shizukuGrantInFlight) {
+            val st = ShizukuPermissionHelper.getState(this)
+            if (st == ShizukuGrantState.READY || st == ShizukuGrantState.PERMISSION_REQUIRED) {
+                pendingShizukuAutoGrant = false
+                onGrantViaShizukuClicked()
+            }
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -237,7 +251,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startRingService() {
-        ContextCompat.startForegroundService(this, Intent(this, RingForegroundService::class.java))
+        val intent = Intent(this, RingForegroundService::class.java)
+        runCatching {
+            // Activity is in foreground: regular startService avoids flashing a persistent notification while ring is offline.
+            startService(intent)
+        }.onFailure {
+            intent.putExtra(RingForegroundService.EXTRA_STARTED_AS_FGS, true)
+            ContextCompat.startForegroundService(this, intent)
+        }
     }
 
     private fun requestNeededPermissions() {
@@ -2419,9 +2440,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             ShizukuGrantState.NOT_RUNNING -> {
+                pendingShizukuAutoGrant = true
                 if (ShizukuPermissionHelper.launchShizukuApp(this)) {
-                    toast("Start Shizuku, then return and tap Grant via Shizuku")
+                    toast("Start Shizuku, then return — Ringly will grant automatically")
                 } else {
+                    pendingShizukuAutoGrant = false
                     showShizukuSetupDialog()
                 }
             }

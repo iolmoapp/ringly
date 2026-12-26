@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -139,6 +140,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private var findingRingActive = false
     private var hrMeasureStartedMs = 0L
     private var spo2MeasureStartedMs = 0L
+    private var isForegroundActive = false
+
+    private val offlineDismissRunnable = Runnable {
+        if (!currentState().ringConnected) {
+            stopForegroundNotification()
+        }
+    }
 
     private val hidPermissionWatchRunnable = object : Runnable {
         override fun run() {
@@ -352,7 +360,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
 
         ensureNotificationChannels()
-        startForegroundCompat()
+        // Keep persistent notification hidden until the SR116 ring is actually connected.
 
         if (loaded.paseoPairingUrl.isNotBlank() && loaded.paseoEnabled) {
             relay.connect(loaded.paseoPairingUrl)
@@ -369,6 +377,20 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val startedAsFgs = intent?.getBooleanExtra(EXTRA_STARTED_AS_FGS, false) == true
+        if (startedAsFgs) {
+            // Satisfy Android's 5s startForegroundService contract, then auto-dismiss if ring doesn't connect.
+            startForegroundCompat()
+            mainHandler.removeCallbacks(offlineDismissRunnable)
+            if (!currentState().ringConnected) {
+                mainHandler.postDelayed(offlineDismissRunnable, 12_000L)
+            }
+        } else if (currentState().ringConnected) {
+            startForegroundCompat()
+        } else {
+            stopForegroundNotification()
+        }
+
         val hidReady = ensureHidMonitorStarted()
         updateState {
             copy(
@@ -1037,6 +1059,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             emitTaskerBroadcast(ACTION_TASKER_HOLD_START, mapOf("from_ring" to fromRing.toString()))
             emitTaskerBroadcast(ACTION_TASKER_PTT, mapOf("event" to "ptt_down", "from_ring" to fromRing.toString()))
         }
+        if (currentState().ringConnected) {
+            startForegroundCompat(requireMicType = true)
+        }
         refreshNotification()
     }
 
@@ -1268,7 +1293,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             )
         }
         appendLog("BLE", detail)
-        refreshNotification()
+        mainHandler.removeCallbacks(offlineDismissRunnable)
+        if (connected) {
+            startForegroundCompat()
+        } else {
+            stopForegroundNotification()
+        }
         if (connected) {
             ringAudioRejectedForConn = false
             mainHandler.postDelayed({
@@ -1362,6 +1392,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     )
                 }
                 appendLog("HR", "${packet.bpm} bpm")
+                refreshNotification()
                 scheduleHealthSync()
             }
             is Sr116Protocol.Packet.Spo2 -> {
@@ -1379,6 +1410,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     )
                 }
                 appendLog("SPO2", "${packet.percent}%")
+                refreshNotification()
                 scheduleHealthSync()
             }
             is Sr116Protocol.Packet.Spo2Finished -> {
@@ -1403,6 +1435,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     )
                 }
                 appendLog("STEP", "${packet.steps} steps, ${packet.calories} kcal")
+                refreshNotification()
                 scheduleHealthSync()
             }
             is Sr116Protocol.Packet.StepHistory -> {
@@ -1410,6 +1443,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 if (maxEntry != null && maxEntry.steps > 0 && maxEntry.timestampMs > 0L) {
                     health.updateSteps(maxEntry.timestampMs, maxEntry.steps, maxEntry.distanceMeters, maxEntry.calories, authoritative = false)
                     updateState { copy(todaySteps = health.todaySteps(), healthRevision = System.currentTimeMillis()) }
+                    refreshNotification()
                     scheduleHealthSync()
                 }
                 if (packet.currentPacket == packet.totalPackets) {
@@ -1441,6 +1475,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 }
                 if (packet.currentPacket == packet.totalPackets) {
                     appendLog("HEALTH", "Synced periodic vitals")
+                    refreshNotification()
                     scheduleHealthSync()
                     maybeRunDailyHealthConnectExport()
                 }
@@ -1771,9 +1806,14 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val ringPart = if (st.ringConnected) {
             "${st.ringName ?: "SR116"} ${st.battery?.let { "$it%" } ?: ""}".trim()
         } else {
-            "Ring offline"
+            "Connecting…"
         }
         val relayPart = if (st.relayState == "connected") "Paseo online" else "Fallback ready"
+        val healthLine = formatNotificationHealthLine(
+            hrBpm = st.latestHr?.bpm,
+            steps = st.todaySteps?.steps,
+            spo2Percent = st.latestSpo2?.percent,
+        )
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -1783,28 +1823,57 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("Ringly · $ringPart · $relayPart")
-            .setContentText(if (st.pttActive) st.pttStatusText else st.lastGestureText)
+            .setContentText(if (st.pttActive) st.pttStatusText else healthLine)
             .setOngoing(true)
             .setContentIntent(openIntent)
             .build()
     }
 
-    private fun startForegroundCompat() {
+    private fun startForegroundCompat(requireMicType: Boolean = false) {
         val notif = buildNotification()
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(
-                NOTIFICATION_ID,
-                notif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notif)
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= 34) {
+                val fullTypes =
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                try {
+                    startForeground(NOTIFICATION_ID, notif, fullTypes)
+                } catch (sec: SecurityException) {
+                    // Android 14+ blocks background microphone FGS unless exempted; keep connectedDevice alive.
+                    if (requireMicType) Log.w(TAG, "Mic FGS restricted in background: ${sec.message}")
+                    startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                }
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
+            }
+            true
+        }.getOrElse { err ->
+            Log.w(TAG, "startForeground skipped: ${err.message}")
+            false
         }
+        if (started) isForegroundActive = true
+    }
+
+    private fun stopForegroundNotification() {
+        if (isForegroundActive) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            isForegroundActive = false
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { nm.cancel(NOTIFICATION_ID) }
     }
 
     private fun refreshNotification() {
+        if (!currentState().ringConnected) {
+            if (isForegroundActive) stopForegroundNotification()
+            return
+        }
+        if (!isForegroundActive) {
+            startForegroundCompat()
+            return
+        }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification())
+        runCatching { nm.notify(NOTIFICATION_ID, buildNotification()) }
     }
 
     companion object {
@@ -1848,6 +1917,18 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         const val EXTRA_SLOT = "slot"
         const val EXTRA_GESTURE_ACTION = "gesture_action"
         const val EXTRA_TAP_COUNT = "tap_count"
+        const val EXTRA_STARTED_AS_FGS = "started_as_fgs"
+
+        fun formatNotificationHealthLine(
+            hrBpm: Int?,
+            steps: Int?,
+            spo2Percent: Int?,
+        ): String {
+            val hr = hrBpm?.let { "♥ $it bpm" } ?: "♥ -- bpm"
+            val st = steps?.let { "${NumberFormat.getIntegerInstance(Locale.US).format(it)} steps" } ?: "-- steps"
+            val ox = spo2Percent?.let { "SpO2 $it%" } ?: "SpO2 --%"
+            return "$hr · $st · $ox"
+        }
 
         // Tasker Event Intents
         const val ACTION_TASKER_GESTURE = "com.ringly.GESTURE"

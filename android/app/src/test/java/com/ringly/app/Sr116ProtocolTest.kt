@@ -11,6 +11,7 @@ import com.ringly.app.config.SpeakPolicy
 import com.ringly.app.config.VoicePlatformId
 import com.ringly.app.input.RingHidTapMonitor
 import com.ringly.app.input.ShizukuPermissionHelper
+import com.ringly.app.service.RingForegroundService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -156,5 +157,17 @@ class Sr116ProtocolTest {
             ShizukuPermissionHelper.ADB_GRANT_CMD,
         )
         assertEquals("custom failure", ShizukuPermissionHelper.formatGrantError("ERR: custom failure"))
+    }
+
+    @Test
+    fun formatsPersistentNotificationHealthStats() {
+        assertEquals(
+            "♥ 72 bpm · 3,420 steps · SpO2 98%",
+            RingForegroundService.formatNotificationHealthLine(72, 3420, 98),
+        )
+        assertEquals(
+            "♥ -- bpm · -- steps · SpO2 --%",
+            RingForegroundService.formatNotificationHealthLine(null, null, null),
+        )
     }
 }

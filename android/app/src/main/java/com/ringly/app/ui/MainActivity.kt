@@ -343,25 +343,47 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openOverlayPermissionSettings() {
-        if (Settings.canDrawOverlays(this)) {
-            toast("Overlay permission already granted — background Assistant launch enabled")
-            return
-        }
-        runCatching {
-            startActivity(
-                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
-                    data = Uri.parse("package:$packageName")
-                },
-            )
-            toast("Enable Display over other apps for Ringly")
-        }.onFailure {
+        if (!Settings.canDrawOverlays(this)) {
             runCatching {
                 startActivity(
-                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
                         data = Uri.parse("package:$packageName")
                     },
                 )
+                toast("Enable Display over other apps for Ringly")
+            }.onFailure {
+                openAppDetailsSettings()
             }
+            return
+        }
+        // On Xiaomi HyperOS, background Assistant launch also needs "Display pop-up windows while running in the background"
+        // under Other permissions (miui.intent.action.APP_PERM_EDITOR).
+        val openedHyperOsPerms = runCatching {
+            startActivity(
+                Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                    setClassName(
+                        "com.miui.securitycenter",
+                        "com.miui.permcenter.permissions.PermissionsEditorActivity",
+                    )
+                    putExtra("extra_pkgname", packageName)
+                },
+            )
+            true
+        }.getOrDefault(false)
+        if (openedHyperOsPerms) {
+            toast("Enable 'Display pop-up windows while running in the background'")
+        } else {
+            toast("Overlay permission already granted — background Assistant launch enabled")
+        }
+    }
+
+    private fun openAppDetailsSettings() {
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                },
+            )
         }
     }
 
@@ -894,7 +916,9 @@ class MainActivity : AppCompatActivity() {
                     asstBtns.addView(overlayBtn, weightLp(1f, right = 6))
                     asstBtns.addView(
                         makeSecondaryButton("Test Assistant") {
-                            RingForegroundService.instance?.launchSystemGeminiAssistant()
+                            val summary = RingForegroundService.instance?.launchSystemGeminiAssistant(callerActivity = this)
+                                ?: "Service not ready"
+                            toast(summary)
                         },
                         weightLp(1f),
                     )

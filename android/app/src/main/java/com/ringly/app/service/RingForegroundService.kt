@@ -1735,77 +1735,91 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
-    fun launchSystemGeminiAssistant() {
-        appendLog("ASST", "Launching Phone Gemini Assistant (overlay=${queryOverlayPermissionGranted()}, locked=${isDeviceLocked()})")
-        val baseFlags = Intent.FLAG_ACTIVITY_NEW_TASK or
-            Intent.FLAG_ACTIVITY_CLEAR_TOP or
-            Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
-
-        val candidates = listOf(
-            Intent(Intent.ACTION_VOICE_COMMAND).apply { addFlags(baseFlags) },
-            Intent("android.speech.action.VOICE_SEARCH_HANDS_FREE").apply { addFlags(baseFlags) },
-            Intent(Intent.ACTION_ASSIST).apply { addFlags(baseFlags) },
-            Intent(Intent.ACTION_VOICE_COMMAND).apply {
-                setPackage("com.google.android.googlequicksearchbox")
-                addFlags(baseFlags)
-            },
-            Intent().apply {
-                component = ComponentName(
-                    "com.google.android.googlequicksearchbox",
-                    "com.google.android.apps.search.assistant.surfaces.voice.robin.main.MainActivity",
-                )
-                addFlags(baseFlags)
-            },
-        )
-
-        val chosen = candidates.firstOrNull { cand ->
-            runCatching { packageManager.resolveActivity(cand, 0) != null }.getOrDefault(false)
-        } ?: candidates.first()
-
+    fun launchSystemGeminiAssistant(callerActivity: Context? = null): String {
         val hasOverlay = queryOverlayPermissionGranted()
         val locked = isDeviceLocked()
+        appendLog("ASST", "Launching Phone Gemini Assistant (fromActivity=${callerActivity != null}, overlay=$hasOverlay, locked=$locked)")
 
-        // Android 14/15 BAL opt-in bundle for PendingIntent / startActivity.
-        val balBundle = if (Build.VERSION.SDK_INT >= 34) {
-            runCatching {
-                ActivityOptions.makeBasic()
-                    .setPendingIntentCreatorBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
-                    )
-                    .toBundle()
-            }.getOrNull()
-        } else {
-            null
-        }
-
-        val pi = PendingIntent.getActivity(
-            this,
-            4107,
-            chosen,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            balBundle,
-        )
-
-        val launchedDirect = runCatching {
-            if (Build.VERSION.SDK_INT >= 34 && balBundle != null) {
-                pi.send(this, 0, null, null, null, null, balBundle)
-            } else {
-                startActivity(chosen)
+        val candidates = ArrayList<Pair<String, Intent>>().apply {
+            add("ACTION_VOICE_COMMAND" to Intent(Intent.ACTION_VOICE_COMMAND))
+            add("ACTION_VOICE_ASSIST" to Intent("android.intent.action.VOICE_ASSIST"))
+            add("ACTION_ASSIST" to Intent(Intent.ACTION_ASSIST))
+            add("VOICE_SEARCH_HANDS_FREE" to Intent("android.speech.action.VOICE_SEARCH_HANDS_FREE"))
+            packageManager.getLaunchIntentForPackage("com.google.android.apps.bard")?.let {
+                add("Gemini App" to it)
             }
-            true
-        }.getOrElse { err ->
-            appendLog("ASST", "PendingIntent send fallback (${err.message}); trying direct startActivity")
-            runCatching {
-                startActivity(chosen)
-                true
-            }.getOrDefault(false)
+            packageManager.getLaunchIntentForPackage("com.google.android.googlequicksearchbox")?.let {
+                add("Google App" to it)
+            }
         }
 
-        // On Android 14/15 + HyperOS without Overlay permission (or when screen is locked), direct background
-        // startActivity can be silently dropped by BAL — also trigger a brief high-priority FullScreenIntent!
-        if (!hasOverlay || locked || !launchedDirect) {
+        // Prefer resolved candidates first, then fall back to trying raw ACTION_VOICE_COMMAND / ACTION_ASSIST directly.
+        val resolvedList = candidates.mapNotNull { (label, raw) ->
+            val info = runCatching { packageManager.resolveActivity(raw, 0) }.getOrNull()
+            if (info != null) Triple(label, raw, info.activityInfo?.packageName ?: "system") else null
+        }
+        val toTry = if (resolvedList.isNotEmpty()) {
+            resolvedList
+        } else {
+            listOf(
+                Triple("ACTION_VOICE_COMMAND", Intent(Intent.ACTION_VOICE_COMMAND), "unresolved"),
+                Triple("ACTION_ASSIST", Intent(Intent.ACTION_ASSIST), "unresolved"),
+            )
+        }
+
+        var chosenIntent: Intent? = null
+        var launchSummary = "No assistant handler found"
+        var launched = false
+
+        for ((label, baseIntent, pkg) in toTry) {
+            val intent = Intent(baseIntent).apply {
+                // Keep flags minimal (ONLY NEW_TASK when launching from Service) — CLEAR_TOP breaks Gemini overlays!
+                if (callerActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val ok = runCatching {
+                if (callerActivity != null) {
+                    callerActivity.startActivity(intent)
+                } else {
+                    startActivity(intent)
+                }
+                true
+            }.getOrElse { err ->
+                appendLog("ASST", "$label ($pkg) threw ${err.javaClass.simpleName}: ${err.message}")
+                false
+            }
+            if (ok) {
+                chosenIntent = Intent(baseIntent).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                launchSummary = "Launched $label ($pkg)"
+                launched = true
+                appendLog("ASST", launchSummary)
+                break
+            }
+        }
+
+        // For background triggers (ring hold / 3x tap) on Android 14/15 + HyperOS when locked or missing
+        // HyperOS "Display pop-up windows in background", also post a 4s FullScreenIntent with both creator+sender BAL opt-in.
+        if (callerActivity == null && chosenIntent != null && (!hasOverlay || locked || !launched)) {
+            val creatorBundle = if (Build.VERSION.SDK_INT >= 34) {
+                runCatching {
+                    ActivityOptions.makeBasic()
+                        .setPendingIntentCreatorBackgroundActivityStartMode(
+                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+                        )
+                        .toBundle()
+                }.getOrNull()
+            } else {
+                null
+            }
+            val pi = PendingIntent.getActivity(
+                this,
+                4107,
+                chosenIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                creatorBundle,
+            )
             postAssistantFullScreenLaunch(pi)
         }
+        return launchSummary
     }
 
     private fun postAssistantFullScreenLaunch(pi: PendingIntent) {

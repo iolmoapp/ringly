@@ -73,7 +73,7 @@ const C_DANGER_SOFT = "rgba(248, 113, 113, 0.16)";
 const GESTURE_OPTIONS: Array<{ id: SyncedSettings["holdAction"]; label: string }> = [
   { id: "paseo_ptt", label: "Voice Assistant (Priority Order)" },
   { id: "gemini_voice", label: "Direct Gemini API" },
-  { id: "system_assistant", label: "Phone Gemini Assistant" },
+  { id: "system_assistant", label: "Assistant" },
   { id: "media_play_pause", label: "Media Play / Pause" },
   { id: "media_next", label: "Media Next Track" },
   { id: "media_prev", label: "Media Previous Track" },
@@ -151,7 +151,7 @@ function formatAutoArchive(mins: number): string {
 
 const PLATFORM_META: Record<VoicePlatformId, { label: string; subtitle: string }> = {
   paseo: { label: "Paseo Relay", subtitle: "Mac agents + native tools via E2EE" },
-  phone_assistant: { label: "Phone Gemini Assistant", subtitle: "On-device assistant overlay (default fallback)" },
+  phone_assistant: { label: "Assistant", subtitle: "On-device digital assistant overlay (default fallback)" },
   gemini_api: { label: "Gemini API", subtitle: "Direct multimodal API (encrypted key)" },
   tasker_intent: { label: "Tasker Input", subtitle: "Broadcasts com.ringly.VOICE_INPUT to Tasker" },
 };
@@ -618,7 +618,7 @@ export function createRinglyScreen(
           reconnect_ring: "Connecting to SR116…",
           disconnect_ring: "Disconnected ring",
           export_health_connect: "Exporting vitals to Health Connect…",
-          test_assistant: "Launching Phone Gemini Assistant on phone…",
+          test_assistant: "Launching Assistant on phone…",
           test_tasker_input: "Broadcasted com.ringly.VOICE_INPUT on phone",
         };
         showToast(labels[cmd] ?? "Sent to Ringly Android");
@@ -1986,8 +1986,9 @@ export function createRinglyScreen(
                       {plat === "phone_assistant" && (
                         <View style={{ marginTop: 8, gap: 10 }}>
                           <Text style={{ color: C_MUTED, fontSize: 12 }}>
-                            Launches your phone's built-in Gemini Assistant via ACTION_VOICE_COMMAND. Grant Overlay
-                            permission once on your phone so Android 15 / HyperOS allows instant background launch.
+                            Launches your phone's default Assistant (Gemini / Google via ACTION_WEB_SEARCH &amp;
+                            ACTION_ASSIST). Grant Overlay + HyperOS background pop-up permission once on your phone
+                            for instant launch from your ring.
                           </Text>
                           <View style={{ flexDirection: "row", gap: 8 }}>
                             <Pressable
@@ -2045,7 +2046,7 @@ export function createRinglyScreen(
                         <View style={{ marginTop: 8, gap: 8 }}>
                           <Text style={{ color: C_MUTED, fontSize: 12 }}>
                             Fires com.ringly.VOICE_INPUT when your ring triggers voice input (or as fallback). Pair
-                            with Tasker's Voice Command action to launch Phone AI Assistant or custom flows.
+                            with Tasker's Voice Command action to launch Assistant or custom flows.
                           </Text>
                           <Pressable
                             onPress={() => commandMutation.mutate("test_tasker_input")}
@@ -2084,7 +2085,7 @@ export function createRinglyScreen(
                             <Text style={{ color: C_MUTED, fontSize: 11.5, lineHeight: 17, marginTop: 4 }}>
                               {"1. Open Tasker → Profiles → + → Event → System → Intent Received\n" +
                                 "2. Set Action to com.ringly.VOICE_INPUT (leave other fields blank)\n" +
-                                "3. Link a Task → + → App → Voice Command (opens Phone AI Assistant)\n" +
+                                "3. Link a Task → + → App → Voice Command (opens Assistant)\n" +
                                 "4. Ensure Tasker has Display over other apps enabled for background launch"}
                             </Text>
                           </View>

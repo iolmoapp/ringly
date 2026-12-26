@@ -686,6 +686,18 @@ class HealthRepository(context: Context) {
         }
 
         /**
+         * Filters single-frame PPG lock spikes (e.g. a lone 131 bpm warm-up artifact among settled 74-80 bpm pulses).
+         * When >= 3 readings exist, drops any sample deviating > 25 bpm from the median while keeping genuine HR spread.
+         */
+        fun filterHrOutliers(samples: List<Int>, maxMedianDeltaBpm: Int = 25): List<Int> {
+            if (samples.size < 3) return samples
+            val sorted = samples.sorted()
+            val median = sorted[sorted.size / 2]
+            val kept = samples.filter { kotlin.math.abs(it - median) <= maxMedianDeltaBpm }
+            return if (kept.isNotEmpty()) kept else samples
+        }
+
+        /**
          * Returns true when a standalone 5-minute ring flash bucket should be skipped because another
          * measurement already exists within the configured auto-interval gap (min 5m30s bucket dedup).
          */

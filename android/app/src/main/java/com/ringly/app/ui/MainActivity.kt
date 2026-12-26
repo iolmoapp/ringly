@@ -899,7 +899,7 @@ class MainActivity : AppCompatActivity() {
                 VoicePlatformId.PHONE_ASSISTANT -> {
                     card.addView(
                         TextView(this).apply {
-                            text = "Launches your phone's built-in Gemini Assistant via ACTION_VOICE_COMMAND. Grant Overlay permission once so Android 15 / HyperOS allows instant background launch from your ring."
+                            text = "Launches your phone's default Assistant (Gemini / Google via ACTION_WEB_SEARCH & ACTION_ASSIST). Grant Overlay + HyperOS background pop-up permission once for instant launch from your ring."
                             textSize = 12f
                             setTextColor(COLOR_MUTED)
                             setPadding(0, dp(8), 0, dp(10))
@@ -928,7 +928,7 @@ class MainActivity : AppCompatActivity() {
                 VoicePlatformId.TASKER_INTENT -> {
                     card.addView(
                         TextView(this).apply {
-                            text = "Fires com.ringly.VOICE_INPUT when your ring triggers voice input (or as fallback). Pair with Tasker's Voice Command action to launch Phone AI Assistant or custom flows."
+                            text = "Fires com.ringly.VOICE_INPUT when your ring triggers voice input (or as fallback). Pair with Tasker's Voice Command action to launch Assistant or custom flows."
                             textSize = 12f
                             setTextColor(COLOR_MUTED)
                             setPadding(0, dp(8), 0, dp(10))
@@ -957,7 +957,7 @@ class MainActivity : AppCompatActivity() {
                             TextView(this@MainActivity).apply {
                                 text = "1. Open Tasker → Profiles → + → Event → System → Intent Received\n" +
                                     "2. Set Action to com.ringly.VOICE_INPUT (leave other fields blank)\n" +
-                                    "3. Link a Task → + → App → Voice Command (opens Phone AI Assistant)\n" +
+                                    "3. Link a Task → + → App → Voice Command (opens Assistant)\n" +
                                     "4. Ensure Tasker has Display over other apps enabled for background launch"
                                 textSize = 11.5f
                                 setTextColor(COLOR_MUTED)

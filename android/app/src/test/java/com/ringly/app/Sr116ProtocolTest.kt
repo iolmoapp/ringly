@@ -353,5 +353,22 @@ class Sr116ProtocolTest {
         assertEquals(60, RingForegroundService.resolveRingOnboardAutoIntervalMin(60))
         assertEquals(15, RingForegroundService.resolveRingOnboardAutoIntervalMin(15))
         assertEquals(240, RingForegroundService.resolveRingOnboardAutoIntervalMin(0))
+
+        // Standalone :59 flash record (20:59:29) within interval+5m (65m) of 19:59:59 manual run is suppressed!
+        val t1959 = 1_798_311_599_462L
+        val t2059 = 1_798_315_169_000L // +59m29s -> < 65m gap -> MUST suppress!
+        val t2110 = 1_798_315_800_000L // +70m00s -> >= 65m true offline gap -> allowed!
+        assertTrue(HealthRepository.shouldSuppressStandaloneFlash(t2059, listOf(t1959), 65 * 60_000L))
+        assertFalse(HealthRepository.shouldSuppressStandaloneFlash(t2110, listOf(t1959), 65 * 60_000L))
+
+        // HR outlier filter drops spurious 131 bpm warm-up spike while preserving real 74-80 bpm spread.
+        val filtered = HealthRepository.filterHrOutliers(listOf(131, 76, 78, 74, 80, 77))
+        assertEquals(listOf(76, 78, 74, 80, 77), filtered)
+        assertEquals(74, filtered.min())
+        assertEquals(80, filtered.max())
+
+        // Assistant rename verified in both Platforms and Settings gesture actions.
+        assertEquals("Assistant", VoicePlatformId.PHONE_ASSISTANT.label)
+        assertEquals("Assistant", GestureAction.SYSTEM_ASSISTANT.label)
     }
 }

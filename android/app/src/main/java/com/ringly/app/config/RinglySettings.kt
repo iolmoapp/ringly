@@ -27,7 +27,7 @@ enum class TtsEngineMode(val id: String, val label: String) {
 
 enum class VoicePlatformId(val id: String, val label: String, val subtitle: String) {
     PASEO("paseo", "Paseo Relay", "Mac agents + native tools via E2EE"),
-    PHONE_ASSISTANT("phone_assistant", "Phone Gemini Assistant", "On-device assistant overlay (default fallback)"),
+    PHONE_ASSISTANT("phone_assistant", "Assistant", "On-device digital assistant overlay (default fallback)"),
     GEMINI_API("gemini_api", "Gemini API", "Direct multimodal API (encrypted key)"),
     TASKER_INTENT("tasker_intent", "Tasker Input", "Broadcasts com.ringly.VOICE_INPUT to Tasker");
 
@@ -77,7 +77,7 @@ enum class MicSourceId(val id: String, val label: String, val detail: String) {
 enum class GestureAction(val id: String, val label: String) {
     PASEO_PTT("paseo_ptt", "Voice Assistant (Priority Order)"),
     GEMINI_VOICE("gemini_voice", "Direct Gemini API"),
-    SYSTEM_ASSISTANT("system_assistant", "Phone Gemini Assistant"),
+    SYSTEM_ASSISTANT("system_assistant", "Assistant"),
     MEDIA_PLAY_PAUSE("media_play_pause", "Media Play / Pause"),
     MEDIA_NEXT("media_next", "Media Next Track"),
     MEDIA_PREV("media_prev", "Media Previous Track"),

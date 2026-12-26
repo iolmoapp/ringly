@@ -49,8 +49,8 @@ class Sr116BleManager(
     private var drainingQueue = false
     private var writeInFlight = false
     private var writeRetryCount = 0
-    private var manualDisconnect = false
-    private var connected = false
+    @Volatile private var manualDisconnect = false
+    @Volatile private var connected = false
     private var targetAddress: String? = null
     private var targetName: String? = null
     private var scanning = false
@@ -186,10 +186,14 @@ class Sr116BleManager(
     fun enqueueCommand(cmd: ByteArray, silent: Boolean = false): Boolean {
         if (!connected || gatt == null || writeChar == null) return false
         if (!silent) listener.onRawLog("TX", Sr116Protocol.toHex(cmd))
-        writeQueue.offer(cmd)
-        if (!drainingQueue) {
-            drainingQueue = true
-            handler.post(queueDrainRunnable)
+        // Serialize all queue state on MainLooper so Binder-thread onPacket calls cannot race drainingQueue.
+        handler.post {
+            if (!connected || gatt == null || writeChar == null) return@post
+            writeQueue.offer(cmd)
+            if (!drainingQueue) {
+                drainingQueue = true
+                drainCommandQueue()
+            }
         }
         return true
     }

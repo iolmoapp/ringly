@@ -64,7 +64,8 @@ export const syncedSettingsSchema = z.object({
   taskerBroadcastsEnabled: z.boolean().catch(true),
 
   // Periodic health monitoring intervals (minutes; 0 = off) & daily Health Connect auto-export
-  hrIntervalMin: z.number().int().min(0).max(1440).catch(30),
+  vitalsIntervalMin: z.number().int().min(0).max(1440).catch(60),
+  hrIntervalMin: z.number().int().min(0).max(1440).catch(60),
   spo2IntervalMin: z.number().int().min(0).max(1440).catch(60),
   stepsSyncIntervalMin: z.number().int().min(0).max(1440).catch(30),
   autoHealthExportDaily: z.boolean().catch(true),
@@ -100,7 +101,8 @@ export const DEFAULT_SYNCED_SETTINGS: Readonly<SyncedSettings> = {
   tap4Action: "tasker_only",
   tapsOnlyWhenLocked: false,
   taskerBroadcastsEnabled: true,
-  hrIntervalMin: 30,
+  vitalsIntervalMin: 60,
+  hrIntervalMin: 60,
   spo2IntervalMin: 60,
   stepsSyncIntervalMin: 30,
   autoHealthExportDaily: true,
@@ -162,6 +164,8 @@ export const ringDeviceSchema = z.object({
   readLogsGranted: z.boolean().optional(),
   measuringHr: z.boolean().optional(),
   measuringSpo2: z.boolean().optional(),
+  vitalsStatusText: z.string().optional(),
+  nextVitalsAutoAt: z.number().optional(),
   syncingSteps: z.boolean().optional(),
   syncingSleep: z.boolean().optional(),
   lastSeenAt: z.number().optional(),
@@ -182,6 +186,15 @@ export const spo2SampleSchema = z.object({
   percent: z.number().min(50).max(100),
   min: z.number().min(50).max(100).optional(),
   max: z.number().min(50).max(100).optional(),
+  manual: z.boolean().optional(),
+});
+
+export const combinedVitalSampleSchema = z.object({
+  timestamp: z.number(),
+  hrAvg: z.number().min(20).max(260).optional(),
+  hrMin: z.number().min(20).max(260).optional(),
+  hrMax: z.number().min(20).max(260).optional(),
+  spo2: z.number().min(50).max(100).optional(),
   manual: z.boolean().optional(),
 });
 
@@ -315,10 +328,12 @@ export const healthSummarySchema = z.object({
   lastSyncedAt: z.number().nullable(),
   latestHeartRate: heartRateSampleSchema.nullable(),
   latestSpo2: spo2SampleSchema.nullable(),
+  latestVitals: combinedVitalSampleSchema.nullable(),
   todaySteps: stepDaySchema.nullable(),
   latestSleep: sleepDaySchema.nullable(),
   recentHeartRate: z.array(heartRateSampleSchema),
   recentSpo2: z.array(spo2SampleSchema),
+  recentVitals: z.array(combinedVitalSampleSchema),
   dailySteps: z.array(stepDaySchema),
   dailySleep: z.array(sleepDaySchema),
 });
@@ -380,6 +395,7 @@ export const ringCommandTypeSchema = z.enum([
   "sync_health",
   "find_ring",
   "stop_find_ring",
+  "measure_vitals",
   "measure_hr",
   "measure_spo2",
   "reconnect_ring",

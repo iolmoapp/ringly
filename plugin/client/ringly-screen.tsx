@@ -17,7 +17,7 @@ import {
 } from "../shared/contracts";
 
 type TabId = "platforms" | "orbit" | "settings";
-type HealthMetricId = "steps" | "hr" | "spo2" | "sleep";
+type HealthMetricId = "vitals" | "steps" | "sleep";
 type VoicePlatformId = "paseo" | "phone_assistant" | "gemini_api";
 type MicSourceId = "ring" | "earbuds" | "phone";
 type GestureSlotId = "holdAction" | "tap1Action" | "tap2Action" | "tap3Action" | "tap4Action";
@@ -166,6 +166,12 @@ function formatInterval(mins: number): string {
   if (mins < 60) return `Every ${mins}m`;
   if (mins % 60 === 0) return `Every ${mins / 60}h`;
   return `Every ${mins}m`;
+}
+
+function formatIntervalWithNext(metric: HealthMetricId, mins: number, nextAutoAt?: number): string {
+  const base = formatInterval(mins);
+  if (metric !== "vitals" || mins <= 0 || !nextAutoAt || nextAutoAt <= Date.now()) return base;
+  return `${base} · Next ${formatTime(nextAutoAt)}`;
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -473,14 +479,14 @@ export function createRinglyScreen(
     // Identical 3-tab dock: Platforms (left) | Orbit (middle, default) | Settings (right)
     const [activeTab, setActiveTab] = useState<TabId>("orbit");
     const [selectedMetric, setSelectedMetric] = useState<HealthMetricId | null>(null);
+    const [vitalsChartMode, setVitalsChartMode] = useState<"hr" | "spo2">("hr");
     const [picker, setPicker] = useState<PickerModalState>(null);
     const [providerFilter, setProviderFilter] = useState<string>("all");
     const [modelSearch, setModelSearch] = useState<string>("");
     const [findingLocal, setFindingLocal] = useState<boolean | null>(null);
     const [optimisticMeasuring, setOptimisticMeasuring] = useState<Record<HealthMetricId, boolean>>({
+      vitals: false,
       steps: false,
-      hr: false,
-      spo2: false,
       sleep: false,
     });
     const [toastText, setToastText] = useState<string | null>(null);
@@ -542,6 +548,7 @@ export function createRinglyScreen(
           | "sync_health"
           | "find_ring"
           | "stop_find_ring"
+          | "measure_vitals"
           | "measure_hr"
           | "measure_spo2"
           | "reconnect_ring"
@@ -554,13 +561,9 @@ export function createRinglyScreen(
       onSuccess(cmd) {
         if (cmd === "find_ring") setFindingLocal(true);
         if (cmd === "stop_find_ring") setFindingLocal(false);
-        if (cmd === "measure_hr") {
-          setOptimisticMeasuring((s) => ({ ...s, hr: true }));
-          setTimeout(() => setOptimisticMeasuring((s) => ({ ...s, hr: false })), 25_000);
-        }
-        if (cmd === "measure_spo2") {
-          setOptimisticMeasuring((s) => ({ ...s, spo2: true }));
-          setTimeout(() => setOptimisticMeasuring((s) => ({ ...s, spo2: false })), 35_000);
+        if (cmd === "measure_vitals" || cmd === "measure_hr" || cmd === "measure_spo2") {
+          setOptimisticMeasuring((s) => ({ ...s, vitals: true }));
+          setTimeout(() => setOptimisticMeasuring((s) => ({ ...s, vitals: false })), 45_000);
         }
         if (cmd === "sync_health") {
           setOptimisticMeasuring((s) => ({ ...s, steps: true, sleep: true }));
@@ -570,6 +573,7 @@ export function createRinglyScreen(
           sync_health: "Measuring...",
           find_ring: "Ring LED beeping — tap Stop when found",
           stop_find_ring: "Stopped Find Ring",
+          measure_vitals: "Measuring...",
           measure_hr: "Measuring...",
           measure_spo2: "Measuring...",
           reconnect_ring: "Connecting to SR116…",
@@ -591,8 +595,9 @@ export function createRinglyScreen(
     const isLogsGranted = Boolean(device?.readLogsGranted);
     const isFinding = findingLocal ?? Boolean(device?.findingRing);
 
-    const measuringHr = Boolean(device?.measuringHr) || optimisticMeasuring.hr;
-    const measuringSpo2 = Boolean(device?.measuringSpo2) || optimisticMeasuring.spo2;
+    const measuringVitals = Boolean(device?.measuringHr || device?.measuringSpo2) || optimisticMeasuring.vitals;
+    const vitalsStatusText = device?.vitalsStatusText ?? "";
+    const nextVitalsAutoAt = device?.nextVitalsAutoAt ?? 0;
     const syncingSteps = Boolean(device?.syncingSteps) || optimisticMeasuring.steps;
     const syncingSleep = Boolean(device?.syncingSleep) || optimisticMeasuring.sleep;
 
@@ -669,8 +674,7 @@ export function createRinglyScreen(
     };
 
     const isMetricMeasuring = (m: HealthMetricId): boolean => {
-      if (m === "hr") return measuringHr;
-      if (m === "spo2") return measuringSpo2;
+      if (m === "vitals") return measuringVitals;
       if (m === "steps") return syncingSteps;
       return syncingSleep;
     };
@@ -724,23 +728,17 @@ export function createRinglyScreen(
     const renderHealthDetailOverlay = () => {
       if (!selectedMetric) return null;
       const titleMap: Record<HealthMetricId, string> = {
-        hr: "Heart Rate",
-        spo2: "Blood Oxygen (SpO2)",
+        vitals: "Vitals",
         steps: "Daily Steps",
         sleep: "Sleep Tracker",
       };
       const measureBtnMap: Record<HealthMetricId, string> = {
-        hr: "Measure Heart Rate Now",
-        spo2: "Measure Blood Oxygen Now",
+        vitals: "Measure Now",
         steps: "Sync Steps Now",
         sleep: "Sync Sleep Data Now",
       };
-      const currentInterval =
-        selectedMetric === "hr"
-          ? synced.hrIntervalMin
-          : selectedMetric === "spo2"
-            ? synced.spo2IntervalMin
-            : synced.stepsSyncIntervalMin;
+      const unifiedInterval = synced.vitalsIntervalMin ?? synced.hrIntervalMin ?? 60;
+      const currentInterval = selectedMetric === "vitals" ? unifiedInterval : synced.stepsSyncIntervalMin;
       const activeMeasuring = isMetricMeasuring(selectedMetric);
 
       const hrPoints: VitalPoint[] = (health?.recentHeartRate ?? []).map((p) => ({
@@ -757,16 +755,14 @@ export function createRinglyScreen(
         max: Math.round(p.max ?? p.percent),
         manual: Boolean(p.manual),
       }));
+      const combinedVitals = health?.recentVitals ?? [];
+      const latestCombined =
+        health?.latestVitals ?? (combinedVitals.length ? combinedVitals[combinedVitals.length - 1]! : null);
       const stepDays = health?.dailySteps ?? [];
       const sleepDays = health?.dailySleep ?? [];
 
-      const activeRangePoints = selectedMetric === "hr" ? hrPoints : spo2Points;
-      const rangeUnit = selectedMetric === "hr" ? "bpm" : "%";
-      const rangeBuckets = selectedMetric === "hr" || selectedMetric === "spo2" ? buildRangeBuckets(activeRangePoints) : [];
-      const latestVital = activeRangePoints.length ? activeRangePoints[activeRangePoints.length - 1]! : null;
-      const minVal = latestVital ? latestVital.min : null;
-      const maxVal = latestVital ? latestVital.max : null;
-      const avgVal = latestVital ? latestVital.avg : null;
+      const activeRangePoints = vitalsChartMode === "hr" ? hrPoints : spo2Points;
+      const rangeBuckets = selectedMetric === "vitals" ? buildRangeBuckets(activeRangePoints) : [];
       const chartMin = rangeBuckets.length ? Math.floor(Math.min(...rangeBuckets.map((b) => b.min)) - 6) : 0;
       const chartMax = rangeBuckets.length ? Math.ceil(Math.max(...rangeBuckets.map((b) => b.max)) + 6) : 100;
       const chartSpan = Math.max(1, chartMax - chartMin);
@@ -827,10 +823,10 @@ export function createRinglyScreen(
                 </Pressable>
               </View>
 
-              {/* KPI Row — displays most recent measurement's Min / Avg / Max */}
-              {(selectedMetric === "hr" || selectedMetric === "spo2") && (
+              {/* Unified Vitals KPI Row — Min / Avg / Max / Oxy from the most recent measurement */}
+              {selectedMetric === "vitals" && (
                 <View style={{ marginTop: 10 }}>
-                  {latestVital && (
+                  {latestCombined && (
                     <Text
                       style={{
                         color: C_MUTED,
@@ -840,15 +836,16 @@ export function createRinglyScreen(
                         marginBottom: 6,
                       }}
                     >
-                      LATEST MEASUREMENT · {formatLogTimestamp(latestVital.timestamp)}
-                      {latestVital.manual ? " · Manual" : ""}
+                      LATEST MEASUREMENT · {formatLogTimestamp(latestCombined.timestamp)}
+                      {latestCombined.manual ? " · Manual" : ""}
                     </Text>
                   )}
                   <View style={{ flexDirection: "row", gap: 6 }}>
                     {[
-                      { k: "MIN", v: minVal !== null ? `${minVal} ${rangeUnit}` : "--", c: C_CYAN },
-                      { k: "AVG", v: avgVal !== null ? `${avgVal} ${rangeUnit}` : "--", c: C_EMERALD },
-                      { k: "MAX", v: maxVal !== null ? `${maxVal} ${rangeUnit}` : "--", c: C_ICE_BLUE },
+                      { k: "MIN", v: latestCombined?.hrMin !== undefined ? `${latestCombined.hrMin}` : "--", c: C_CYAN },
+                      { k: "AVG", v: latestCombined?.hrAvg !== undefined ? `${latestCombined.hrAvg}` : "--", c: C_EMERALD },
+                      { k: "MAX", v: latestCombined?.hrMax !== undefined ? `${latestCombined.hrMax}` : "--", c: C_ICE_BLUE },
+                      { k: "OXY", v: latestCombined?.spo2 !== undefined ? `${latestCombined.spo2}%` : "--", c: C_TEAL_BRIGHT },
                     ].map((item) => (
                       <View
                         key={item.k}
@@ -859,7 +856,7 @@ export function createRinglyScreen(
                           borderWidth: 1,
                           borderRadius: 12,
                           paddingVertical: 9,
-                          paddingHorizontal: 8,
+                          paddingHorizontal: 6,
                           alignItems: "center",
                         }}
                       >
@@ -869,6 +866,36 @@ export function createRinglyScreen(
                         </Text>
                       </View>
                     ))}
+                  </View>
+
+                  <View style={{ flexDirection: "row", gap: 8, marginTop: 10 }}>
+                    {(
+                      [
+                        { id: "hr", label: "Heart Rate (bpm)", accent: C_EMERALD },
+                        { id: "spo2", label: "Oxygen (SpO2 %)", accent: C_TEAL_BRIGHT },
+                      ] as const
+                    ).map((opt) => {
+                      const sel = vitalsChartMode === opt.id;
+                      return (
+                        <Pressable
+                          key={opt.id}
+                          onPress={() => setVitalsChartMode(opt.id)}
+                          style={({ pressed }) => ({
+                            paddingHorizontal: 11,
+                            paddingVertical: 5,
+                            borderRadius: 99,
+                            backgroundColor: sel ? C_EMERALD_SOFT : C_SURFACE,
+                            borderWidth: 1,
+                            borderColor: sel ? opt.accent : C_SURFACE_BORDER,
+                            opacity: pressed ? 0.8 : 1,
+                          })}
+                        >
+                          <Text style={{ color: sel ? opt.accent : C_MUTED, fontSize: 11.5, fontWeight: "700" }}>
+                            {opt.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
                   </View>
                 </View>
               )}
@@ -939,7 +966,7 @@ export function createRinglyScreen(
               {/* Chronological Graphical Chart Box */}
               <View
                 style={{
-                  marginTop: 12,
+                  marginTop: 10,
                   height: 190,
                   backgroundColor: C_INPUT,
                   borderColor: C_CARD_BORDER,
@@ -951,7 +978,7 @@ export function createRinglyScreen(
                   justifyContent: "flex-end",
                 }}
               >
-                {(selectedMetric === "hr" || selectedMetric === "spo2") &&
+                {selectedMetric === "vitals" &&
                   (rangeBuckets.length === 0 ? (
                     <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
                       <Text style={{ color: C_MUTED, fontSize: 13 }}>No measurements recorded yet</Text>
@@ -1100,12 +1127,7 @@ export function createRinglyScreen(
               {/* On-Demand Measure Now / Measuring... */}
               <Pressable
                 onPress={() => {
-                  const cmd =
-                    selectedMetric === "hr"
-                      ? "measure_hr"
-                      : selectedMetric === "spo2"
-                        ? "measure_spo2"
-                        : "sync_health";
+                  const cmd = selectedMetric === "vitals" ? "measure_vitals" : "sync_health";
                   commandMutation.mutate(cmd);
                 }}
                 style={({ pressed }) => ({
@@ -1130,50 +1152,75 @@ export function createRinglyScreen(
                 </Text>
               </Pressable>
 
-              {/* Auto-Measure Interval Picker */}
+              {selectedMetric === "vitals" && Boolean(vitalsStatusText) && (
+                <Text
+                  style={{
+                    color:
+                      vitalsStatusText.startsWith("Saved") || vitalsStatusText.startsWith("HR ")
+                        ? C_EMERALD
+                        : vitalsStatusText.startsWith("No ") || vitalsStatusText.startsWith("Ring not")
+                          ? C_GREY_OFF
+                          : C_CYAN,
+                    fontSize: 11.5,
+                    textAlign: "center",
+                    marginTop: 6,
+                  }}
+                >
+                  {vitalsStatusText}
+                </Text>
+              )}
+
+              {/* Single Unified Auto-Measure Interval Picker */}
               <View style={{ marginTop: 10 }}>
                 <PickerRow
                   label="Auto-Measure Interval (synced)"
-                  value={formatInterval(currentInterval)}
+                  value={formatIntervalWithNext(selectedMetric, currentInterval, nextVitalsAutoAt)}
                   onPress={() =>
                     setPicker({ kind: "interval", metric: selectedMetric, title: titleMap[selectedMetric] })
                   }
                 />
               </View>
 
-              {/* Chronological Measurements List */}
+              {/* Chronological Measurements List (Unified Min / Avg / Max + O2 in a single record) */}
               <View style={{ marginTop: 14 }}>
                 <SectionLabel text="CHRONOLOGICAL MEASUREMENTS" />
-                {(selectedMetric === "hr" || selectedMetric === "spo2") &&
-                  [...activeRangePoints]
+                {selectedMetric === "vitals" &&
+                  [...combinedVitals]
                     .reverse()
-                    .slice(0, 20)
-                    .map((pt, idx) => (
-                      <View
-                        key={`${pt.timestamp}-${idx}`}
-                        style={{
-                          flexDirection: "row",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          paddingHorizontal: 11,
-                          paddingVertical: 8,
-                          borderRadius: 10,
-                          backgroundColor: C_SURFACE,
-                          borderWidth: 1,
-                          borderColor: C_SURFACE_BORDER,
-                          marginTop: 6,
-                          gap: 8,
-                        }}
-                      >
-                        <Text style={{ color: C_MUTED, fontSize: 11.5, flex: 1 }} numberOfLines={1}>
-                          {formatLogTimestamp(pt.timestamp)}
-                          {pt.manual ? " · Manual" : ""}
-                        </Text>
-                        <Text style={{ color: C_EMERALD, fontSize: 12, fontWeight: "700" }}>
-                          Min {pt.min} · Avg {pt.avg} · Max {pt.max} {rangeUnit}
-                        </Text>
-                      </View>
-                    ))}
+                    .slice(0, 24)
+                    .map((rec, idx) => {
+                      const hrText =
+                        rec.hrAvg !== undefined
+                          ? `Min ${rec.hrMin ?? rec.hrAvg} · Avg ${rec.hrAvg} · Max ${rec.hrMax ?? rec.hrAvg}`
+                          : "HR --";
+                      const oxyText = rec.spo2 !== undefined ? `O2 ${rec.spo2}%` : "O2 --";
+                      return (
+                        <View
+                          key={`${rec.timestamp}-${idx}`}
+                          style={{
+                            flexDirection: "row",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            paddingHorizontal: 11,
+                            paddingVertical: 8,
+                            borderRadius: 10,
+                            backgroundColor: C_SURFACE,
+                            borderWidth: 1,
+                            borderColor: C_SURFACE_BORDER,
+                            marginTop: 6,
+                            gap: 8,
+                          }}
+                        >
+                          <Text style={{ color: C_MUTED, fontSize: 11.5, flex: 1 }} numberOfLines={1}>
+                            {formatLogTimestamp(rec.timestamp)}
+                            {rec.manual ? " · Manual" : ""}
+                          </Text>
+                          <Text style={{ color: C_EMERALD, fontSize: 12, fontWeight: "700" }}>
+                            {hrText} · {oxyText}
+                          </Text>
+                        </View>
+                      );
+                    })}
                 {selectedMetric === "steps" &&
                   [...stepDays].reverse().map((d) => (
                     <View
@@ -1342,15 +1389,17 @@ export function createRinglyScreen(
         title = `${picker.title} Auto-Measure`;
         const metric = picker.metric;
         const cur =
-          metric === "hr" ? synced.hrIntervalMin : metric === "spo2" ? synced.spo2IntervalMin : synced.stepsSyncIntervalMin;
+          metric === "vitals" ? (synced.vitalsIntervalMin ?? synced.hrIntervalMin ?? 60) : synced.stepsSyncIntervalMin;
         items = INTERVAL_OPTIONS.map((mins) => ({
           id: String(mins),
           label: formatInterval(mins),
           active: cur === mins,
           onSelect: () => {
-            if (metric === "hr") patchSettings({ hrIntervalMin: mins });
-            else if (metric === "spo2") patchSettings({ spo2IntervalMin: mins });
-            else patchSettings({ stepsSyncIntervalMin: mins });
+            if (metric === "vitals") {
+              patchSettings({ vitalsIntervalMin: mins, hrIntervalMin: mins, spo2IntervalMin: mins });
+            } else {
+              patchSettings({ stepsSyncIntervalMin: mins });
+            }
           },
         }));
       }
@@ -1941,7 +1990,56 @@ export function createRinglyScreen(
                   </View>
                 </View>
 
-                {/* Symmetrical 2x2 Clickable Vitals Grid (NO Skin Temp!) */}
+                {/* Unified Featured Vitals Tile (Heart Rate + Oxygen fused) above symmetrical Steps | Sleep row */}
+                <Pressable
+                  onPress={() => setSelectedMetric("vitals")}
+                  style={({ pressed }) => ({
+                    marginTop: 12,
+                    backgroundColor: C_CARD,
+                    borderColor: C_CARD_BORDER,
+                    borderWidth: 1,
+                    borderRadius: 16,
+                    padding: 14,
+                    opacity: pressed ? 0.82 : 1,
+                  })}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    <Text
+                      style={{
+                        color: C_CYAN,
+                        fontSize: 11,
+                        fontWeight: "700",
+                        letterSpacing: 0.8,
+                        flex: 1,
+                      }}
+                      numberOfLines={1}
+                    >
+                      VITALS · HEART RATE & OXYGEN
+                    </Text>
+                    <Text style={{ color: C_CYAN, fontSize: 16 }}>›</Text>
+                  </View>
+                  <Text
+                    style={{
+                      color: measuringVitals ? C_CYAN : C_TEXT,
+                      fontSize: measuringVitals ? 19 : 22,
+                      fontWeight: "700",
+                      marginTop: 4,
+                    }}
+                    numberOfLines={1}
+                  >
+                    {measuringVitals
+                      ? "Measuring..."
+                      : `${health?.latestHeartRate ? `${Math.round(health.latestHeartRate.bpm)} bpm` : "-- bpm"}  ·  ${health?.latestSpo2 ? `${Math.round(health.latestSpo2.percent)}% O2` : "--% O2"}`}
+                  </Text>
+                  <Text style={{ color: C_MUTED, fontSize: 11.5, marginTop: 2 }} numberOfLines={1}>
+                    {measuringVitals
+                      ? vitalsStatusText || "Optical sensor active…"
+                      : health?.latestVitals
+                        ? `${formatLogTimestamp(health.latestVitals.timestamp)} · Min ${health.latestVitals.hrMin ?? "--"} · Avg ${health.latestVitals.hrAvg ?? "--"} · Max ${health.latestVitals.hrMax ?? "--"}`
+                        : `Auto: ${formatIntervalWithNext("vitals", synced.vitalsIntervalMin ?? synced.hrIntervalMin ?? 60, nextVitalsAutoAt)}`}
+                  </Text>
+                </Pressable>
+
                 <View style={{ flexDirection: "row", gap: 12, marginTop: 12 }}>
                   {[
                     {
@@ -1959,87 +2057,6 @@ export function createRinglyScreen(
                         : health?.todaySteps
                           ? `${health.todaySteps.calories ?? 0} kcal · ${health.todaySteps.distanceMeters ?? 0} m`
                           : "Tap for chart",
-                    },
-                    {
-                      id: "hr" as const,
-                      label: "HEART RATE",
-                      accent: C_CYAN,
-                      measuring: measuringHr,
-                      value: measuringHr
-                        ? "Measuring..."
-                        : health?.latestHeartRate
-                          ? `${health.latestHeartRate.bpm} bpm`
-                          : "--",
-                      sub: measuringHr
-                        ? "Sensor active…"
-                        : health?.latestHeartRate
-                          ? `${formatTime(health.latestHeartRate.timestamp)} · Min ${Math.round(health.latestHeartRate.min ?? health.latestHeartRate.bpm)} · Max ${Math.round(health.latestHeartRate.max ?? health.latestHeartRate.bpm)}`
-                          : `Auto: ${formatInterval(synced.hrIntervalMin)} · Tap chart`,
-                    },
-                  ].map((tile) => (
-                    <Pressable
-                      key={tile.id}
-                      onPress={() => setSelectedMetric(tile.id)}
-                      style={({ pressed }) => ({
-                        flex: 1,
-                        backgroundColor: C_CARD,
-                        borderColor: C_CARD_BORDER,
-                        borderWidth: 1,
-                        borderRadius: 16,
-                        padding: 14,
-                        opacity: pressed ? 0.82 : 1,
-                      })}
-                    >
-                      <View style={{ flexDirection: "row", alignItems: "center" }}>
-                        <Text
-                          style={{
-                            color: tile.accent,
-                            fontSize: 11,
-                            fontWeight: "700",
-                            letterSpacing: 0.8,
-                            flex: 1,
-                          }}
-                          numberOfLines={1}
-                        >
-                          {tile.label}
-                        </Text>
-                        <Text style={{ color: tile.accent, fontSize: 16 }}>›</Text>
-                      </View>
-                      <Text
-                        style={{
-                          color: tile.measuring ? C_CYAN : C_TEXT,
-                          fontSize: tile.measuring ? 19 : 24,
-                          fontWeight: "700",
-                          marginTop: 4,
-                        }}
-                        numberOfLines={1}
-                      >
-                        {tile.value}
-                      </Text>
-                      <Text style={{ color: C_MUTED, fontSize: 11.5, marginTop: 2 }} numberOfLines={1}>
-                        {tile.sub}
-                      </Text>
-                    </Pressable>
-                  ))}
-                </View>
-
-                <View style={{ flexDirection: "row", gap: 12, marginTop: 12 }}>
-                  {[
-                    {
-                      id: "spo2" as const,
-                      label: "BLOOD OXYGEN",
-                      accent: C_TEAL_BRIGHT,
-                      measuring: measuringSpo2,
-                      value: measuringSpo2
-                        ? "Measuring..."
-                        : health?.latestSpo2
-                          ? `${health.latestSpo2.percent}%`
-                          : "--",
-                      sub: measuringSpo2
-                        ? "Sensor active…"
-                        : health?.latestSpo2
-                          ? `${formatTime(health.latestSpo2.timestamp)} · Min ${Math.round(health.latestSpo2.min ?? health.latestSpo2.percent)} · Max ${Math.round(health.latestSpo2.max ?? health.latestSpo2.percent)}`
-                          : `Auto: ${formatInterval(synced.spo2IntervalMin)} · Tap chart`,
                     },
                     {
                       id: "sleep" as const,

@@ -32,6 +32,16 @@ data class VitalSummaryRecord(
     val max: Int,
     val manual: Boolean = false,
 )
+
+/** Unified chronological vitals record pairing Heart Rate (Min/Avg/Max) + Blood Oxygen in one entry. */
+data class CombinedVitalRecord(
+    val timestampMs: Long,
+    val hrAvg: Int?,
+    val hrMin: Int?,
+    val hrMax: Int?,
+    val spo2: Int?,
+    val manual: Boolean = false,
+)
 data class StepDayRecord(val date: String, val steps: Int, val distanceMeters: Int, val calories: Int)
 data class SleepDayRecord(
     val date: String,
@@ -127,6 +137,43 @@ class HealthRepository(context: Context) {
         }
         trimMap(spo2s, 500)
         save()
+    }
+
+    /** Replaces an in-progress unified measurement session record (HR + SpO2) at one shared timestamp. */
+    @Synchronized
+    fun upsertSessionVitals(
+        previousTsMs: Long,
+        newTsMs: Long,
+        hrAvg: Int?,
+        hrMin: Int?,
+        hrMax: Int?,
+        spo2Avg: Int?,
+        spo2Min: Int?,
+        spo2Max: Int?,
+        manual: Boolean,
+    ): Long {
+        val validHr = hrAvg != null && hrAvg in 30..240
+        val validSpo2 = spo2Avg != null && spo2Avg in 50..100
+        if (!validHr && !validSpo2) return previousTsMs
+        if (previousTsMs > 0L) {
+            heartRates.remove(previousTsMs)
+            spo2s.remove(previousTsMs)
+        }
+        val ts = if (newTsMs > 0L) newTsMs else System.currentTimeMillis()
+        if (validHr && hrAvg != null) {
+            val lo = (hrMin ?: hrAvg).coerceIn(30, 240).coerceAtMost(hrAvg)
+            val hi = (hrMax ?: hrAvg).coerceIn(30, 240).coerceAtLeast(hrAvg)
+            heartRates[ts] = HeartRatePoint(ts, hrAvg, lo, hi, manual = manual)
+            trimMap(heartRates, 500)
+        }
+        if (validSpo2 && spo2Avg != null) {
+            val lo = (spo2Min ?: spo2Avg).coerceIn(50, 100).coerceAtMost(spo2Avg)
+            val hi = (spo2Max ?: spo2Avg).coerceIn(50, 100).coerceAtLeast(spo2Avg)
+            spo2s[ts] = Spo2Point(ts, spo2Avg, lo, hi, manual = manual)
+            trimMap(spo2s, 500)
+        }
+        save()
+        return ts
     }
 
     /** Replaces an in-progress manual measurement session record in place so sample #1 saves immediately with zero duplicates. */
@@ -262,6 +309,16 @@ class HealthRepository(context: Context) {
     )
 
     @Synchronized
+    fun coalescedCombinedVitals(): List<CombinedVitalRecord> =
+        combineVitalSeries(coalescedHeartRates(), coalescedSpo2s())
+
+    @Synchronized
+    fun latestVitalTimestampMs(): Long = maxOf(
+        latestHeartRate()?.timestampMs ?: 0L,
+        latestSpo2()?.timestampMs ?: 0L,
+    )
+
+    @Synchronized
     fun sortedSteps(): List<StepDayRecord> = stepsByDate.values.sortedBy { it.date }
 
     @Synchronized
@@ -282,6 +339,8 @@ class HealthRepository(context: Context) {
         readLogsGranted: Boolean = false,
         measuringHr: Boolean = false,
         measuringSpo2: Boolean = false,
+        vitalsStatusText: String = "",
+        nextVitalsAutoAt: Long = 0L,
         syncingSteps: Boolean = false,
         syncingSleep: Boolean = false,
     ): String {
@@ -300,6 +359,8 @@ class HealthRepository(context: Context) {
             put("readLogsGranted", readLogsGranted)
             put("measuringHr", measuringHr)
             put("measuringSpo2", measuringSpo2)
+            if (vitalsStatusText.isNotBlank()) put("vitalsStatusText", vitalsStatusText)
+            if (nextVitalsAutoAt > 0L) put("nextVitalsAutoAt", nextVitalsAutoAt)
             put("syncingSteps", syncingSteps)
             put("syncingSleep", syncingSleep)
             put("lastSeenAt", System.currentTimeMillis())
@@ -543,6 +604,76 @@ class HealthRepository(context: Context) {
             }
             flushGroup()
             return out
+        }
+
+        /**
+         * Merges HR and SpO2 chronological records into unified Min/Avg/Max + Oxy rows.
+         * Matches exact shared timestamps (0x0024 periodic records & unified manual sessions) or
+         * adjacent sequential HR -> SpO2 phases within pairWindowMs.
+         */
+        fun combineVitalSeries(
+            hrList: List<VitalSummaryRecord>,
+            spo2List: List<VitalSummaryRecord>,
+            pairWindowMs: Long = 120_000L,
+        ): List<CombinedVitalRecord> {
+            val usedSpo2 = BooleanArray(spo2List.size)
+            val out = ArrayList<CombinedVitalRecord>()
+
+            for (hr in hrList) {
+                var bestIdx = -1
+                var bestDelta = Long.MAX_VALUE
+                for (i in spo2List.indices) {
+                    if (usedSpo2[i]) continue
+                    val delta = kotlin.math.abs(spo2List[i].timestampMs - hr.timestampMs)
+                    if (delta <= pairWindowMs && delta < bestDelta) {
+                        bestDelta = delta
+                        bestIdx = i
+                    }
+                }
+                if (bestIdx >= 0) {
+                    usedSpo2[bestIdx] = true
+                    val sp = spo2List[bestIdx]
+                    out.add(
+                        CombinedVitalRecord(
+                            timestampMs = maxOf(hr.timestampMs, sp.timestampMs),
+                            hrAvg = hr.avg,
+                            hrMin = hr.min,
+                            hrMax = hr.max,
+                            spo2 = sp.avg,
+                            manual = hr.manual || sp.manual,
+                        ),
+                    )
+                } else {
+                    out.add(
+                        CombinedVitalRecord(
+                            timestampMs = hr.timestampMs,
+                            hrAvg = hr.avg,
+                            hrMin = hr.min,
+                            hrMax = hr.max,
+                            spo2 = null,
+                            manual = hr.manual,
+                        ),
+                    )
+                }
+            }
+
+            for (i in spo2List.indices) {
+                if (!usedSpo2[i]) {
+                    val sp = spo2List[i]
+                    out.add(
+                        CombinedVitalRecord(
+                            timestampMs = sp.timestampMs,
+                            hrAvg = null,
+                            hrMin = null,
+                            hrMax = null,
+                            spo2 = sp.avg,
+                            manual = sp.manual,
+                        ),
+                    )
+                }
+            }
+
+            return out.sortedBy { it.timestampMs }
         }
     }
 }

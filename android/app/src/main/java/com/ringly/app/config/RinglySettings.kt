@@ -154,8 +154,10 @@ data class PlatformSettings(
     val taskerBroadcastsEnabled: Boolean = true,
 
     // Periodic health monitoring intervals (minutes; 0 = manual only) + daily Health Connect export
-    val hrIntervalMin: Int = 30,
-    val spo2IntervalMin: Int = 60,
+    // Single unified vitals interval covers both Heart Rate & Blood Oxygen (mirrored to hr/spo2 for sync compat).
+    val vitalsIntervalMin: Int = 60,
+    val hrIntervalMin: Int = vitalsIntervalMin,
+    val spo2IntervalMin: Int = vitalsIntervalMin,
     val stepsSyncIntervalMin: Int = 30,
     val autoHealthExportDaily: Boolean = true,
     val lastAutoHealthExportDate: String = "",
@@ -222,6 +224,11 @@ class RinglySettingsStore(context: Context) {
                     else -> it
                 }
             }
+        val unifiedVitalsInterval = if (plainPrefs.contains(KEY_VITALS_INTERVAL)) {
+            plainPrefs.getInt(KEY_VITALS_INTERVAL, 60)
+        } else {
+            plainPrefs.getInt(KEY_HR_INTERVAL, 60)
+        }
         return PlatformSettings(
             paseoEnabled = plainPrefs.getBoolean(KEY_PASEO_ENABLED, true),
             phoneAssistantEnabled = plainPrefs.getBoolean(KEY_PHONE_ASST_ENABLED, true),
@@ -251,8 +258,9 @@ class RinglySettingsStore(context: Context) {
             tap4Action = GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP4, null), GestureAction.TASKER_ONLY),
             tapsOnlyWhenLocked = plainPrefs.getBoolean(KEY_TAPS_ONLY_LOCKED, false),
             taskerBroadcastsEnabled = plainPrefs.getBoolean(KEY_TASKER_ENABLED, true),
-            hrIntervalMin = plainPrefs.getInt(KEY_HR_INTERVAL, 30),
-            spo2IntervalMin = plainPrefs.getInt(KEY_SPO2_INTERVAL, 60),
+            vitalsIntervalMin = unifiedVitalsInterval,
+            hrIntervalMin = unifiedVitalsInterval,
+            spo2IntervalMin = unifiedVitalsInterval,
             stepsSyncIntervalMin = plainPrefs.getInt(KEY_STEPS_INTERVAL, 30),
             autoHealthExportDaily = plainPrefs.getBoolean(KEY_AUTO_HC_DAILY, true),
             lastAutoHealthExportDate = plainPrefs.getString(KEY_LAST_AUTO_HC_DATE, "").orEmpty(),
@@ -291,8 +299,9 @@ class RinglySettingsStore(context: Context) {
             .putString(KEY_GESTURE_TAP4, settings.tap4Action.id)
             .putBoolean(KEY_TAPS_ONLY_LOCKED, settings.tapsOnlyWhenLocked)
             .putBoolean(KEY_TASKER_ENABLED, settings.taskerBroadcastsEnabled)
-            .putInt(KEY_HR_INTERVAL, settings.hrIntervalMin)
-            .putInt(KEY_SPO2_INTERVAL, settings.spo2IntervalMin)
+            .putInt(KEY_VITALS_INTERVAL, settings.vitalsIntervalMin)
+            .putInt(KEY_HR_INTERVAL, settings.vitalsIntervalMin)
+            .putInt(KEY_SPO2_INTERVAL, settings.vitalsIntervalMin)
             .putInt(KEY_STEPS_INTERVAL, settings.stepsSyncIntervalMin)
             .putBoolean(KEY_AUTO_HC_DAILY, settings.autoHealthExportDaily)
             .putString(KEY_LAST_AUTO_HC_DATE, settings.lastAutoHealthExportDate)
@@ -303,6 +312,11 @@ class RinglySettingsStore(context: Context) {
     fun getRingAddress(): String? = plainPrefs.getString(KEY_RING_ADDRESS, null)
     fun setRingAddress(address: String) {
         plainPrefs.edit().putString(KEY_RING_ADDRESS, address).apply()
+    }
+
+    fun getLastVitalsMeasureAtMs(): Long = plainPrefs.getLong(KEY_LAST_VITALS_MEASURE_AT, 0L)
+    fun setLastVitalsMeasureAtMs(tsMs: Long) {
+        plainPrefs.edit().putLong(KEY_LAST_VITALS_MEASURE_AT, tsMs).apply()
     }
 
     companion object {
@@ -336,11 +350,13 @@ class RinglySettingsStore(context: Context) {
         private const val KEY_GESTURE_TAP4 = "gesture_tap4"
         private const val KEY_TAPS_ONLY_LOCKED = "taps_only_when_locked"
         private const val KEY_TASKER_ENABLED = "tasker_broadcasts_enabled"
+        private const val KEY_VITALS_INTERVAL = "vitals_interval_min"
         private const val KEY_HR_INTERVAL = "hr_interval_min"
         private const val KEY_SPO2_INTERVAL = "spo2_interval_min"
         private const val KEY_STEPS_INTERVAL = "steps_sync_interval_min"
         private const val KEY_AUTO_HC_DAILY = "auto_hc_daily"
         private const val KEY_LAST_AUTO_HC_DATE = "last_auto_hc_date"
+        private const val KEY_LAST_VITALS_MEASURE_AT = "last_vitals_measure_at_ms"
         private const val KEY_SYNCED_UPDATED_AT = "synced_updated_at"
         private const val KEY_RING_ADDRESS = "ring_address"
 

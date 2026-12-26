@@ -33,6 +33,7 @@ object Sr116Protocol {
     const val CMD_HR_START = 0x0007
     const val CMD_HR_STOP = 0x0008
     const val CMD_HR_DATA = 0x000B
+    const val CMD_HR_END = 0x0011
     const val CMD_TEMP_CONTROL = 0x0014
     const val CMD_TEMP_DATA = 0x0015
     const val CMD_SPO2_CONTROL = 0x0017
@@ -105,7 +106,10 @@ object Sr116Protocol {
             val opusFrames: List<ByteArray>,
         ) : Packet()
 
+        data class HeartRateAck(val opened: Boolean) : Packet()
         data class HeartRate(val timestampMs: Long, val bpm: Int) : Packet()
+        data object HeartRateFinished : Packet()
+        data class Spo2Ack(val opened: Boolean?) : Packet()
         data class Spo2(val timestampMs: Long, val percent: Int) : Packet()
         data object Spo2Finished : Packet()
         data class Temperature(val timestampMs: Long, val celsius: Double) : Packet()
@@ -337,6 +341,10 @@ object Sr116Protocol {
                 }
             }
 
+            CMD_HR_START -> Packet.HeartRateAck(opened = true)
+            CMD_HR_STOP -> Packet.HeartRateAck(opened = false)
+            CMD_HR_END -> Packet.HeartRateFinished
+
             CMD_HR_DATA -> when {
                 dataLen >= 7 -> {
                     val ts = readDeviceTimestampMs(p)
@@ -345,6 +353,11 @@ object Sr116Protocol {
                 }
                 dataLen >= 1 -> Packet.HeartRate(0L, p.get().toInt() and 0xFF)
                 else -> null
+            }
+
+            CMD_SPO2_CONTROL -> {
+                val opened = if (dataLen >= 1) (p.get().toInt() and 0xFF) != 0 else null
+                Packet.Spo2Ack(opened)
             }
 
             CMD_SPO2_DATA -> when {

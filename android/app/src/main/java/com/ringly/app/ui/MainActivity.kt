@@ -115,12 +115,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvHeroTitle: TextView
     private lateinit var tvHeroSub: TextView
     private lateinit var btnFindRing: Button
+    private lateinit var tvMetricVitals: TextView
+    private lateinit var tvMetricVitalsSub: TextView
     private lateinit var tvMetricSteps: TextView
     private lateinit var tvMetricStepsSub: TextView
-    private lateinit var tvMetricHr: TextView
-    private lateinit var tvMetricHrSub: TextView
-    private lateinit var tvMetricSpo2: TextView
-    private lateinit var tvMetricSpo2Sub: TextView
     private lateinit var tvMetricSleep: TextView
     private lateinit var tvMetricSleepSub: TextView
     private lateinit var swAutoHcDaily: Switch
@@ -130,6 +128,7 @@ class MainActivity : AppCompatActivity() {
     private var activeHealthDialogMetric: String? = null
     private var activeHealthMeasureBtn: Button? = null
     private var activeHealthStatusTv: TextView? = null
+    private var activeHealthIntervalTv: TextView? = null
     private var activeHealthDialogRefresher: (() -> Unit)? = null
     private var lastDialogHealthRevision = -1L
 
@@ -809,8 +808,15 @@ class MainActivity : AppCompatActivity() {
         heroCard.addView(heroActions)
         col.addView(heroCard)
 
-        // Clickable 2x2 Cosmic Vitals Grid (opens LoraFit-style chronological charts + Measure Now + Periodic Interval)
-        val row1 = LinearLayout(this).apply {
+        // Unified Featured Vitals Tile (Heart Rate + Blood Oxygen fused) above symmetrical Steps | Sleep row
+        val (vitalsCard, vitalsVal, vitalsSub) = makeVitalTile("VITALS · HEART RATE & OXYGEN", COLOR_CYAN) {
+            showHealthDetailDialog("vitals")
+        }
+        tvMetricVitals = vitalsVal
+        tvMetricVitalsSub = vitalsSub
+        col.addView(vitalsCard, marginLp(top = 12))
+
+        val rowBottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(12)
@@ -821,34 +827,14 @@ class MainActivity : AppCompatActivity() {
         }
         tvMetricSteps = stepsVal
         tvMetricStepsSub = stepsSub
-        val (hrCard, hrVal, hrSub) = makeVitalTile("HEART RATE", COLOR_CYAN) {
-            showHealthDetailDialog("hr")
-        }
-        tvMetricHr = hrVal
-        tvMetricHrSub = hrSub
-        row1.addView(stepsCard, weightLp(1f, right = 6, matchHeight = true))
-        row1.addView(hrCard, weightLp(1f, left = 6, matchHeight = true))
-        col.addView(row1)
-
-        val row2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(12)
-            }
-        }
-        val (spo2Card, spo2Val, spo2Sub) = makeVitalTile("BLOOD OXYGEN", COLOR_TEAL_BRIGHT) {
-            showHealthDetailDialog("spo2")
-        }
-        tvMetricSpo2 = spo2Val
-        tvMetricSpo2Sub = spo2Sub
         val (sleepCard, sleepVal, sleepSub) = makeVitalTile("SLEEP TRACKER", COLOR_ICE_BLUE) {
             showHealthDetailDialog("sleep")
         }
         tvMetricSleep = sleepVal
         tvMetricSleepSub = sleepSub
-        row2.addView(spo2Card, weightLp(1f, right = 6, matchHeight = true))
-        row2.addView(sleepCard, weightLp(1f, left = 6, matchHeight = true))
-        col.addView(row2)
+        rowBottom.addView(stepsCard, weightLp(1f, right = 6, matchHeight = true))
+        rowBottom.addView(sleepCard, weightLp(1f, left = 6, matchHeight = true))
+        col.addView(rowBottom)
 
         // Health Connect Card (Automatic Daily Export + Manual Export)
         val hcCard = makeCard(topMarginDp = 12)
@@ -1184,8 +1170,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val titleText = when (metric) {
-            "hr" -> "Heart Rate"
-            "spo2" -> "Blood Oxygen (SpO2)"
+            "vitals" -> "Vitals"
             "steps" -> "Daily Steps"
             else -> "Sleep Tracker"
         }
@@ -1229,9 +1214,48 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        var vitalsChartMode = "hr" // "hr" or "spo2"
+        val chartModeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.START
+            layoutParams = marginLp(top = 10)
+            visibility = if (metric == "vitals") View.VISIBLE else View.GONE
+        }
+        val pillHr = TextView(this).apply {
+            text = "Heart Rate (bpm)"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(11), dp(5), dp(11), dp(5))
+        }
+        val pillOxy = TextView(this).apply {
+            text = "Oxygen (SpO2 %)"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(11), dp(5), dp(11), dp(5))
+        }
+        chartModeRow.addView(pillHr, wrapLp(right = 8))
+        chartModeRow.addView(pillOxy)
+
+        fun styleChartModePills() {
+            val hrSel = vitalsChartMode == "hr"
+            pillHr.setTextColor(if (hrSel) COLOR_EMERALD else COLOR_MUTED)
+            pillHr.background = makeRoundedRect(
+                if (hrSel) withAlpha(COLOR_EMERALD, 0x22) else COLOR_SURFACE,
+                if (hrSel) COLOR_EMERALD else COLOR_SURFACE_BORDER,
+                99,
+            )
+            pillOxy.setTextColor(if (!hrSel) COLOR_TEAL_BRIGHT else COLOR_MUTED)
+            pillOxy.background = makeRoundedRect(
+                if (!hrSel) withAlpha(COLOR_TEAL_BRIGHT, 0x22) else COLOR_SURFACE,
+                if (!hrSel) COLOR_TEAL_BRIGHT else COLOR_SURFACE_BORDER,
+                99,
+            )
+        }
+        styleChartModePills()
+
         val chartView = HealthChartView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200)).apply {
-                topMargin = dp(12)
+                topMargin = dp(10)
             }
             background = makeRoundedRect(COLOR_INPUT, COLOR_CARD_BORDER, 14)
         }
@@ -1245,11 +1269,9 @@ class MainActivity : AppCompatActivity() {
             kpiRow.removeAllViews()
             readingsList.removeAllViews()
             when (metric) {
-                "hr", "spo2" -> {
-                    val records = if (metric == "hr") svc.getHeartRateHistory() else svc.getSpo2History()
-                    val unit = if (metric == "hr") "bpm" else "%"
-                    val latest = records.lastOrNull()
-
+                "vitals" -> {
+                    val combined = svc.getCombinedVitalsHistory()
+                    val latest = combined.lastOrNull()
                     if (latest != null) {
                         val manualTag = if (latest.manual) " · Manual" else ""
                         kpiHeader.text = "LATEST MEASUREMENT · ${formatLogTimestamp(latest.timestampMs)}$manualTag"
@@ -1258,13 +1280,15 @@ class MainActivity : AppCompatActivity() {
                         kpiHeader.visibility = View.GONE
                     }
 
-                    kpiRow.addView(makeMiniKpi("MIN", latest?.let { "${it.min} $unit" } ?: "--", COLOR_CYAN), weightLp(1f, right = 6))
-                    kpiRow.addView(makeMiniKpi("AVG", latest?.let { "${it.avg} $unit" } ?: "--", COLOR_EMERALD), weightLp(1f, right = 6))
-                    kpiRow.addView(makeMiniKpi("MAX", latest?.let { "${it.max} $unit" } ?: "--", COLOR_ICE_BLUE), weightLp(1f))
+                    kpiRow.addView(makeMiniKpi("MIN", latest?.hrMin?.let { "$it" } ?: "--", COLOR_CYAN), weightLp(1f, right = 5))
+                    kpiRow.addView(makeMiniKpi("AVG", latest?.hrAvg?.let { "$it" } ?: "--", COLOR_EMERALD), weightLp(1f, right = 5))
+                    kpiRow.addView(makeMiniKpi("MAX", latest?.hrMax?.let { "$it" } ?: "--", COLOR_ICE_BLUE), weightLp(1f, right = 5))
+                    kpiRow.addView(makeMiniKpi("OXY", latest?.spo2?.let { "$it%" } ?: "--", COLOR_TEAL_BRIGHT), weightLp(1f))
 
-                    // Group chronologically by hour into LoraFit-style Min/Avg/Max range bars using true min/max
+                    val series = if (vitalsChartMode == "hr") svc.getHeartRateHistory() else svc.getSpo2History()
+                    val unit = if (vitalsChartMode == "hr") "bpm" else "%"
                     val grouped = LinkedHashMap<String, MutableList<com.ringly.app.health.VitalSummaryRecord>>()
-                    records.forEach { rec ->
+                    series.forEach { rec ->
                         val key = hourBucketFmt.format(Date(rec.timestampMs))
                         grouped.getOrPut(key) { ArrayList() }.add(rec)
                     }
@@ -1278,11 +1302,16 @@ class MainActivity : AppCompatActivity() {
                     }
                     chartView.setRangeData(bars, unit, 0)
 
-                    records.reversed().take(20).forEach { rec ->
+                    combined.reversed().take(24).forEach { rec ->
                         val manualSuffix = if (rec.manual) " · Manual" else ""
                         val left = formatLogTimestamp(rec.timestampMs) + manualSuffix
-                        val right = "Min ${rec.min} · Avg ${rec.avg} · Max ${rec.max} $unit"
-                        readingsList.addView(makeReadingRow(left, right))
+                        val hrPart = if (rec.hrAvg != null) {
+                            "Min ${rec.hrMin ?: rec.hrAvg} · Avg ${rec.hrAvg} · Max ${rec.hrMax ?: rec.hrAvg}"
+                        } else {
+                            "HR --"
+                        }
+                        val oxyPart = rec.spo2?.let { "O2 $it%" } ?: "O2 --"
+                        readingsList.addView(makeReadingRow(left, "$hrPart · $oxyPart"))
                     }
                 }
 
@@ -1338,12 +1367,24 @@ class MainActivity : AppCompatActivity() {
             readingsHeader.visibility = if (readingsList.childCount > 0) View.VISIBLE else View.GONE
         }
 
+        pillHr.setOnClickListener {
+            vitalsChartMode = "hr"
+            styleChartModePills()
+            populateHealthContent()
+        }
+        pillOxy.setOnClickListener {
+            vitalsChartMode = "spo2"
+            styleChartModePills()
+            populateHealthContent()
+        }
+
         populateHealthContent()
 
         root.addView(kpiRow)
+        if (metric == "vitals") root.addView(chartModeRow)
         root.addView(chartView)
 
-        // On-Demand Measure Now + Periodic Interval Picker
+        // Single unified "Measure Now" button (HR + Oxygen together) or Sync button
         val measureLabel = measureLabelFor(metric)
         val isMeasuringNow = isMetricMeasuring(latestState, metric)
         val measureBtn = makeGradientButton(
@@ -1353,8 +1394,7 @@ class MainActivity : AppCompatActivity() {
             COLOR_DARK_INK,
         ) {
             val ok = when (metric) {
-                "hr" -> svc.startHeartRateMeasurement()
-                "spo2" -> svc.startSpo2Measurement()
+                "vitals" -> svc.startVitalsMeasurement(manual = true)
                 else -> {
                     svc.syncAllHealthHistory()
                     true
@@ -1369,35 +1409,37 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(4), dp(6), dp(4), 0)
             visibility = View.GONE
         }
+
+        val currentInterval = if (metric == "vitals") cfg.vitalsIntervalMin else cfg.stepsSyncIntervalMin
+        var intValRef: TextView? = null
+        val (intRow, intVal) = makePickerRow(
+            "Auto-Measure Interval (synced)",
+            formatVitalsIntervalWithNext(metric, currentInterval, latestState.nextVitalsAutoAtMs),
+        ) {
+            showIntervalPicker(titleText) { mins ->
+                val cur = latestState.settings
+                val next = if (metric == "vitals") {
+                    cur.copy(vitalsIntervalMin = mins, hrIntervalMin = mins, spo2IntervalMin = mins)
+                } else {
+                    cur.copy(stepsSyncIntervalMin = mins)
+                }
+                svc.updateSettings(next)
+                intValRef?.text = formatVitalsIntervalWithNext(metric, mins, latestState.nextVitalsAutoAtMs)
+            }
+        }
+        intValRef = intVal
+
         activeHealthDialogMetric = metric
         activeHealthMeasureBtn = measureBtn
         activeHealthStatusTv = measureStatusTv
+        activeHealthIntervalTv = intVal
         activeHealthDialogRefresher = { populateHealthContent() }
         lastDialogHealthRevision = latestState.healthRevision
         updateMeasureButtonVisual(measureBtn, metric, isMeasuringNow)
         updateHealthStatusLine(measureStatusTv, latestState, metric)
+
         root.addView(measureBtn, marginLp(top = 12))
         root.addView(measureStatusTv)
-
-        val currentInterval = when (metric) {
-            "hr" -> cfg.hrIntervalMin
-            "spo2" -> cfg.spo2IntervalMin
-            else -> cfg.stepsSyncIntervalMin
-        }
-        var intValRef: TextView? = null
-        val (intRow, intVal) = makePickerRow("Auto-Measure Interval (synced)", formatInterval(currentInterval)) {
-            showIntervalPicker(titleText) { mins ->
-                val cur = latestState.settings
-                val next = when (metric) {
-                    "hr" -> cur.copy(hrIntervalMin = mins)
-                    "spo2" -> cur.copy(spo2IntervalMin = mins)
-                    else -> cur.copy(stepsSyncIntervalMin = mins)
-                }
-                svc.updateSettings(next)
-                intValRef?.text = formatInterval(mins)
-            }
-        }
-        intValRef = intVal
         root.addView(intRow, marginLp(top = 10))
         root.addView(readingsHeader)
         root.addView(readingsList)
@@ -1411,6 +1453,7 @@ class MainActivity : AppCompatActivity() {
                 activeHealthDialogMetric = null
                 activeHealthMeasureBtn = null
                 activeHealthStatusTv = null
+                activeHealthIntervalTv = null
                 activeHealthDialogRefresher = null
                 lastDialogHealthRevision = -1L
             }
@@ -1628,6 +1671,28 @@ class MainActivity : AppCompatActivity() {
                 btnFindRing.background = makeRippleSurface(COLOR_SURFACE, COLOR_SURFACE_BORDER, 13, COLOR_RIPPLE_CYAN)
             }
 
+            val measuringVitals = st.measuringHr || st.measuringSpo2
+            tvMetricVitals.text = if (measuringVitals) {
+                "Measuring..."
+            } else {
+                val hrStr = st.latestHr?.let { "${it.bpm} bpm" } ?: "-- bpm"
+                val oxyStr = st.latestSpo2?.let { "${it.percent}% O2" } ?: "--% O2"
+                "$hrStr  ·  $oxyStr"
+            }
+            tvMetricVitals.setTextColor(if (measuringVitals) COLOR_CYAN else COLOR_TEXT)
+            tvMetricVitals.textSize = if (measuringVitals) 19f else 22f
+            tvMetricVitalsSub.text = if (measuringVitals) {
+                st.vitalsMeasureStatus.ifBlank { "Optical sensor active…" }
+            } else {
+                val latestTs = maxOf(st.latestHr?.timestampMs ?: 0L, st.latestSpo2?.timestampMs ?: 0L)
+                if (latestTs > 0L && st.latestHr != null) {
+                    val hr = st.latestHr
+                    "${formatLogTimestamp(latestTs)} · Min ${hr.minBpm} · Avg ${hr.bpm} · Max ${hr.maxBpm}"
+                } else {
+                    "Auto: ${formatVitalsIntervalWithNext("vitals", st.settings.vitalsIntervalMin, st.nextVitalsAutoAtMs)}"
+                }
+            }
+
             tvMetricSteps.text = if (st.syncingSteps) "Measuring..." else (st.todaySteps?.steps?.toString() ?: "--")
             tvMetricSteps.setTextColor(if (st.syncingSteps) COLOR_CYAN else COLOR_TEXT)
             tvMetricSteps.textSize = if (st.syncingSteps) 19f else 24f
@@ -1635,26 +1700,6 @@ class MainActivity : AppCompatActivity() {
                 "Syncing from SR116…"
             } else {
                 st.todaySteps?.let { "${it.calories} kcal · ${it.distanceMeters} m" } ?: "Tap for chart"
-            }
-
-            tvMetricHr.text = if (st.measuringHr) "Measuring..." else (st.latestHr?.let { "${it.bpm} bpm" } ?: "--")
-            tvMetricHr.setTextColor(if (st.measuringHr) COLOR_CYAN else COLOR_TEXT)
-            tvMetricHr.textSize = if (st.measuringHr) 19f else 24f
-            tvMetricHrSub.text = if (st.measuringHr) {
-                st.latestHr?.let { "Live: ${it.bpm} bpm (Min ${it.minBpm} · Max ${it.maxBpm})" } ?: "Sensor active…"
-            } else {
-                st.latestHr?.let { "${timeFmt.format(Date(it.timestampMs))} · Min ${it.minBpm} · Max ${it.maxBpm}" }
-                    ?: "Auto: ${formatInterval(st.settings.hrIntervalMin)} · Tap chart"
-            }
-
-            tvMetricSpo2.text = if (st.measuringSpo2) "Measuring..." else (st.latestSpo2?.let { "${it.percent}%" } ?: "--")
-            tvMetricSpo2.setTextColor(if (st.measuringSpo2) COLOR_CYAN else COLOR_TEXT)
-            tvMetricSpo2.textSize = if (st.measuringSpo2) 19f else 24f
-            tvMetricSpo2Sub.text = if (st.measuringSpo2) {
-                st.latestSpo2?.let { "Live: ${it.percent}% (Min ${it.minPercent} · Max ${it.maxPercent})" } ?: "Sensor active…"
-            } else {
-                st.latestSpo2?.let { "${timeFmt.format(Date(it.timestampMs))} · Min ${it.minPercent} · Max ${it.maxPercent}" }
-                    ?: "Auto: ${formatInterval(st.settings.spo2IntervalMin)} · Tap chart"
             }
 
             tvMetricSleep.text = if (st.syncingSleep) {
@@ -1676,6 +1721,11 @@ class MainActivity : AppCompatActivity() {
             if (dlgMetric != null && dlgBtn != null) {
                 updateMeasureButtonVisual(dlgBtn, dlgMetric, isMetricMeasuring(st, dlgMetric))
                 activeHealthStatusTv?.let { updateHealthStatusLine(it, st, dlgMetric) }
+                activeHealthIntervalTv?.text = formatVitalsIntervalWithNext(
+                    dlgMetric,
+                    if (dlgMetric == "vitals") st.settings.vitalsIntervalMin else st.settings.stepsSyncIntervalMin,
+                    st.nextVitalsAutoAtMs,
+                )
                 if (st.healthRevision != lastDialogHealthRevision) {
                     lastDialogHealthRevision = st.healthRevision
                     activeHealthDialogRefresher?.invoke()
@@ -1762,32 +1812,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun measureLabelFor(metric: String): String = when (metric) {
-        "hr" -> "Measure Heart Rate Now"
-        "spo2" -> "Measure Blood Oxygen Now"
+        "vitals" -> "Measure Now"
         "steps" -> "Sync Steps Now"
         else -> "Sync Sleep Data Now"
     }
 
     private fun isMetricMeasuring(st: RinglyUiState, metric: String): Boolean = when (metric) {
-        "hr" -> st.measuringHr
-        "spo2" -> st.measuringSpo2
+        "vitals" -> st.measuringHr || st.measuringSpo2
         "steps" -> st.syncingSteps
         else -> st.syncingSleep
     }
 
+    private fun formatVitalsIntervalWithNext(metric: String, mins: Int, nextAutoAtMs: Long): String {
+        val base = formatInterval(mins)
+        if (metric != "vitals" || mins <= 0 || nextAutoAtMs <= System.currentTimeMillis()) return base
+        return "$base · Next ${timeFmt.format(Date(nextAutoAtMs))}"
+    }
+
     private fun updateHealthStatusLine(tv: TextView, st: RinglyUiState, metric: String) {
-        val msg = when (metric) {
-            "hr" -> st.hrMeasureStatus
-            "spo2" -> st.spo2MeasureStatus
-            else -> ""
-        }
+        val msg = if (metric == "vitals") st.vitalsMeasureStatus else ""
         if (msg.isBlank()) {
             tv.visibility = View.GONE
         } else {
             tv.text = msg
             tv.setTextColor(
                 when {
-                    msg.startsWith("Saved") || msg.startsWith("Live:") -> COLOR_EMERALD
+                    msg.startsWith("Saved") || msg.startsWith("HR ") || msg.startsWith("O2 ") -> COLOR_EMERALD
                     msg.startsWith("No ") || msg.startsWith("Ring not") -> COLOR_GREY_OFF
                     else -> COLOR_CYAN
                 },

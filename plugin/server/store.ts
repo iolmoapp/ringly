@@ -27,6 +27,15 @@ interface Spo2Sample {
   manual?: boolean;
 }
 
+interface CombinedVitalSample {
+  timestamp: number;
+  hrAvg?: number;
+  hrMin?: number;
+  hrMax?: number;
+  spo2?: number;
+  manual?: boolean;
+}
+
 interface StepDay {
   date: string;
   steps: number;
@@ -98,7 +107,19 @@ function loadState(): PersistedState {
   const file = stateFilePath();
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<PersistedState>;
-    const normalizedSettings = syncedSettingsSchema.parse(parsed.syncedSettings ?? {});
+    const rawSettings = parsed.syncedSettings ?? {};
+    const unifiedVitalsInterval =
+      typeof (rawSettings as Partial<SyncedSettings>).vitalsIntervalMin === "number"
+        ? (rawSettings as Partial<SyncedSettings>).vitalsIntervalMin!
+        : typeof (rawSettings as Partial<SyncedSettings>).hrIntervalMin === "number"
+          ? (rawSettings as Partial<SyncedSettings>).hrIntervalMin!
+          : DEFAULT_SYNCED_SETTINGS.vitalsIntervalMin;
+    const normalizedSettings = syncedSettingsSchema.parse({
+      ...rawSettings,
+      vitalsIntervalMin: unifiedVitalsInterval,
+      hrIntervalMin: unifiedVitalsInterval,
+      spo2IntervalMin: unifiedVitalsInterval,
+    });
     if (normalizedSettings.geminiModel === "gemini-helium") {
       normalizedSettings.geminiModel = "gemini-4-helium";
     }
@@ -199,6 +220,15 @@ export function updateSyncedSettings(
   const normalizedPatch = { ...patch };
   if (normalizedPatch.geminiModel === "gemini-helium") {
     normalizedPatch.geminiModel = "gemini-4-helium";
+  }
+  const patchedVitalsInterval =
+    normalizedPatch.vitalsIntervalMin ??
+    normalizedPatch.hrIntervalMin ??
+    normalizedPatch.spo2IntervalMin;
+  if (patchedVitalsInterval !== undefined) {
+    normalizedPatch.vitalsIntervalMin = patchedVitalsInterval;
+    normalizedPatch.hrIntervalMin = patchedVitalsInterval;
+    normalizedPatch.spo2IntervalMin = patchedVitalsInterval;
   }
   // Never drop live 2-way edits on phone/Mac wall-clock skew; Ringly Android pushes full state on reconnect.
   const nextTs = Math.max(Date.now(), updatedAt ?? 0, current.updatedAt + 1);
@@ -321,13 +351,67 @@ function coalesceSpo2(samples: Spo2Sample[], windowMs = 90_000): Spo2Sample[] {
   return out;
 }
 
+function combineVitalSeries(
+  hrList: HeartRateSample[],
+  spo2List: Spo2Sample[],
+  pairWindowMs = 120_000,
+): CombinedVitalSample[] {
+  const usedSpo2 = new Array<boolean>(spo2List.length).fill(false);
+  const out: CombinedVitalSample[] = [];
+  for (const hr of hrList) {
+    let bestIdx = -1;
+    let bestDelta = Number.MAX_SAFE_INTEGER;
+    for (let i = 0; i < spo2List.length; i++) {
+      if (usedSpo2[i]) continue;
+      const delta = Math.abs(spo2List[i]!.timestamp - hr.timestamp);
+      if (delta <= pairWindowMs && delta < bestDelta) {
+        bestDelta = delta;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      usedSpo2[bestIdx] = true;
+      const sp = spo2List[bestIdx]!;
+      out.push({
+        timestamp: Math.max(hr.timestamp, sp.timestamp),
+        hrAvg: Math.round(hr.bpm),
+        hrMin: Math.round(hr.min ?? hr.bpm),
+        hrMax: Math.round(hr.max ?? hr.bpm),
+        spo2: Math.round(sp.percent),
+        manual: Boolean(hr.manual || sp.manual),
+      });
+    } else {
+      out.push({
+        timestamp: hr.timestamp,
+        hrAvg: Math.round(hr.bpm),
+        hrMin: Math.round(hr.min ?? hr.bpm),
+        hrMax: Math.round(hr.max ?? hr.bpm),
+        manual: Boolean(hr.manual),
+      });
+    }
+  }
+  for (let i = 0; i < spo2List.length; i++) {
+    if (!usedSpo2[i]) {
+      const sp = spo2List[i]!;
+      out.push({
+        timestamp: sp.timestamp,
+        spo2: Math.round(sp.percent),
+        manual: Boolean(sp.manual),
+      });
+    }
+  }
+  return out.sort((a, b) => a.timestamp - b.timestamp);
+}
+
 export function getHealthSummary(days = 7): HealthSummary {
   const state = loadState();
   const todayKey = new Date().toISOString().slice(0, 10);
   const coalescedHr = coalesceHr(state.heartRate);
   const coalescedSp = coalesceSpo2(state.spo2);
+  const combinedVitals = combineVitalSeries(coalescedHr, coalescedSp);
   const latestHeartRate = coalescedHr.length ? coalescedHr[coalescedHr.length - 1]! : null;
   const latestSpo2 = coalescedSp.length ? coalescedSp[coalescedSp.length - 1]! : null;
+  const latestVitals = combinedVitals.length ? combinedVitals[combinedVitals.length - 1]! : null;
   const todaySteps =
     state.steps.find((item) => item.date === todayKey) ??
     (state.steps.length ? state.steps[state.steps.length - 1]! : null);
@@ -338,10 +422,12 @@ export function getHealthSummary(days = 7): HealthSummary {
     lastSyncedAt: state.lastSyncedAt,
     latestHeartRate,
     latestSpo2,
+    latestVitals,
     todaySteps,
     latestSleep,
     recentHeartRate: coalescedHr.slice(-120),
     recentSpo2: coalescedSp.slice(-120),
+    recentVitals: combinedVitals.slice(-120),
     dailySteps: state.steps.slice(-days),
     dailySleep: state.sleep.slice(-days),
   };

@@ -106,6 +106,9 @@ class Sr116ProtocolTest {
         assertEquals(GestureAction.MEDIA_NEXT, defaults.tap2Action)
         assertTrue(defaults.autoHealthExportDaily)
         assertTrue(defaults.taskerBroadcastsEnabled)
+        assertEquals(60, defaults.vitalsIntervalMin)
+        assertEquals(defaults.vitalsIntervalMin, defaults.hrIntervalMin)
+        assertEquals(defaults.vitalsIntervalMin, defaults.spo2IntervalMin)
     }
 
     @Test
@@ -203,5 +206,49 @@ class Sr116ProtocolTest {
         assertEquals(78, (shortHr as Sr116Protocol.Packet.HeartRate).bpm)
         val shortSpo2 = Sr116Protocol.parsePacket(Sr116Protocol.buildPacket(Sr116Protocol.CMD_SPO2_DATA, 1, 1, byteArrayOf(98)))
         assertEquals(98, (shortSpo2 as Sr116Protocol.Packet.Spo2).percent)
+
+        // HR ACK (0x0007), HR Stop ACK (0x0008), HR End (0x0011), SpO2 ACK (0x0017) parse cleanly
+        val hrAck = Sr116Protocol.parsePacket(Sr116Protocol.cmdOpenHeartRate()) as Sr116Protocol.Packet.HeartRateAck
+        assertTrue(hrAck.opened)
+        val hrStopAck = Sr116Protocol.parsePacket(Sr116Protocol.cmdCloseHeartRate()) as Sr116Protocol.Packet.HeartRateAck
+        assertFalse(hrStopAck.opened)
+        val hrEnd = Sr116Protocol.parsePacket(Sr116Protocol.buildPacket(Sr116Protocol.CMD_HR_END, 1, 1, null))
+        assertTrue(hrEnd is Sr116Protocol.Packet.HeartRateFinished)
+        val spAck = Sr116Protocol.parsePacket(Sr116Protocol.cmdOpenCloseSpo2(true)) as Sr116Protocol.Packet.Spo2Ack
+        assertEquals(true, spAck.opened)
+    }
+
+    @Test
+    fun combinesHeartRateAndOxygenIntoSingleChronologicalVitalsRecord() {
+        val t1 = 1_798_271_999_000L // Periodic 0x0024 record with shared timestamp
+        val t2 = 1_798_278_000_000L // Manual Phase 1 (HR) + Phase 2 (SpO2 25s later)
+        val t3 = 1_798_281_600_000L // Legacy HR-only record
+        val hrs = listOf(
+            VitalSummaryRecord(t1, 76, 76, 76, manual = false),
+            VitalSummaryRecord(t2, 78, 74, 82, manual = true),
+            VitalSummaryRecord(t3, 81, 79, 84, manual = false),
+        )
+        val spo2s = listOf(
+            VitalSummaryRecord(t1, 99, 99, 99, manual = false),
+            VitalSummaryRecord(t2 + 25_000L, 98, 98, 99, manual = true),
+        )
+        val combined = HealthRepository.combineVitalSeries(hrs, spo2s)
+        assertEquals(3, combined.size)
+
+        assertEquals(t1, combined[0].timestampMs)
+        assertEquals(76, combined[0].hrAvg)
+        assertEquals(99, combined[0].spo2)
+        assertFalse(combined[0].manual)
+
+        assertEquals(t2 + 25_000L, combined[1].timestampMs)
+        assertEquals(74, combined[1].hrMin)
+        assertEquals(78, combined[1].hrAvg)
+        assertEquals(82, combined[1].hrMax)
+        assertEquals(98, combined[1].spo2)
+        assertTrue(combined[1].manual)
+
+        assertEquals(t3, combined[2].timestampMs)
+        assertEquals(81, combined[2].hrAvg)
+        assertNull(combined[2].spo2)
     }
 }

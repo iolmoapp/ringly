@@ -255,11 +255,16 @@ export function syncHealthBatch(input: {
   const state = loadState();
   const now = Date.now();
   if (input.device) {
-    state.device = {
+    const mergedDevice: RingDeviceInfo = {
       ...(state.device ?? {}),
       ...input.device,
       lastSeenAt: input.device.lastSeenAt ?? now,
     };
+    if (mergedDevice.connected === false) {
+      delete mergedDevice.battery;
+      mergedDevice.charging = false;
+    }
+    state.device = mergedDevice;
   }
   if (input.heartRate?.length) {
     state.heartRate = mergeByTimestamp(state.heartRate, input.heartRate);

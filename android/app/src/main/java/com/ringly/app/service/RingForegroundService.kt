@@ -8,11 +8,14 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.companion.CompanionDeviceManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.hardware.input.InputManager
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
@@ -21,6 +24,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Base64
 import android.util.Log
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.core.app.NotificationCompat
@@ -76,6 +80,9 @@ data class RinglyUiState(
     val findingRing: Boolean = false,
     val offlineAudioCount: Int = 0,
     val physicalTapCaptureActive: Boolean = false,
+    val batteryUnrestricted: Boolean = false,
+    val autostartConfigured: Boolean = false,
+    val companionBound: Boolean = false,
     val earbudsConnected: Boolean = false,
     val earbudsHasMic: Boolean = false,
     val relayState: String = "disconnected",
@@ -128,10 +135,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private lateinit var keyguardManager: KeyguardManager
     private lateinit var powerManager: PowerManager
     private lateinit var alarmManager: AlarmManager
+    private lateinit var inputManager: InputManager
 
     private enum class VitalsPhase { IDLE, SPO2, HR, SPO2_RETRY }
 
     private var vitalsWakeLock: PowerManager.WakeLock? = null
+    private var ringHidInputDeviceId: Int = -1
+    private var lastHidToggleAtMs: Long = 0L
 
     private var pttSessionActive = false
     private var pttForcePlatform: VoicePlatformId? = null
@@ -256,20 +266,91 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     private val btStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
-            val btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-            when (btState) {
-                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
-                    appendLog("BLE", "Bluetooth turned off — pausing GATT")
-                    stopFindRing()
-                    ble.disconnect(permanent = false)
+            when (intent?.action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    when (btState) {
+                        BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                            appendLog("BLE", "Bluetooth turned off — pausing GATT")
+                            stopFindRing()
+                            ble.disconnect(permanent = false)
+                        }
+                        BluetoothAdapter.STATE_ON -> {
+                            appendLog("BLE", "Bluetooth back on — reconnecting SR116")
+                            mainHandler.postDelayed({ connectRing() }, 1500L)
+                        }
+                    }
                 }
-                BluetoothAdapter.STATE_ON -> {
-                    appendLog("BLE", "Bluetooth back on — reconnecting SR116")
-                    mainHandler.postDelayed({ connectRing() }, 1500L)
+                BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                    if (isMatchingRingBroadcast(intent)) {
+                        appendLog("BLE", "OS Bluetooth ACL disconnected for SR116 — disconnecting immediately")
+                        ble.onOsRingDisconnected("Disconnected")
+                    }
+                }
+                BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                    if (isMatchingRingBroadcast(intent) && !ble.isConnected() && !manualRingDisconnect) {
+                        val dev = extractBluetoothDevice(intent)
+                        appendLog("BLE", "OS Bluetooth ACL connected for SR116 — reconnecting GATT")
+                        mainHandler.postDelayed({ connectRing(dev?.address) }, 450L)
+                    }
                 }
             }
         }
+    }
+
+    private val ringInputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) {
+            val dev = runCatching { InputDevice.getDevice(deviceId) }.getOrNull() ?: return
+            if (isRingInputDeviceName(dev.name)) {
+                ringHidInputDeviceId = deviceId
+                if (!ble.isConnected() && !manualRingDisconnect) {
+                    appendLog("BLE", "SR116 HID input appeared (id=$deviceId) — connecting GATT")
+                    mainHandler.postDelayed({ connectRing() }, 400L)
+                }
+            }
+        }
+
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            if (deviceId != ringHidInputDeviceId) return
+            ringHidInputDeviceId = -1
+            // Ignore transient input changes right after lock-state 0x3B toggle; otherwise Android BT Settings disconnected SR116.
+            if (System.currentTimeMillis() - lastHidToggleAtMs < 2_000L) return
+            if (ble.isConnected()) {
+                appendLog("BLE", "SR116 HID input removed (OS Bluetooth disconnected) — dropping GATT immediately")
+                ble.onOsRingDisconnected("Disconnected")
+            }
+        }
+
+        override fun onInputDeviceChanged(deviceId: Int) {}
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractBluetoothDevice(intent: Intent): BluetoothDevice? = if (Build.VERSION.SDK_INT >= 33) {
+        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+    } else {
+        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+    }
+
+    private fun isRingInputDeviceName(name: String?): Boolean {
+        val n = name?.uppercase().orEmpty()
+        return n.contains("SR116") || n.startsWith("R-")
+    }
+
+    private fun isMatchingRingBroadcast(intent: Intent): Boolean {
+        val dev = extractBluetoothDevice(intent) ?: return false
+        val savedAddr = store.getRingAddress() ?: ble.getDeviceAddress()
+        val name = runCatching { dev.name }.getOrNull()
+        return (!savedAddr.isNullOrBlank() && savedAddr.equals(dev.address, ignoreCase = true)) ||
+            isRingInputDeviceName(name)
+    }
+
+    private fun scanExistingRingInputDeviceId(): Int {
+        return runCatching {
+            inputManager.inputDeviceIds.firstOrNull { id ->
+                val dev = InputDevice.getDevice(id)
+                dev != null && dev.isExternal && isRingInputDeviceName(dev.name)
+            } ?: -1
+        }.getOrDefault(-1)
     }
 
     private val findRingRunnable = object : Runnable {
@@ -307,8 +388,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             ble.enqueueCommand(Sr116Protocol.cmdOpenCloseSpo2(true))
             mainHandler.removeCallbacks(spo2AckRetryRunnable)
             mainHandler.removeCallbacks(spo2PhaseTimeoutRunnable)
-            mainHandler.postDelayed(spo2AckRetryRunnable, 3_500L)
-            val lockTimeoutMs = if (vitalsPhase == VitalsPhase.SPO2_RETRY) 26_000L else 30_000L
+            mainHandler.postDelayed(spo2AckRetryRunnable, 3_000L)
+            val lockTimeoutMs = if (vitalsPhase == VitalsPhase.SPO2_RETRY) 18_000L else 20_000L
             mainHandler.postDelayed(spo2PhaseTimeoutRunnable, lockTimeoutMs)
         }
     }
@@ -316,7 +397,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     // Retry CMD_SPO2_CONTROL ONLY when even the ~240ms 0x0017 ACK was missing.
     private val spo2AckRetryRunnable = Runnable {
         if (isSpo2PhaseActive() && !spo2AckReceived && spo2PassRxPacketCount == 0 && ble.isConnected()) {
-            appendLog("VITALS", "No 0x0017 SpO2 ACK after 3.5s — retrying cmdOpenCloseSpo2(true)")
+            appendLog("VITALS", "No 0x0017 SpO2 ACK after 3s — retrying cmdOpenCloseSpo2(true)")
             ble.enqueueCommand(Sr116Protocol.cmdOpenCloseSpo2(true))
         }
     }
@@ -337,12 +418,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
-    // Enable 0x001E(true, 30) only AFTER SpO2 LEDs are off, then wait 3s so Bluetrum flash write finishes before 0x0007.
+    // Enable 0x001E(true, 30) only AFTER SpO2 LEDs are off, then wait 2s so Bluetrum flash write finishes before 0x0007.
     private val hrAutoEnableRunnable = Runnable {
         if (vitalsPhase == VitalsPhase.HR && ble.isConnected()) {
             ble.enqueueCommand(Sr116Protocol.cmdSetAutoHeartRate(enabled = true, intervalMinutes = 30))
             mainHandler.removeCallbacks(hrStartDelayedRunnable)
-            mainHandler.postDelayed(hrStartDelayedRunnable, 3_000L)
+            mainHandler.postDelayed(hrStartDelayedRunnable, 2_000L)
         }
     }
 
@@ -355,16 +436,20 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             ble.enqueueCommand(Sr116Protocol.cmdOpenHeartRate())
             mainHandler.removeCallbacks(hrAckRetryRunnable)
             mainHandler.removeCallbacks(hrPhaseTimeoutRunnable)
-            mainHandler.postDelayed(hrAckRetryRunnable, 3_500L)
-            val lockTimeoutMs = if (hrSpreadPassUsed) 24_000L else 32_000L
+            mainHandler.postDelayed(hrAckRetryRunnable, 3_000L)
+            val lockTimeoutMs = when {
+                hrSpreadPassUsed -> 15_000L
+                hrEmptyRetryUsed -> 18_000L
+                else -> 22_000L
+            }
             mainHandler.postDelayed(hrPhaseTimeoutRunnable, lockTimeoutMs)
         }
     }
 
-    // Retry CMD_HR_START ONLY when even the ~240ms 0x0007 ACK was missing; never interrupt an active ~13-23s PPG lock.
+    // Retry CMD_HR_START ONLY when even the ~240ms 0x0007 ACK was missing; never interrupt an active PPG lock.
     private val hrAckRetryRunnable = Runnable {
         if (isHrPhaseActive() && !hrAckReceived && hrPassRxPacketCount == 0 && ble.isConnected()) {
-            appendLog("VITALS", "No 0x0007 HR ACK after 3.5s — retrying cmdOpenHeartRate")
+            appendLog("VITALS", "No 0x0007 HR ACK after 3s — retrying cmdOpenHeartRate")
             ble.enqueueCommand(Sr116Protocol.cmdOpenHeartRate())
         }
     }
@@ -435,6 +520,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        inputManager = getSystemService(Context.INPUT_SERVICE) as InputManager
+        ringHidInputDeviceId = scanExistingRingInputDeviceId()
+        runCatching { inputManager.registerInputDeviceListener(ringInputDeviceListener, mainHandler) }
         ble = Sr116BleManager(this, this)
         relay = PaseoRelayBridge(this, this)
         relay.initialize()
@@ -457,6 +545,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             copy(
                 settings = loaded,
                 physicalTapCaptureActive = hidStarted,
+                batteryUnrestricted = queryBatteryUnrestricted(),
+                autostartConfigured = store.getAutostartConfigured(),
+                companionBound = queryCompanionBound(),
                 earbudsConnected = audio.isEarbudsOrHeadsetConnected(),
                 earbudsHasMic = audio.hasEarbudsWithMic(),
                 latestHr = health.latestHeartRate(),
@@ -469,7 +560,11 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
 
         runCatching {
-            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            val filter = IntentFilter().apply {
+                addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+                addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+                addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            }
             val volFilter = IntentFilter(VOLUME_CHANGED_ACTION)
             val lockFilter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
@@ -478,7 +573,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             }
             val notifDismissFilter = IntentFilter(ACTION_NOTIFICATION_DISMISSED)
             if (Build.VERSION.SDK_INT >= 33) {
-                registerReceiver(btStateReceiver, filter, RECEIVER_NOT_EXPORTED)
+                registerReceiver(btStateReceiver, filter, RECEIVER_EXPORTED)
                 registerReceiver(volumeChangedReceiver, volFilter, RECEIVER_EXPORTED)
                 registerReceiver(screenLockReceiver, lockFilter, RECEIVER_EXPORTED)
                 registerReceiver(notificationDismissReceiver, notifDismissFilter, RECEIVER_NOT_EXPORTED)
@@ -493,12 +588,11 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         ensureNotificationChannels()
         val savedAddr = store.getRingAddress()
         if (!savedAddr.isNullOrBlank()) {
-            // Promote immediately to Foreground Service when a ring is paired so HyperOS never kills the process
-            // or drops the persistent logcat/BLE session before GATT finishes connecting; auto-dismisses if still offline after 18s.
+            // Brief startup FGS grace (8s) while initial connect runs; auto-dismisses immediately on disconnect or timeout.
             connectingGraceActive = true
             startForegroundCompat(forceNotify = true)
             mainHandler.removeCallbacks(offlineDismissRunnable)
-            mainHandler.postDelayed(offlineDismissRunnable, 18_000L)
+            mainHandler.postDelayed(offlineDismissRunnable, 8_000L)
         }
 
         if (loaded.paseoPairingUrl.isNotBlank() && loaded.paseoEnabled) {
@@ -522,12 +616,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             connectingGraceActive = false
             mainHandler.removeCallbacks(offlineDismissRunnable)
             startForegroundCompat(forceNotify = intent?.action == ACTION_RESTORE_NOTIFICATION)
-        } else if (startedAsFgs || (hasPairedRing && !manualRingDisconnect)) {
-            // Keep FGS alive while connecting/reconnecting; auto-hide notification only if ring stays offline >18s.
+        } else if (startedAsFgs) {
+            // Required by startForegroundService() contract; disappears after 8s if ring does not connect.
             connectingGraceActive = true
             startForegroundCompat(forceNotify = intent?.action == ACTION_RESTORE_NOTIFICATION)
             mainHandler.removeCallbacks(offlineDismissRunnable)
-            mainHandler.postDelayed(offlineDismissRunnable, 18_000L)
+            mainHandler.postDelayed(offlineDismissRunnable, 8_000L)
         } else {
             connectingGraceActive = false
             stopForegroundNotification()
@@ -659,6 +753,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         instance = null
         stopFindRing()
         releaseVitalsWakeLock()
+        runCatching { inputManager.unregisterInputDeviceListener(ringInputDeviceListener) }
         runCatching { unregisterReceiver(btStateReceiver) }
         runCatching { unregisterReceiver(volumeChangedReceiver) }
         runCatching { unregisterReceiver(screenLockReceiver) }
@@ -876,6 +971,54 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         ble.connectBestRing(address ?: store.getRingAddress())
     }
 
+    fun pauseRingForCompanionBind() {
+        ble.pauseForCompanionBind()
+    }
+
+    fun resumeRingAfterCompanionBind() {
+        manualRingDisconnect = false
+        refreshSystemKeepAliveStatus()
+        ble.connectBestRing(store.getRingAddress())
+    }
+
+    fun markAutostartConfigured(configured: Boolean = true) {
+        store.setAutostartConfigured(configured)
+        refreshSystemKeepAliveStatus()
+    }
+
+    fun refreshSystemKeepAliveStatus() {
+        val bat = queryBatteryUnrestricted()
+        val auto = store.getAutostartConfigured()
+        val bound = queryCompanionBound()
+        val prev = currentState()
+        updateState {
+            copy(
+                batteryUnrestricted = bat,
+                autostartConfigured = auto,
+                companionBound = bound,
+            )
+        }
+        if (prev.batteryUnrestricted != bat || prev.autostartConfigured != auto || prev.companionBound != bound) {
+            scheduleHealthSync()
+        }
+    }
+
+    private fun queryBatteryUnrestricted(): Boolean =
+        runCatching { powerManager.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
+
+    private fun queryCompanionBound(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        return runCatching {
+            val cdm = getSystemService(CompanionDeviceManager::class.java) ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                cdm.myAssociations.isNotEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                cdm.associations.isNotEmpty()
+            }
+        }.getOrDefault(false)
+    }
+
     fun disconnectRing() {
         manualRingDisconnect = true
         connectingGraceActive = false
@@ -932,7 +1075,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 "ringly:vitals_measure",
             ).apply { setReferenceCounted(false) }.also { vitalsWakeLock = it }
             // Keep CPU & BLE GATT timers awake even if user switches to another app or turns off the screen.
-            wl.acquire(140_000L)
+            wl.acquire(100_000L)
         }
     }
 
@@ -1113,10 +1256,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             finalizeVitalsMeasurement(reason = "disconnected")
             return
         }
-        // Let SpO2 LEDs power down 1s, then enable 0x001E(true, 30), then wait 3s before standalone 0x0007.
+        // Let SpO2 LEDs power down 500ms, then enable 0x001E(true, 30), then wait 2s before standalone 0x0007.
         mainHandler.removeCallbacks(hrAutoEnableRunnable)
         mainHandler.removeCallbacks(hrStartDelayedRunnable)
-        mainHandler.postDelayed(hrAutoEnableRunnable, 1_000L)
+        mainHandler.postDelayed(hrAutoEnableRunnable, 500L)
     }
 
     private fun handleHrPassCompleted(reason: String, ringEnded: Boolean) {
@@ -1133,13 +1276,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 hrEmptyRetryUsed = true
                 hrFirstValidMs = 0L
                 hrOpenSentAtMs = 0L
-                appendLog("VITALS", "HR pass ended empty ($reason, ack=$hrAckReceived, rx=$hrRxPacketCount) — retrying standalone 0x0007 once")
+                appendLog("VITALS", "HR pass ended empty ($reason, ack=$hrAckReceived, rx=$hrRxPacketCount) — retrying 0x001E + 0x0007 once")
                 if (!ringEnded) ble.enqueueCommand(Sr116Protocol.cmdCloseHeartRate())
                 val spSnap = synchronized(spo2SessionSamples) { spo2SessionSamples.toList() }
                 val prefix = if (spSnap.isNotEmpty()) "O2 ${spSnap.average().roundToInt()}% · " else ""
                 updateState { copy(vitalsMeasureStatus = "${prefix}Re-locking Heart Rate…") }
                 refreshNotification()
-                mainHandler.postDelayed(hrStartDelayedRunnable, 900L)
+                mainHandler.postDelayed(hrAutoEnableRunnable, 600L)
                 return
             }
             finishHrPhase(reason = "${reason}_empty")
@@ -1153,7 +1296,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             val lo = snap.min()
             val avg = snap.average().roundToInt()
             val hi = snap.max()
-            appendLog("VITALS", "HR pass #1 ended ($reason, n=${snap.size}, $lo/$avg/$hi) — running 2nd live pulse sweep for real Min/Avg/Max spread")
+            appendLog("VITALS", "HR pass #1 ended ($reason, n=${snap.size}, $lo/$avg/$hi) — running fast 2nd pulse sweep for real Min/Avg/Max spread")
             if (!ringEnded) ble.enqueueCommand(Sr116Protocol.cmdCloseHeartRate())
             val spSnap = synchronized(spo2SessionSamples) { spo2SessionSamples.toList() }
             val suffix = if (spSnap.isNotEmpty()) " · O2 ${spSnap.average().roundToInt()}%" else ""
@@ -1161,7 +1304,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 copy(vitalsMeasureStatus = "Refining HR range ($lo/$avg/$hi bpm)$suffix…")
             }
             refreshNotification()
-            mainHandler.postDelayed(hrStartDelayedRunnable, 800L)
+            mainHandler.postDelayed(hrStartDelayedRunnable, 600L)
             return
         }
 
@@ -1177,18 +1320,15 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         mainHandler.removeCallbacks(hrPhaseTimeoutRunnable)
 
         val spo2Snap = synchronized(spo2SessionSamples) { spo2SessionSamples.toList() }
-        if (spo2Snap.isEmpty() && !postHrSpo2RetryUsed && ble.isConnected()) {
+        val hrSnap = synchronized(hrSessionSamples) { hrSessionSamples.toList() }
+        // Only run Phase 3 SpO2 retry when HR locked (proving ring is seated on finger); skip extra wait if both missed.
+        if (spo2Snap.isEmpty() && hrSnap.isNotEmpty() && !postHrSpo2RetryUsed && ble.isConnected()) {
             postHrSpo2RetryUsed = true
             spo2FirstValidMs = 0L
             spo2OpenSentAtMs = 0L
             vitalsPhase = VitalsPhase.SPO2_RETRY
             ble.enqueueCommand(Sr116Protocol.cmdCloseHeartRate())
-            val hrSnap = synchronized(hrSessionSamples) { hrSessionSamples.toList() }
-            val hrNote = if (hrSnap.isNotEmpty()) {
-                "HR ${hrSnap.min()}/${hrSnap.average().roundToInt()}/${hrSnap.max()} bpm · Re-locking Blood Oxygen…"
-            } else {
-                "Re-locking Blood Oxygen…"
-            }
+            val hrNote = "HR ${hrSnap.min()}/${hrSnap.average().roundToInt()}/${hrSnap.max()} bpm · Re-locking Blood Oxygen…"
             appendLog("VITALS", "Phase 2 HR ended ($reason, n=${hrSnap.size}) with empty SpO2 -> Phase 3 SPO2_RETRY")
             updateState {
                 copy(
@@ -1200,7 +1340,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             refreshNotification()
             pushHealthToRingly()
             mainHandler.removeCallbacks(spo2OpenCommandRunnable)
-            mainHandler.postDelayed(spo2OpenCommandRunnable, 1_000L)
+            mainHandler.postDelayed(spo2OpenCommandRunnable, 600L)
             return
         }
 
@@ -1214,7 +1354,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         if (ble.isConnected()) {
             ble.enqueueCommand(Sr116Protocol.cmdCloseHeartRate())
             ble.enqueueCommand(Sr116Protocol.cmdOpenCloseSpo2(false))
-            disableRingFixedClockAutoHr()
+            // Delay 0x001E(false) by 400ms so Bluetrum never drops the flash write while optical LEDs power down.
+            mainHandler.postDelayed({ disableRingFixedClockAutoHr() }, 400L)
         }
 
         val hrCollected = synchronized(hrSessionSamples) {
@@ -1407,6 +1548,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private fun syncShortVideoHidForLockState() {
         if (!ble.isConnected()) return
         val want = shouldEnableShortVideoHid()
+        lastHidToggleAtMs = System.currentTimeMillis()
         ble.enqueueCommand(Sr116Protocol.cmdSetShortVideoControl(want), silent = true)
         appendLog("HID", "Lock-state HID 0x3B -> $want (tapsOnlyWhenLocked=${currentState().settings.tapsOnlyWhenLocked}, locked=${isDeviceLocked()})")
     }
@@ -1886,13 +2028,22 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             spo2OpenSentAtMs = 0L
         }
         val hidActive = ensureHidMonitorStarted()
+        val wasConnected = currentState().ringConnected
+        if (connected) {
+            ringHidInputDeviceId = scanExistingRingInputDeviceId()
+        }
         updateState {
             copy(
                 ringConnected = connected,
                 ringName = deviceName ?: ringName,
                 ringAddress = address ?: ringAddress,
                 ringStatusText = detail,
+                battery = if (connected) battery else null,
+                charging = if (connected) charging else false,
                 physicalTapCaptureActive = hidActive,
+                batteryUnrestricted = queryBatteryUnrestricted(),
+                autostartConfigured = store.getAutostartConfigured(),
+                companionBound = queryCompanionBound(),
                 earbudsConnected = audio.isEarbudsOrHeadsetConnected(),
                 earbudsHasMic = audio.hasEarbudsWithMic(),
                 measuringHr = if (connected) measuringHr else false,
@@ -1909,24 +2060,21 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             mainHandler.removeCallbacks(notificationWatchdogRunnable)
             mainHandler.postDelayed(notificationWatchdogRunnable, NOTIFICATION_WATCHDOG_MS)
         } else {
-            val isTransientConnect = detail.startsWith("Connecting", ignoreCase = true) ||
-                detail.startsWith("Discovering", ignoreCase = true) ||
-                detail.startsWith("Scanning", ignoreCase = true) ||
-                detail.startsWith("Reconnecting", ignoreCase = true)
-            val isBtOff = detail.contains("Bluetooth", ignoreCase = true)
-            if (manualRingDisconnect || isBtOff) {
-                connectingGraceActive = false
-                stopForegroundNotification()
-            } else if (isTransientConnect || !store.getRingAddress().isNullOrBlank()) {
-                // Keep foreground alive briefly across connect/auto-reconnect blips so HyperOS doesn't kill the process
-                // or re-prompt READ_LOGS; hide notification automatically if the ring stays disconnected past grace window.
-                connectingGraceActive = true
-                val graceMs = if (isTransientConnect) 18_000L else 12_000L
-                mainHandler.postDelayed(offlineDismissRunnable, graceMs)
+            // Remove persistent notification immediately whenever the ring disconnects!
+            // Keep brief 8s grace ONLY during cold-start Connecting... before any connection succeeded.
+            val isColdConnecting = !wasConnected &&
+                (detail.startsWith("Connecting", ignoreCase = true) ||
+                    detail.startsWith("Discovering", ignoreCase = true) ||
+                    detail.startsWith("Scanning", ignoreCase = true))
+            if (isColdConnecting && connectingGraceActive) {
+                mainHandler.postDelayed(offlineDismissRunnable, 8_000L)
             } else {
                 connectingGraceActive = false
                 stopForegroundNotification()
             }
+        }
+        if (wasConnected != connected) {
+            scheduleHealthSync()
         }
         if (connected) {
             ringAudioRejectedForConn = false
@@ -2062,7 +2210,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                         // Cancel the initial lock timeout so it NEVER cuts off live beat-to-beat streaming early.
                         mainHandler.removeCallbacks(hrPhaseTimeoutRunnable)
                         mainHandler.removeCallbacks(hrPhaseFinalizeRunnable)
-                        val collectWindowMs = if (hrSpreadPassUsed) 12_000L else 16_000L
+                        val collectWindowMs = if (hrSpreadPassUsed) 6_000L else 8_000L
                         mainHandler.postDelayed(hrPhaseFinalizeRunnable, collectWindowMs)
                     }
                     val liveMin = snapshot.min()
@@ -2097,9 +2245,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     appendLog("HR", "Live sample ${packet.bpm} bpm (n=${snapshot.size}, min=$liveMin avg=$liveAvg max=$liveMax, pass2=$hrSpreadPassUsed)")
                     val elapsedSinceFirst = now - hrFirstValidMs
                     val enoughSamples = if (hrSpreadPassUsed) {
-                        snapshot.size >= 6 && liveMin != liveMax && elapsedSinceFirst >= 5_000L
+                        liveMin != liveMax && elapsedSinceFirst >= 2_500L
                     } else {
-                        snapshot.size >= 10 && liveMin != liveMax && elapsedSinceFirst >= 10_000L
+                        snapshot.size >= 5 && liveMin != liveMax && elapsedSinceFirst >= 4_500L
                     }
                     if (enoughSamples) {
                         handleHrPassCompleted(reason = "samples", ringEnded = false)
@@ -2165,7 +2313,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                         // Cancel lock timeout once live SpO2 packets begin arriving.
                         mainHandler.removeCallbacks(spo2PhaseTimeoutRunnable)
                         mainHandler.removeCallbacks(spo2PhaseAdvanceRunnable)
-                        mainHandler.postDelayed(spo2PhaseAdvanceRunnable, 2_500L)
+                        mainHandler.postDelayed(spo2PhaseAdvanceRunnable, 2_000L)
                     }
                     val liveSpo2Min = snapshot.min()
                     val liveSpo2Max = snapshot.max()
@@ -2201,7 +2349,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     refreshNotification()
                     scheduleHealthSync()
                     appendLog("SPO2", "Live sample ${packet.percent}% (n=${snapshot.size}, avg=$liveSpo2Avg, phase=${vitalsPhase.name})")
-                    if (snapshot.size >= 3 && now - spo2FirstValidMs >= 2_000L) {
+                    if (snapshot.size >= 2 && now - spo2FirstValidMs >= 1_500L) {
                         if (vitalsPhase == VitalsPhase.SPO2) {
                             finishSpo2PhaseAndStartHr(reason = "samples")
                         } else {
@@ -2234,20 +2382,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                         return
                     }
                     spo2EndCount += 1
-                    val hasSpo2 = synchronized(spo2SessionSamples) { spo2SessionSamples.isNotEmpty() }
                     if (vitalsPhase == VitalsPhase.SPO2) {
-                        if (!hasSpo2 && !spo2EmptyRetryUsed && ble.isConnected()) {
-                            spo2EmptyRetryUsed = true
-                            spo2OpenSentAtMs = 0L
-                            appendLog("VITALS", "Ring sent 0x0019 with 0 SpO2 samples — retrying standalone 0x0017 once")
-                            updateState { copy(vitalsMeasureStatus = "Re-locking Blood Oxygen…") }
-                            refreshNotification()
-                            mainHandler.removeCallbacks(spo2OpenCommandRunnable)
-                            mainHandler.removeCallbacks(spo2PhaseTimeoutRunnable)
-                            mainHandler.postDelayed(spo2OpenCommandRunnable, 600L)
-                        } else {
-                            finishSpo2PhaseAndStartHr(reason = "ring_end")
-                        }
+                        // Move straight to Phase 2 HR without stalling 20s twice; Phase 3 SPO2_RETRY retries once if HR locks.
+                        finishSpo2PhaseAndStartHr(reason = "ring_end")
                     } else {
                         finalizeVitalsMeasurement(reason = "spo2_retry_ring_end")
                     }
@@ -2296,9 +2433,23 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 }
             }
             is Sr116Protocol.Packet.HealthHistory -> {
+                val intervalMin = currentState().settings.vitalsIntervalMin
+                val allowStandaloneFlash = intervalMin > 0
+                val minAutoGapMs = if (intervalMin > 0) {
+                    (intervalMin - 5).coerceAtLeast(10) * 60_000L
+                } else {
+                    Long.MAX_VALUE
+                }
                 var backfilled = false
                 packet.entries.forEach {
-                    if (health.ingestFlashHealthEntry(it.timestampMs, it.heartRate, it.spo2)) {
+                    if (health.ingestFlashHealthEntry(
+                            timestampMs = it.timestampMs,
+                            heartRate = it.heartRate,
+                            spo2 = it.spo2,
+                            minAutoGapMs = minAutoGapMs,
+                            allowStandaloneFlash = allowStandaloneFlash,
+                        )
+                    ) {
                         backfilled = true
                     }
                 }
@@ -2580,6 +2731,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             earbudsConnected = st.earbudsConnected,
             earbudsHasMic = st.earbudsHasMic,
             readLogsGranted = st.physicalTapCaptureActive,
+            batteryUnrestricted = st.batteryUnrestricted,
+            autostartConfigured = st.autostartConfigured,
+            companionBound = st.companionBound,
             measuringHr = st.measuringHr,
             measuringSpo2 = st.measuringSpo2,
             vitalsStatusText = st.vitalsMeasureStatus,
@@ -2871,7 +3025,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
         fun needsHrSpreadPass(samples: List<Int>, spreadPassUsed: Boolean): Boolean {
             if (spreadPassUsed || samples.isEmpty()) return false
-            return samples.size < 4 || samples.min() == samples.max()
+            return samples.size < 3 || samples.min() == samples.max()
         }
 
         fun formatNotificationHealthLine(

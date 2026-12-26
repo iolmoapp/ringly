@@ -150,12 +150,19 @@ class HealthRepository(context: Context) {
 
     /**
      * Ingests a 5-minute flash bucket record (0x0024, e.g. :x4:59 / :x9:59).
-     * If a recent measurement session (manual OR automatic) within the same 5-minute window captured
-     * SpO2 without live HR, backfills the flash HR directly into that session record without creating
-     * a duplicate row. If a recent non-flash session already captured live HR Min/Avg/Max, skips the echo.
+     * 1) If a recent live measurement session (manual OR automatic) within the same 5-minute window missed
+     *    HR or SpO2, backfills the missing value directly into that session row without creating a duplicate.
+     * 2) Otherwise, suppresses redundant 5-minute ring flash echoes whenever another measurement already
+     *    exists within minAutoGapMs (or when auto-measuring is disabled / manual-only).
      */
     @Synchronized
-    fun ingestFlashHealthEntry(timestampMs: Long, heartRate: Int, spo2: Int): Boolean {
+    fun ingestFlashHealthEntry(
+        timestampMs: Long,
+        heartRate: Int,
+        spo2: Int,
+        minAutoGapMs: Long = 0L,
+        allowStandaloneFlash: Boolean = true,
+    ): Boolean {
         val validHr = heartRate in 30..240
         val validSpo2 = spo2 in 50..100
         if (!validHr && !validSpo2) return false
@@ -204,13 +211,12 @@ class HealthRepository(context: Context) {
             return true
         }
 
-        // Skip duplicating a 5-minute flash bucket echo if we already have a complete live session (manual or auto) for it.
-        val hasCompleteSessionInBucket = heartRates.values.any {
-            !isFlashBucketTimestamp(it.timestampMs) &&
-                ts >= it.timestampMs - 30_000L &&
-                ts - it.timestampMs <= 5 * 60_000L
-        }
-        if (hasCompleteSessionInBucket) return false
+        if (!allowStandaloneFlash) return false
+
+        // Skip duplicating a 5-minute flash bucket echo if we already have a live session or any measurement
+        // within the configured auto-interval gap (prevents 5-minute flash bursts like 14:19 / 14:24 / 14:29).
+        val allExistingTs = (heartRates.keys + spo2s.keys).toList()
+        if (shouldSuppressStandaloneFlash(ts, allExistingTs, minAutoGapMs)) return false
 
         if (validHr) addHeartRate(ts, heartRate)
         if (validSpo2) addSpo2(ts, spo2)
@@ -424,6 +430,9 @@ class HealthRepository(context: Context) {
         earbudsConnected: Boolean = false,
         earbudsHasMic: Boolean = false,
         readLogsGranted: Boolean = false,
+        batteryUnrestricted: Boolean = false,
+        autostartConfigured: Boolean = false,
+        companionBound: Boolean = false,
         measuringHr: Boolean = false,
         measuringSpo2: Boolean = false,
         vitalsStatusText: String = "",
@@ -435,7 +444,7 @@ class HealthRepository(context: Context) {
         val dev = JSONObject().apply {
             deviceName?.let { put("name", it) }
             address?.let { put("address", it) }
-            battery?.let { put("battery", it) }
+            if (connected && battery != null) put("battery", battery)
             charging?.let { put("charging", it) }
             firmware?.let { put("firmware", it) }
             put("micMode", micMode)
@@ -444,6 +453,9 @@ class HealthRepository(context: Context) {
             put("earbudsConnected", earbudsConnected)
             put("earbudsHasMic", earbudsHasMic)
             put("readLogsGranted", readLogsGranted)
+            put("batteryUnrestricted", batteryUnrestricted)
+            put("autostartConfigured", autostartConfigured)
+            put("companionBound", companionBound)
             put("measuringHr", measuringHr)
             put("measuringSpo2", measuringSpo2)
             if (vitalsStatusText.isNotBlank()) put("vitalsStatusText", vitalsStatusText)
@@ -665,10 +677,25 @@ class HealthRepository(context: Context) {
             return sessionSpo2Timestamps
                 .filter { sessionTs ->
                     val delta = flashTsMs - sessionTs
-                    delta in -60_000L..(5 * 60_000L + 15_000L) &&
+                    delta in -60_000L..(5 * 60_000L + 30_000L) &&
                         existingHrTimestamps.none { kotlin.math.abs(it - sessionTs) <= 120_000L }
                 }
                 .maxOrNull()
+        }
+
+        /**
+         * Returns true when a standalone 5-minute ring flash bucket should be skipped because another
+         * measurement already exists within the configured auto-interval gap (min 5m30s bucket dedup).
+         */
+        fun shouldSuppressStandaloneFlash(
+            flashTsMs: Long,
+            existingTimestamps: List<Long>,
+            minAutoGapMs: Long,
+        ): Boolean {
+            val effectiveGap = maxOf(5 * 60_000L + 30_000L, minAutoGapMs)
+            return existingTimestamps.any { existingTs ->
+                kotlin.math.abs(flashTsMs - existingTs) < effectiveGap
+            }
         }
 
         fun findManualBackfillTargetTs(

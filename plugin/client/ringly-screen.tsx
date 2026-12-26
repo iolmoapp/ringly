@@ -224,6 +224,34 @@ interface RangeBucket {
   avg: number;
 }
 
+function localDayKey(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+interface DayHrSummary {
+  dayKey: string;
+  count: number;
+  min: number;
+  avg: number;
+  max: number;
+}
+
+function computeDayHrSummary(points: VitalPoint[]): DayHrSummary | null {
+  if (!points.length) return null;
+  const sorted = [...points].sort((a, b) => a.timestamp - b.timestamp);
+  const latestDay = localDayKey(sorted[sorted.length - 1]!.timestamp);
+  const sameDay = sorted.filter((p) => localDayKey(p.timestamp) === latestDay);
+  if (!sameDay.length) return null;
+  return {
+    dayKey: latestDay,
+    count: sameDay.length,
+    min: Math.min(...sameDay.map((p) => p.min)),
+    avg: Math.round(sameDay.reduce((acc, p) => acc + p.avg, 0) / sameDay.length),
+    max: Math.max(...sameDay.map((p) => p.max)),
+  };
+}
+
 function buildRangeBuckets(points: VitalPoint[]): RangeBucket[] {
   if (!points.length) return [];
   const sorted = [...points].sort((a, b) => a.timestamp - b.timestamp);
@@ -593,6 +621,9 @@ export function createRinglyScreen(
     const isBudsConnected = Boolean(device?.earbudsConnected);
     const isBudsHasMic = Boolean(device?.earbudsHasMic);
     const isLogsGranted = Boolean(device?.readLogsGranted);
+    const isBatteryUnrestricted = Boolean(device?.batteryUnrestricted);
+    const isAutostartConfigured = Boolean(device?.autostartConfigured);
+    const isCompanionBound = Boolean(device?.companionBound);
     const isFinding = findingLocal ?? Boolean(device?.findingRing);
 
     const measuringVitals = Boolean(device?.measuringHr || device?.measuringSpo2) || optimisticMeasuring.vitals;
@@ -721,6 +752,17 @@ export function createRinglyScreen(
     const geminiThinkingLabel =
       GEMINI_THINKING_OPTIONS.find((t) => t.id === synced.geminiThinkingLevel)?.label ?? synced.geminiThinkingLevel;
 
+    const dayHrSummary = useMemo(() => {
+      const pts: VitalPoint[] = (health?.recentHeartRate ?? []).map((p) => ({
+        timestamp: p.timestamp,
+        avg: Math.round(p.bpm),
+        min: Math.round(p.min ?? p.bpm),
+        max: Math.round(p.max ?? p.bpm),
+        manual: Boolean(p.manual),
+      }));
+      return computeDayHrSummary(pts);
+    }, [health?.recentHeartRate]);
+
     const gestureLabel = (id: SyncedSettings["holdAction"]) =>
       GESTURE_OPTIONS.find((g) => g.id === id)?.label ?? id;
 
@@ -823,10 +865,10 @@ export function createRinglyScreen(
                 </Pressable>
               </View>
 
-              {/* Unified Vitals KPI Row — Min / Avg / Max / Oxy from the most recent measurement */}
+              {/* Unified Vitals KPI Row — Daily HR Min / Avg / Max + latest Oxy matching Android 1-to-1 */}
               {selectedMetric === "vitals" && (
                 <View style={{ marginTop: 10 }}>
-                  {latestCombined && (
+                  {(dayHrSummary || latestCombined) && (
                     <Text
                       style={{
                         color: C_MUTED,
@@ -836,16 +878,53 @@ export function createRinglyScreen(
                         marginBottom: 6,
                       }}
                     >
-                      LATEST MEASUREMENT · {formatLogTimestamp(latestCombined.timestamp)}
-                      {latestCombined.manual ? " · Manual" : ""}
+                      {dayHrSummary?.dayKey === localDayKey(Date.now()) ? "TODAY" : (dayHrSummary?.dayKey ?? "LATEST")}
+                      {dayHrSummary && dayHrSummary.count > 1 ? ` (${dayHrSummary.count})` : ""}
+                      {latestCombined
+                        ? ` · Latest ${formatLogTimestamp(latestCombined.timestamp)}${latestCombined.manual ? " · Manual" : " · Auto"}`
+                        : ""}
                     </Text>
                   )}
                   <View style={{ flexDirection: "row", gap: 6 }}>
                     {[
-                      { k: "MIN", v: latestCombined?.hrMin !== undefined ? `${latestCombined.hrMin}` : "--", c: C_CYAN },
-                      { k: "AVG", v: latestCombined?.hrAvg !== undefined ? `${latestCombined.hrAvg}` : "--", c: C_EMERALD },
-                      { k: "MAX", v: latestCombined?.hrMax !== undefined ? `${latestCombined.hrMax}` : "--", c: C_ICE_BLUE },
-                      { k: "OXY", v: latestCombined?.spo2 !== undefined ? `${latestCombined.spo2}%` : "--", c: C_TEAL_BRIGHT },
+                      {
+                        k: "MIN",
+                        v:
+                          dayHrSummary !== null
+                            ? `${dayHrSummary.min}`
+                            : latestCombined?.hrMin !== undefined
+                              ? `${latestCombined.hrMin}`
+                              : "--",
+                        c: C_CYAN,
+                      },
+                      {
+                        k: "AVG",
+                        v:
+                          dayHrSummary !== null
+                            ? `${dayHrSummary.avg}`
+                            : latestCombined?.hrAvg !== undefined
+                              ? `${latestCombined.hrAvg}`
+                              : "--",
+                        c: C_EMERALD,
+                      },
+                      {
+                        k: "MAX",
+                        v:
+                          dayHrSummary !== null
+                            ? `${dayHrSummary.max}`
+                            : latestCombined?.hrMax !== undefined
+                              ? `${latestCombined.hrMax}`
+                              : "--",
+                        c: C_ICE_BLUE,
+                      },
+                      {
+                        k: "OXY",
+                        v:
+                          (latestCombined?.spo2 ?? health?.latestSpo2?.percent) !== undefined
+                            ? `${Math.round(latestCombined?.spo2 ?? health?.latestSpo2?.percent ?? 0)}%`
+                            : "--",
+                        c: C_TEAL_BRIGHT,
+                      },
                     ].map((item) => (
                       <View
                         key={item.k}
@@ -1198,9 +1277,6 @@ export function createRinglyScreen(
                         <View
                           key={`${rec.timestamp}-${idx}`}
                           style={{
-                            flexDirection: "row",
-                            justifyContent: "space-between",
-                            alignItems: "center",
                             paddingHorizontal: 11,
                             paddingVertical: 8,
                             borderRadius: 10,
@@ -1208,14 +1284,14 @@ export function createRinglyScreen(
                             borderWidth: 1,
                             borderColor: C_SURFACE_BORDER,
                             marginTop: 6,
-                            gap: 8,
+                            gap: 2,
                           }}
                         >
-                          <Text style={{ color: C_MUTED, fontSize: 11.5, flex: 1 }} numberOfLines={1}>
+                          <Text style={{ color: C_MUTED, fontSize: 11.5 }} numberOfLines={1}>
                             {formatLogTimestamp(rec.timestamp)}
-                            {rec.manual ? " · Manual" : ""}
+                            {rec.manual ? " · Manual" : " · Auto"}
                           </Text>
-                          <Text style={{ color: C_EMERALD, fontSize: 12, fontWeight: "700" }}>
+                          <Text style={{ color: C_EMERALD, fontSize: 12, fontWeight: "700" }} numberOfLines={1}>
                             {hrText} · {oxyText}
                           </Text>
                         </View>
@@ -2016,9 +2092,11 @@ export function createRinglyScreen(
                   <Text style={{ color: C_MUTED, fontSize: 11.5, marginTop: 2 }} numberOfLines={1}>
                     {measuringVitals
                       ? vitalsStatusText || "Optical sensor active…"
-                      : health?.latestVitals
-                        ? `${formatLogTimestamp(health.latestVitals.timestamp)} · Min ${health.latestVitals.hrMin ?? "--"} · Avg ${health.latestVitals.hrAvg ?? "--"} · Max ${health.latestVitals.hrMax ?? "--"}`
-                        : `Auto: ${formatIntervalWithNext("vitals", synced.vitalsIntervalMin ?? synced.hrIntervalMin ?? 60, nextVitalsAutoAt)}`}
+                      : health?.latestVitals && dayHrSummary
+                        ? `${formatLogTimestamp(health.latestVitals.timestamp)} · Min ${dayHrSummary.min} · Avg ${dayHrSummary.avg} · Max ${dayHrSummary.max}`
+                        : health?.latestVitals
+                          ? `${formatLogTimestamp(health.latestVitals.timestamp)} · Min ${health.latestVitals.hrMin ?? "--"} · Avg ${health.latestVitals.hrAvg ?? "--"} · Max ${health.latestVitals.hrMax ?? "--"}`
+                          : `Auto: ${formatIntervalWithNext("vitals", synced.vitalsIntervalMin ?? synced.hrIntervalMin ?? 60, nextVitalsAutoAt)}`}
                   </Text>
                 </Pressable>
 
@@ -2206,6 +2284,98 @@ export function createRinglyScreen(
                     >
                       <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }}>Disconnect</Text>
                     </Pressable>
+
+                    <Pressable
+                      onPress={() =>
+                        showToast(
+                          isBatteryUnrestricted
+                            ? "Battery optimization: Unrestricted on phone"
+                            : "Open Ringly on phone → Settings → Battery to allow unrestricted background",
+                        )
+                      }
+                      style={({ pressed }) => ({
+                        flex: 0.9,
+                        paddingVertical: 11,
+                        borderRadius: 13,
+                        alignItems: "center",
+                        backgroundColor: isBatteryUnrestricted ? C_EMERALD_SOFT : C_EMERALD,
+                        borderWidth: isBatteryUnrestricted ? 1 : 0,
+                        borderColor: C_EMERALD,
+                        opacity: pressed ? 0.82 : 1,
+                      })}
+                    >
+                      <Text
+                        style={{
+                          color: isBatteryUnrestricted ? C_EMERALD : C_DARK_INK,
+                          fontSize: 13,
+                          fontWeight: "700",
+                        }}
+                      >
+                        Battery
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  <View style={{ flexDirection: "row", gap: 8, marginTop: 8 }}>
+                    <Pressable
+                      onPress={() =>
+                        showToast(
+                          isAutostartConfigured
+                            ? "Background Autostart configured on phone"
+                            : "Open Ringly on phone → Settings → Autostart to allow background wake",
+                        )
+                      }
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        paddingVertical: 11,
+                        borderRadius: 13,
+                        alignItems: "center",
+                        backgroundColor: isAutostartConfigured ? C_EMERALD_SOFT : C_EMERALD,
+                        borderWidth: isAutostartConfigured ? 1 : 0,
+                        borderColor: C_EMERALD,
+                        opacity: pressed ? 0.82 : 1,
+                      })}
+                    >
+                      <Text
+                        style={{
+                          color: isAutostartConfigured ? C_EMERALD : C_DARK_INK,
+                          fontSize: 13,
+                          fontWeight: "700",
+                        }}
+                      >
+                        Autostart
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      onPress={() =>
+                        showToast(
+                          isCompanionBound
+                            ? "Ring bound via Android CompanionDeviceManager"
+                            : "Open Ringly on phone → Settings → Bind Ring to register OS companion wake",
+                        )
+                      }
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        paddingVertical: 11,
+                        borderRadius: 13,
+                        alignItems: "center",
+                        backgroundColor: isCompanionBound ? C_EMERALD_SOFT : C_EMERALD,
+                        borderWidth: isCompanionBound ? 1 : 0,
+                        borderColor: C_EMERALD,
+                        opacity: pressed ? 0.82 : 1,
+                      })}
+                    >
+                      <Text
+                        style={{
+                          color: isCompanionBound ? C_EMERALD : C_DARK_INK,
+                          fontSize: 13,
+                          fontWeight: "700",
+                        }}
+                      >
+                        Bind Ring
+                      </Text>
+                    </Pressable>
                   </View>
                 </View>
 
@@ -2234,10 +2404,10 @@ export function createRinglyScreen(
                   <View style={{ flexDirection: "row", alignItems: "center", marginTop: 12, paddingVertical: 4 }}>
                     <View style={{ flex: 1, marginRight: 10 }}>
                       <Text style={{ color: C_TEXT, fontSize: 13 }}>
-                        Taps (1x–4x) only when screen is locked
+                        Taps (1x–3x) only when screen is locked
                       </Text>
                       <Text style={{ color: C_MUTED, fontSize: 11, marginTop: 2 }}>
-                        Turns ring HID off while unlocked — Hold still works anytime
+                        Turns ring HID off while unlocked — 4x tap & Hold always work
                       </Text>
                     </View>
                     <Switch

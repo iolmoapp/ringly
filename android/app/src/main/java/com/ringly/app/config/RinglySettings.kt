@@ -319,6 +319,11 @@ class RinglySettingsStore(context: Context) {
         plainPrefs.edit().putLong(KEY_LAST_VITALS_MEASURE_AT, tsMs).apply()
     }
 
+    fun getAutostartConfigured(): Boolean = plainPrefs.getBoolean(KEY_AUTOSTART_CONFIGURED, false)
+    fun setAutostartConfigured(configured: Boolean) {
+        plainPrefs.edit().putBoolean(KEY_AUTOSTART_CONFIGURED, configured).apply()
+    }
+
     companion object {
         private const val TAG = "RinglySettingsStore"
         private const val SECURE_PREFS_NAME = "ringly_secure_creds"
@@ -359,6 +364,7 @@ class RinglySettingsStore(context: Context) {
         private const val KEY_LAST_VITALS_MEASURE_AT = "last_vitals_measure_at_ms"
         private const val KEY_SYNCED_UPDATED_AT = "synced_updated_at"
         private const val KEY_RING_ADDRESS = "ring_address"
+        private const val KEY_AUTOSTART_CONFIGURED = "autostart_configured"
 
         val DEFAULT_THINKING_OPTIONS = listOf(
             ThinkingOption("auto", "Auto"),

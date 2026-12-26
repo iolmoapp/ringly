@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.Dialog
 import android.companion.AssociationRequest
+import android.companion.BluetoothDeviceFilter
 import android.companion.BluetoothLeDeviceFilter
 import android.companion.CompanionDeviceManager
 import android.content.ClipData
@@ -122,11 +123,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvHeroTitle: TextView
     private lateinit var tvHeroSub: TextView
     private lateinit var btnFindRing: Button
-    private lateinit var keepAliveCard: LinearLayout
-    private lateinit var tvKeepAliveSub: TextView
-    private lateinit var btnKeepAliveBattery: Button
-    private lateinit var btnKeepAliveAutostart: Button
-    private lateinit var btnKeepAliveCompanion: Button
     private lateinit var tvMetricVitals: TextView
     private lateinit var tvMetricVitalsSub: TextView
     private lateinit var tvMetricSteps: TextView
@@ -150,6 +146,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tapGrantRow: LinearLayout
     private lateinit var btnShizukuGrant: Button
     private lateinit var btnRingConnect: Button
+    private lateinit var btnRingBattery: Button
+    private lateinit var btnRingAutostart: Button
+    private lateinit var btnRingBind: Button
     private var shizukuGrantInFlight = false
     private var pendingShizukuAutoGrant = false
     private lateinit var tvRowHoldVal: TextView
@@ -178,9 +177,10 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             startCompanionPresenceObservation()
-            toast("Companion ring bound — OS keep-alive active")
-            render(latestState)
+            toast("Ring bound — OS companion keep-alive active")
         }
+        RingForegroundService.instance?.resumeRingAfterCompanionBind()
+        render(latestState)
     }
 
     private val healthConnectLauncher = registerForActivityResult(
@@ -249,6 +249,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         isForeground = true
         RingForegroundService.instance?.ensureHidMonitorStarted(fromForegroundUi = true)
+        RingForegroundService.instance?.refreshSystemKeepAliveStatus()
         startCompanionPresenceObservation()
         latestState = RingForegroundService.state.value
         render(latestState)
@@ -350,6 +351,7 @@ class MainActivity : AppCompatActivity() {
                 true
             }.getOrDefault(false)
             if (opened) {
+                RingForegroundService.instance?.markAutostartConfigured(true)
                 toast("Enable Background Autostart for Ringly")
                 return
             }
@@ -360,6 +362,7 @@ class MainActivity : AppCompatActivity() {
                     data = Uri.parse("package:$packageName")
                 },
             )
+            RingForegroundService.instance?.markAutostartConfigured(true)
             toast("Open Battery -> No restrictions & Autostart -> ON")
         }
     }
@@ -410,22 +413,43 @@ class MainActivity : AppCompatActivity() {
             toast("CompanionDeviceManager unavailable")
             return
         }
+        if (isCompanionRingAssociated()) {
+            startCompanionPresenceObservation()
+            RingForegroundService.instance?.refreshSystemKeepAliveStatus()
+            toast("Ring already bound — OS keep-alive active")
+            return
+        }
+
         val savedAddr = latestState.ringAddress ?: RinglySettingsStore(this).getRingAddress()
+        // Pause active GATT briefly so SR116 resumes BLE advertising; pair with both Classic/Bonded + BLE filters.
+        val wasConnected = latestState.ringConnected
+        if (wasConnected) {
+            RingForegroundService.instance?.pauseRingForCompanionBind()
+        }
+
+        val classicFilterBuilder = BluetoothDeviceFilter.Builder()
         val bleFilterBuilder = BluetoothLeDeviceFilter.Builder()
         if (!savedAddr.isNullOrBlank()) {
+            classicFilterBuilder.setAddress(savedAddr)
             bleFilterBuilder.setScanFilter(ScanFilter.Builder().setDeviceAddress(savedAddr).build())
         } else {
-            bleFilterBuilder.setNamePattern(Pattern.compile("SR116.*", Pattern.CASE_INSENSITIVE))
+            val pat = Pattern.compile("SR116.*", Pattern.CASE_INSENSITIVE)
+            classicFilterBuilder.setNamePattern(pat)
+            bleFilterBuilder.setNamePattern(pat)
         }
         val request = AssociationRequest.Builder()
+            .addDeviceFilter(classicFilterBuilder.build())
             .addDeviceFilter(bleFilterBuilder.build())
-            .setSingleDevice(!savedAddr.isNullOrBlank())
+            .setSingleDevice(false)
             .build()
+
         val callback = object : CompanionDeviceManager.Callback() {
             override fun onAssociationPending(intentSender: IntentSender) {
                 runOnUiThread {
                     runCatching {
                         companionDeviceLauncher.launch(androidx.activity.result.IntentSenderRequest.Builder(intentSender).build())
+                    }.onFailure {
+                        RingForegroundService.instance?.resumeRingAfterCompanionBind()
                     }
                 }
             }
@@ -436,14 +460,22 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onFailure(error: CharSequence?) {
-                runOnUiThread { toast("Companion bind failed: ${error ?: "cancelled"}") }
+                runOnUiThread {
+                    RingForegroundService.instance?.resumeRingAfterCompanionBind()
+                    toast("Bind Ring cancelled or timed out — ensure Location is ON and ring is advertising")
+                }
             }
         }
-        runCatching {
-            cdm.associate(request, callback, null)
-        }.onFailure { err ->
-            toast("Companion bind unavailable: ${err.message}")
-        }
+
+        val delayMs = if (wasConnected) 500L else 0L
+        window.decorView.postDelayed({
+            runCatching {
+                cdm.associate(request, callback, null)
+            }.onFailure { err ->
+                RingForegroundService.instance?.resumeRingAfterCompanionBind()
+                toast("Bind Ring unavailable: ${err.message}")
+            }
+        }, delayMs)
     }
 
     private fun buildRootLayout(): View {
@@ -944,35 +976,6 @@ class MainActivity : AppCompatActivity() {
         heroCard.addView(btnFindRing, marginLp())
         col.addView(heroCard)
 
-        // HyperOS / Android 15 Keep-Alive Setup Card (prevents process kill on Recents swipe -> keeps notification & READ_LOGS alive)
-        keepAliveCard = makeCard(topMarginDp = 12)
-        keepAliveCard.addView(makeSectionLabel("KEEP ALIVE · HYPEROS & ANDROID 15"))
-        tvKeepAliveSub = TextView(this).apply {
-            text = "Enable Battery (No restrictions) + HyperOS Autostart so closing Ringly never kills the notification or re-asks device logs."
-            textSize = 11.5f
-            setTextColor(COLOR_MUTED)
-            setPadding(0, dp(2), 0, dp(10))
-        }
-        keepAliveCard.addView(tvKeepAliveSub)
-        val kaRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-        btnKeepAliveBattery = makeGradientButton("No Restrictions", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
-            requestIgnoreBatteryOptimizations()
-        }
-        btnKeepAliveAutostart = makeSecondaryButton("Autostart") {
-            openHyperOsAutostartSettings()
-        }
-        btnKeepAliveCompanion = makeSecondaryButton("Bind Ring") {
-            requestCompanionRingAssociation()
-        }
-        kaRow.addView(btnKeepAliveBattery, weightLp(1.1f, right = 6))
-        kaRow.addView(btnKeepAliveAutostart, weightLp(0.95f, right = 6))
-        kaRow.addView(btnKeepAliveCompanion, weightLp(0.95f))
-        keepAliveCard.addView(kaRow)
-        col.addView(keepAliveCard)
-
         // Unified Featured Vitals Tile (Heart Rate + Blood Oxygen fused) above symmetrical Steps | Sleep row
         val (vitalsCard, vitalsVal, vitalsSub) = makeVitalTile("VITALS · HEART RATE & OXYGEN", COLOR_CYAN) {
             showHealthDetailDialog("vitals")
@@ -1093,6 +1096,9 @@ class MainActivity : AppCompatActivity() {
                 toast("Connecting to SR116…")
             }
         }
+        btnRingBattery = makeGradientButton("Battery", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+            requestIgnoreBatteryOptimizations()
+        }
         btnRow.addView(btnRingConnect, weightLp(1.1f, right = 6))
         btnRow.addView(
             makeSecondaryButton("Disconnect") {
@@ -1101,30 +1107,21 @@ class MainActivity : AppCompatActivity() {
             },
             weightLp(1f, right = 6),
         )
-        btnRow.addView(
-            makeSecondaryButton("Battery") {
-                requestIgnoreBatteryOptimizations()
-            },
-            weightLp(0.9f),
-        )
+        btnRow.addView(btnRingBattery, weightLp(0.9f))
         hwCard.addView(btnRow)
 
         val bgRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = marginLp(top = 8)
         }
-        bgRow.addView(
-            makeSecondaryButton("HyperOS Autostart") {
-                openHyperOsAutostartSettings()
-            },
-            weightLp(1f, right = 6),
-        )
-        bgRow.addView(
-            makeSecondaryButton("Bind Companion Ring") {
-                requestCompanionRingAssociation()
-            },
-            weightLp(1f),
-        )
+        btnRingAutostart = makeGradientButton("Autostart", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+            openHyperOsAutostartSettings()
+        }
+        btnRingBind = makeGradientButton("Bind Ring", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+            requestCompanionRingAssociation()
+        }
+        bgRow.addView(btnRingAutostart, weightLp(1f, right = 6))
+        bgRow.addView(btnRingBind, weightLp(1f))
         hwCard.addView(bgRow)
         col.addView(hwCard)
 
@@ -1874,13 +1871,6 @@ class MainActivity : AppCompatActivity() {
                 btnFindRing.background = makeRippleSurface(COLOR_SURFACE, COLOR_SURFACE_BORDER, 13, COLOR_RIPPLE_CYAN)
             }
 
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            val batteryUnrestricted = runCatching { pm.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
-            val companionBound = isCompanionRingAssociated()
-            keepAliveCard.visibility = if (batteryUnrestricted && companionBound) View.GONE else View.VISIBLE
-            btnKeepAliveBattery.text = if (batteryUnrestricted) "Battery OK" else "No Restrictions"
-            btnKeepAliveCompanion.text = if (companionBound) "Ring Bound" else "Bind Ring"
-
             val measuringVitals = st.measuringHr || st.measuringSpo2
             tvMetricVitals.text = if (measuringVitals) {
                 "Measuring..."
@@ -1997,6 +1987,17 @@ class MainActivity : AppCompatActivity() {
 
             btnRingConnect.text = if (st.ringConnected) "Connected" else "Connect"
             styleConnectButton(btnRingConnect, connected = st.ringConnected)
+
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val batteryOk = runCatching { pm.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(st.batteryUnrestricted)
+            val autostartOk = st.autostartConfigured
+            val companionOk = isCompanionRingAssociated()
+            btnRingBattery.text = "Battery"
+            styleConnectButton(btnRingBattery, connected = batteryOk)
+            btnRingAutostart.text = "Autostart"
+            styleConnectButton(btnRingAutostart, connected = autostartOk)
+            btnRingBind.text = "Bind Ring"
+            styleConnectButton(btnRingBind, connected = companionOk)
 
             tvRowHoldVal.text = st.settings.holdAction.label
             tvRowTap1Val.text = st.settings.tap1Action.label

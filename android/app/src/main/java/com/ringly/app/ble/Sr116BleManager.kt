@@ -41,6 +41,7 @@ class Sr116BleManager(
     private val adapter: BluetoothAdapter? get() = bluetoothManager.adapter
 
     private var gatt: BluetoothGatt? = null
+    private var connectedDevice: BluetoothDevice? = null
     private var writeChar: BluetoothGattCharacteristic? = null
     private var notifyChar: BluetoothGattCharacteristic? = null
     private var batteryChar: BluetoothGattCharacteristic? = null
@@ -51,16 +52,35 @@ class Sr116BleManager(
     private var writeRetryCount = 0
     @Volatile private var manualDisconnect = false
     @Volatile private var connected = false
+    @Volatile private var lastRxAtMs = 0L
     private var targetAddress: String? = null
     private var targetName: String? = null
     private var scanning = false
 
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
-            if (connected && writeChar != null) {
-                enqueueCommand(Sr116Protocol.cmdHeartbeat(), silent = true)
-                handler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
+            if (!connected || writeChar == null) return
+            val dev = connectedDevice
+            val gattState = dev?.let {
+                runCatching { bluetoothManager.getConnectionState(it, BluetoothProfile.GATT) }.getOrDefault(BluetoothProfile.STATE_DISCONNECTED)
+            } ?: BluetoothProfile.STATE_DISCONNECTED
+            if (gattState != BluetoothProfile.STATE_CONNECTED) {
+                Log.i(TAG, "GATT link no longer connected (state=$gattState) — dropping immediately")
+                handleUnexpectedLinkLoss("Disconnected", allowAutoReconnect = false)
+                return
             }
+            val now = System.currentTimeMillis()
+            val silentMs = if (lastRxAtMs > 0L) now - lastRxAtMs else 0L
+            if (silentMs > DEAD_LINK_SILENCE_MS) {
+                Log.w(TAG, "BLE link silent for ${silentMs}ms — treating SR116 as disconnected")
+                handleUnexpectedLinkLoss("Disconnected", allowAutoReconnect = false)
+                return
+            }
+            if (silentMs > RSSI_PROBE_SILENCE_MS) {
+                runCatching { gatt?.readRemoteRssi() }
+            }
+            enqueueCommand(Sr116Protocol.cmdHeartbeat(), silent = true)
+            handler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
         }
     }
 
@@ -161,11 +181,41 @@ class Sr116BleManager(
 
     private fun connectDevice(device: BluetoothDevice) {
         closeGattInternal()
+        connectedDevice = device
         targetAddress = device.address
         targetName = device.name ?: "SR116"
         listener.onConnectionChanged(false, targetName, targetAddress, "Connecting to $targetName...")
         Log.i(TAG, "Connecting GATT to $targetName (${device.address})")
         gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    /**
+     * Called immediately when Android reports Bluetooth ACL disconnect or HID host disconnect for our ring
+     * (e.g. user tapped Disconnect in Android Bluetooth settings or ring went out of range).
+     * Closes GATT immediately and avoids reconnecting behind the user's back until ACL/user reconnects.
+     */
+    fun onOsRingDisconnected(reason: String = "Disconnected") {
+        handler.post {
+            if (!connected && gatt == null && !scanning) return@post
+            stopScan()
+            handler.removeCallbacks(reconnectRunnable)
+            handleUnexpectedLinkLoss(reason, allowAutoReconnect = false)
+        }
+    }
+
+    /** Temporarily drops GATT (without clearing saved MAC) so SR116 resumes BLE advertising for CompanionDeviceManager. */
+    fun pauseForCompanionBind() {
+        handler.post {
+            manualDisconnect = true
+            stopScan()
+            handler.removeCallbacksAndMessages(null)
+            writeQueue.clear()
+            drainingQueue = false
+            writeInFlight = false
+            connected = false
+            closeGattInternal()
+            listener.onConnectionChanged(false, targetName, targetAddress, "Binding companion ring...")
+        }
     }
 
     fun disconnect(permanent: Boolean = true) {
@@ -184,9 +234,11 @@ class Sr116BleManager(
         runCatching { gatt?.disconnect() }
         runCatching { gatt?.close() }
         gatt = null
+        connectedDevice = null
         writeChar = null
         notifyChar = null
         batteryChar = null
+        lastRxAtMs = 0L
     }
 
     fun enqueueCommand(cmd: ByteArray, silent: Boolean = false): Boolean {
@@ -265,7 +317,7 @@ class Sr116BleManager(
         }
     }
 
-    private fun handleUnexpectedLinkLoss(reason: String) {
+    private fun handleUnexpectedLinkLoss(reason: String, allowAutoReconnect: Boolean = true) {
         connected = false
         handler.removeCallbacks(heartbeatRunnable)
         writeQueue.clear()
@@ -273,9 +325,9 @@ class Sr116BleManager(
         writeInFlight = false
         closeGattInternal()
         listener.onConnectionChanged(false, targetName, targetAddress, reason)
-        if (!manualDisconnect) {
+        if (allowAutoReconnect && !manualDisconnect) {
             handler.removeCallbacks(reconnectRunnable)
-            handler.postDelayed(reconnectRunnable, 3000L)
+            handler.postDelayed(reconnectRunnable, 5_000L)
         }
     }
 
@@ -289,17 +341,15 @@ class Sr116BleManager(
                     g.requestMtu(512)
                 }
             } else {
-                connected = false
-                handler.removeCallbacks(heartbeatRunnable)
-                writeQueue.clear()
-                drainingQueue = false
-                writeInFlight = false
-                closeGattInternal()
-                listener.onConnectionChanged(false, targetName, targetAddress, "Disconnected (status=$status)")
-                if (!manualDisconnect) {
-                    handler.removeCallbacks(reconnectRunnable)
-                    handler.postDelayed(reconnectRunnable, 3000L)
-                }
+                // Status 19 (remote disconnect) or 22 (local host disconnect) -> wait for OS ACL reconnect / user Connect.
+                val shouldRetry = status != 19 && status != 22 && status != 0
+                handleUnexpectedLinkLoss("Disconnected (status=$status)", allowAutoReconnect = shouldRetry)
+            }
+        }
+
+        override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                lastRxAtMs = System.currentTimeMillis()
             }
         }
 
@@ -412,6 +462,9 @@ class Sr116BleManager(
             value: ByteArray,
             status: Int,
         ) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                lastRxAtMs = System.currentTimeMillis()
+            }
             if (status == BluetoothGatt.GATT_SUCCESS &&
                 characteristic.uuid.toString().uppercase().contains(Sr116Protocol.BATTERY_CHAR_HINT) &&
                 value.isNotEmpty()
@@ -424,6 +477,7 @@ class Sr116BleManager(
 
     private fun onRingReady() {
         connected = true
+        lastRxAtMs = System.currentTimeMillis()
         listener.onConnectionChanged(true, targetName, targetAddress, "Connected to $targetName")
 
         // Standard JiangYun post-connect init sequence verified from CardManager2/f97.
@@ -444,6 +498,7 @@ class Sr116BleManager(
     private fun handleIncoming(ch: BluetoothGattCharacteristic, value: ByteArray) {
         val uuid = ch.uuid.toString().uppercase()
         if (!uuid.contains(Sr116Protocol.NOTIFY_CHAR_HINT)) return
+        lastRxAtMs = System.currentTimeMillis()
         val packet = Sr116Protocol.parsePacket(value) ?: return
         // Avoid spamming logs with high-rate audio packets.
         if (packet !is Sr116Protocol.Packet.AudioData) {
@@ -461,6 +516,8 @@ class Sr116BleManager(
     companion object {
         private const val TAG = "Sr116BleManager"
         private const val HEARTBEAT_INTERVAL_MS = 2000L
+        private const val RSSI_PROBE_SILENCE_MS = 4500L
+        private const val DEAD_LINK_SILENCE_MS = 9000L
         private val CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
 }

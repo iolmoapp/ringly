@@ -292,8 +292,8 @@ class Sr116ProtocolTest {
         assertFalse(RingForegroundService.needsHrSpreadPass(emptyList(), spreadPassUsed = false))
         assertTrue(RingForegroundService.needsHrSpreadPass(listOf(67), spreadPassUsed = false))
         assertTrue(RingForegroundService.needsHrSpreadPass(listOf(67, 67, 67, 67, 67), spreadPassUsed = false))
-        assertTrue(RingForegroundService.needsHrSpreadPass(listOf(67, 70, 68), spreadPassUsed = false))
-        assertFalse(RingForegroundService.needsHrSpreadPass(listOf(67, 70, 68, 72), spreadPassUsed = false))
+        assertTrue(RingForegroundService.needsHrSpreadPass(listOf(67, 70), spreadPassUsed = false))
+        assertFalse(RingForegroundService.needsHrSpreadPass(listOf(67, 70, 68), spreadPassUsed = false))
         assertFalse(RingForegroundService.needsHrSpreadPass(listOf(67, 67), spreadPassUsed = true))
     }
 
@@ -319,5 +319,26 @@ class Sr116ProtocolTest {
         assertFalse(RingForegroundService.isUnreliableAutoMotionReading(wasManual = false, hrSampleCount = 2, spo2SampleCount = 0))
         assertFalse(RingForegroundService.isUnreliableAutoMotionReading(wasManual = false, hrSampleCount = 1, spo2SampleCount = 1))
         assertFalse(RingForegroundService.isUnreliableAutoMotionReading(wasManual = true, hrSampleCount = 1, spo2SampleCount = 0))
+    }
+
+    @Test
+    fun suppressesRedundantFiveMinuteFlashBucketsWithinConfiguredInterval() {
+        val t1419 = 1_798_291_192_000L // 14:19:52 live auto run
+        val t1424 = 1_798_291_499_000L // 14:24:59 (+5m07s ring flash echo)
+        val t1429 = 1_798_291_799_000L // 14:29:59 (+10m07s ring flash echo)
+        val t1519 = 1_798_294_799_000L // 15:19:59 (+60m07s next hour)
+        val oneHourGapMs = 55 * 60_000L
+
+        assertTrue(HealthRepository.shouldSuppressStandaloneFlash(t1424, listOf(t1419), oneHourGapMs))
+        assertTrue(HealthRepository.shouldSuppressStandaloneFlash(t1429, listOf(t1419), oneHourGapMs))
+        assertFalse(HealthRepository.shouldSuppressStandaloneFlash(t1519, listOf(t1419), oneHourGapMs))
+
+        // Backfill still matches 5m07s delta (14:19:52 -> 14:24:59) cleanly
+        val backfillTarget = HealthRepository.findSessionBackfillTargetTs(
+            flashTsMs = t1424,
+            sessionSpo2Timestamps = listOf(t1419),
+            existingHrTimestamps = emptyList(),
+        )
+        assertEquals(t1419, backfillTarget)
     }
 }

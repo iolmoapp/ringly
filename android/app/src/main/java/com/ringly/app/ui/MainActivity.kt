@@ -250,6 +250,7 @@ class MainActivity : AppCompatActivity() {
         isForeground = true
         RingForegroundService.instance?.ensureHidMonitorStarted(fromForegroundUi = true)
         RingForegroundService.instance?.refreshSystemKeepAliveStatus()
+        RingForegroundService.instance?.reconnectIfRingAvailableOnWake()
         startCompanionPresenceObservation()
         latestState = RingForegroundService.state.value
         render(latestState)

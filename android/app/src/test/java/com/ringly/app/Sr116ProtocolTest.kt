@@ -340,5 +340,16 @@ class Sr116ProtocolTest {
             existingHrTimestamps = emptyList(),
         )
         assertEquals(t1419, backfillTarget)
+
+        // Standby HID sleep does NOT drop a healthy STATE_CONNECTED GATT link; screen-ON user disconnect or dead GATT does.
+        assertFalse(RingForegroundService.shouldDropGattOnInputRemoval(screenInteractive = false, gattReallyConnected = true, msSinceHidToggle = 5_000L))
+        assertTrue(RingForegroundService.shouldDropGattOnInputRemoval(screenInteractive = true, gattReallyConnected = true, msSinceHidToggle = 5_000L))
+        assertTrue(RingForegroundService.shouldDropGattOnInputRemoval(screenInteractive = false, gattReallyConnected = false, msSinceHidToggle = 5_000L))
+        assertFalse(RingForegroundService.shouldDropGattOnInputRemoval(screenInteractive = true, gattReallyConnected = true, msSinceHidToggle = 500L))
+
+        // Onboard 0x001E PPG interval always stays enabled (15..240m; 240m in manual-only mode).
+        assertEquals(60, RingForegroundService.resolveRingOnboardAutoIntervalMin(60))
+        assertEquals(15, RingForegroundService.resolveRingOnboardAutoIntervalMin(15))
+        assertEquals(240, RingForegroundService.resolveRingOnboardAutoIntervalMin(0))
     }
 }

@@ -517,6 +517,7 @@ export function createRinglyScreen(
       steps: false,
       sleep: false,
     });
+    const [optimisticVitalsSetAt, setOptimisticVitalsSetAt] = useState<number>(0);
     const [toastText, setToastText] = useState<string | null>(null);
 
     const showToast = (msg: string) => {
@@ -527,7 +528,10 @@ export function createRinglyScreen(
     const statusQuery = useQuery({
       queryKey: ["ringly", "status"],
       queryFn: () => fetchStatus({}),
-      refetchInterval: 4_000,
+      refetchInterval: (query) => {
+        const d = query.state.data?.device;
+        return d?.measuringHr || d?.measuringSpo2 ? 2_000 : 4_000;
+      },
     });
 
     const providersQuery = useQuery({
@@ -546,6 +550,9 @@ export function createRinglyScreen(
         );
       } else if (event.type === "health_synced" || event.type === "settings_changed") {
         setFindingLocal(null);
+        if (event.type === "health_synced" && Date.now() - optimisticVitalsSetAt > 3_500) {
+          setOptimisticMeasuring((s) => (s.vitals ? { ...s, vitals: false } : s));
+        }
         void queryClient.invalidateQueries({ queryKey: ["ringly", "status"] });
       }
     });
@@ -590,8 +597,9 @@ export function createRinglyScreen(
         if (cmd === "find_ring") setFindingLocal(true);
         if (cmd === "stop_find_ring") setFindingLocal(false);
         if (cmd === "measure_vitals" || cmd === "measure_hr" || cmd === "measure_spo2") {
+          setOptimisticVitalsSetAt(Date.now());
           setOptimisticMeasuring((s) => ({ ...s, vitals: true }));
-          setTimeout(() => setOptimisticMeasuring((s) => ({ ...s, vitals: false })), 45_000);
+          setTimeout(() => setOptimisticMeasuring((s) => ({ ...s, vitals: false })), 6_000);
         }
         if (cmd === "sync_health") {
           setOptimisticMeasuring((s) => ({ ...s, steps: true, sleep: true }));

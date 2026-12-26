@@ -1507,8 +1507,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun makeReadingRow(leftText: String, rightText: String): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
+        val stacked = rightText.length > 26
+        orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        gravity = if (stacked) Gravity.START else Gravity.CENTER_VERTICAL
         setPadding(dp(11), dp(8), dp(11), dp(8))
         background = makeRoundedRect(COLOR_SURFACE, COLOR_SURFACE_BORDER, 10)
         layoutParams = marginLp(top = 6)
@@ -1519,8 +1520,12 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(COLOR_MUTED)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = dp(8)
+                layoutParams = if (stacked) {
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                } else {
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = dp(8)
+                    }
                 }
             },
         )
@@ -1531,6 +1536,10 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(COLOR_EMERALD)
                 typeface = Typeface.DEFAULT_BOLD
                 maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                if (stacked) {
+                    layoutParams = marginLp(top = 2)
+                }
             },
         )
     }

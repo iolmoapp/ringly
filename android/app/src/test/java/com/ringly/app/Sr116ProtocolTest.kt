@@ -286,4 +286,14 @@ class Sr116ProtocolTest {
         )
         assertNull(alreadyFilled)
     }
+
+    @Test
+    fun triggersSecondHrPulsePassWhenSamplesAreFlatOrTooFew() {
+        assertFalse(RingForegroundService.needsHrSpreadPass(emptyList(), spreadPassUsed = false))
+        assertTrue(RingForegroundService.needsHrSpreadPass(listOf(67), spreadPassUsed = false))
+        assertTrue(RingForegroundService.needsHrSpreadPass(listOf(67, 67, 67, 67, 67), spreadPassUsed = false))
+        assertTrue(RingForegroundService.needsHrSpreadPass(listOf(67, 70, 68), spreadPassUsed = false))
+        assertFalse(RingForegroundService.needsHrSpreadPass(listOf(67, 70, 68, 72), spreadPassUsed = false))
+        assertFalse(RingForegroundService.needsHrSpreadPass(listOf(67, 67), spreadPassUsed = true))
+    }
 }

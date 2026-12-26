@@ -296,4 +296,22 @@ class Sr116ProtocolTest {
         assertFalse(RingForegroundService.needsHrSpreadPass(listOf(67, 70, 68, 72), spreadPassUsed = false))
         assertFalse(RingForegroundService.needsHrSpreadPass(listOf(67, 67), spreadPassUsed = true))
     }
+
+    @Test
+    fun lockScreenGatingAllows4xTapWhileBlocking1xTo3xUnlocked() {
+        // When tapsOnlyWhenLocked = true and phone is unlocked: 1x-3x ignored, 4x still fires!
+        assertTrue(RingForegroundService.shouldIgnoreTapForLockState(1, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = false))
+        assertTrue(RingForegroundService.shouldIgnoreTapForLockState(2, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = false))
+        assertTrue(RingForegroundService.shouldIgnoreTapForLockState(3, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = false))
+        assertFalse(RingForegroundService.shouldIgnoreTapForLockState(4, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = false))
+        // When locked, all 1x-4x fire.
+        assertFalse(RingForegroundService.shouldIgnoreTapForLockState(1, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = true))
+        assertFalse(RingForegroundService.shouldIgnoreTapForLockState(4, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = true))
+        // Manual UI/ADB tests always bypass lock gating.
+        assertFalse(RingForegroundService.shouldIgnoreTapForLockState(1, isManualTest = true, tapsOnlyWhenLocked = true, isDeviceLocked = false))
+
+        // Flash bucket detection distinguishes :59.000 flash rows from live auto/manual sessions.
+        assertTrue(HealthRepository.isFlashBucketTimestamp(1_798_289_099_000L)) // 13:44:59.000
+        assertFalse(HealthRepository.isFlashBucketTimestamp(1_798_288_810_310L)) // 13:40:10.310 auto session
+    }
 }

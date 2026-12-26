@@ -47,6 +47,11 @@ class RingReconnectReceiver : BroadcastReceiver() {
                 startServiceFgs(context, RingForegroundService.ACTION_CONNECT_RING, address)
             }
 
+            RingForegroundService.ACTION_RESTORE_NOTIFICATION -> {
+                if (savedAddr.isNullOrBlank()) return
+                startServiceFgs(context, RingForegroundService.ACTION_RESTORE_NOTIFICATION, savedAddr)
+            }
+
             RingForegroundService.ACTION_ENSURE_SERVICE,
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED,

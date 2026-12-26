@@ -150,9 +150,9 @@ class HealthRepository(context: Context) {
 
     /**
      * Ingests a 5-minute flash bucket record (0x0024, e.g. :x4:59 / :x9:59).
-     * If a recent manual session within the same 5-minute window captured SpO2 without live HR,
-     * backfills the flash HR directly into that manual record without creating a duplicate row.
-     * If a recent manual session already captured live HR Min/Avg/Max, skips duplicating the echo.
+     * If a recent measurement session (manual OR automatic) within the same 5-minute window captured
+     * SpO2 without live HR, backfills the flash HR directly into that session record without creating
+     * a duplicate row. If a recent non-flash session already captured live HR Min/Avg/Max, skips the echo.
      */
     @Synchronized
     fun ingestFlashHealthEntry(timestampMs: Long, heartRate: Int, spo2: Int): Boolean {
@@ -161,29 +161,32 @@ class HealthRepository(context: Context) {
         if (!validHr && !validSpo2) return false
         val ts = if (timestampMs > 0L) timestampMs else System.currentTimeMillis()
 
-        val backfillTargetTs = findManualBackfillTargetTs(
+        val backfillTargetTs = findSessionBackfillTargetTs(
             flashTsMs = ts,
-            manualSpo2Timestamps = spo2s.values.filter { it.manual }.map { it.timestampMs },
+            sessionSpo2Timestamps = spo2s.values.filter { !isFlashBucketTimestamp(it.timestampMs) }.map { it.timestampMs },
             existingHrTimestamps = heartRates.keys.toList(),
         )
         if (backfillTargetTs != null && validHr) {
+            val wasManual = spo2s[backfillTargetTs]?.manual == true
             heartRates[backfillTargetTs] = HeartRatePoint(
                 timestampMs = backfillTargetTs,
                 bpm = heartRate,
                 minBpm = heartRate,
                 maxBpm = heartRate,
-                manual = true,
+                manual = wasManual,
             )
             trimMap(heartRates, 500)
             save()
             return true
         }
 
-        // Skip duplicating a 5-minute flash bucket echo if we already have a complete manual session for it.
-        val hasCompleteManualInBucket = heartRates.values.any {
-            it.manual && ts >= it.timestampMs - 30_000L && ts - it.timestampMs <= 5 * 60_000L
+        // Skip duplicating a 5-minute flash bucket echo if we already have a complete live session (manual or auto) for it.
+        val hasCompleteSessionInBucket = heartRates.values.any {
+            !isFlashBucketTimestamp(it.timestampMs) &&
+                ts >= it.timestampMs - 30_000L &&
+                ts - it.timestampMs <= 5 * 60_000L
         }
-        if (hasCompleteManualInBucket) return false
+        if (hasCompleteSessionInBucket) return false
 
         if (validHr) addHeartRate(ts, heartRate)
         if (validSpo2) addSpo2(ts, spo2)
@@ -613,23 +616,33 @@ class HealthRepository(context: Context) {
     }
 
     companion object {
+        /** SR116 0x0024 onboard flash buckets always end at exact second :59.000 (59s mod 60s, 0ms). */
+        fun isFlashBucketTimestamp(tsMs: Long): Boolean =
+            tsMs > 0L && (tsMs % 1_000L) == 0L && ((tsMs / 1_000L) % 60L) == 59L
+
         /**
-         * Finds a recent manual SpO2-only session within the same 5-minute SR116 flash bucket
-         * (e.g., manual at 11:12 -> flash bucket at 11:14:59) so flash HR can backfill it cleanly.
+         * Finds a recent manual or automatic SpO2-only session within the same 5-minute SR116 flash bucket
+         * (e.g., session at 13:40 -> flash bucket at 13:44:59) so flash HR backfills cleanly into that row.
          */
+        fun findSessionBackfillTargetTs(
+            flashTsMs: Long,
+            sessionSpo2Timestamps: List<Long>,
+            existingHrTimestamps: List<Long>,
+        ): Long? {
+            return sessionSpo2Timestamps
+                .filter { sessionTs ->
+                    val delta = flashTsMs - sessionTs
+                    delta in -60_000L..(5 * 60_000L + 15_000L) &&
+                        existingHrTimestamps.none { kotlin.math.abs(it - sessionTs) <= 120_000L }
+                }
+                .maxOrNull()
+        }
+
         fun findManualBackfillTargetTs(
             flashTsMs: Long,
             manualSpo2Timestamps: List<Long>,
             existingHrTimestamps: List<Long>,
-        ): Long? {
-            return manualSpo2Timestamps
-                .filter { manualTs ->
-                    val delta = flashTsMs - manualTs
-                    delta in -60_000L..(5 * 60_000L + 15_000L) &&
-                        existingHrTimestamps.none { kotlin.math.abs(it - manualTs) <= 120_000L }
-                }
-                .maxOrNull()
-        }
+        ): Long? = findSessionBackfillTargetTs(flashTsMs, manualSpo2Timestamps, existingHrTimestamps)
 
         /**
          * Computes Min / Avg / Max across all HR readings of the latest recorded calendar day

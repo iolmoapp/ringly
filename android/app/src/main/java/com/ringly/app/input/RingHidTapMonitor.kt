@@ -249,8 +249,11 @@ class RingHidTapMonitor(
     }
 
     private fun runLogcatLoop() {
+        var rapidFailureCount = 0
         while (running.get()) {
             var proc: Process? = null
+            val startedAt = System.currentTimeMillis()
+            var linesRead = 0
             try {
                 proc = ProcessBuilder(
                     "logcat",
@@ -267,6 +270,8 @@ class RingHidTapMonitor(
                 BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                     while (running.get()) {
                         val line = reader.readLine() ?: break
+                        linesRead += 1
+                        rapidFailureCount = 0
                         val ev = parseLogLine(line) ?: continue
                         if (ev.isMotion && ev.isUp) {
                             handleBackgroundMotionUp(ev.deviceId, ev.eventTimeMs, ev.downTimeMs)
@@ -291,8 +296,17 @@ class RingHidTapMonitor(
             }
 
             if (running.get()) {
+                val aliveMs = System.currentTimeMillis() - startedAt
+                // Avoid re-triggering Android 13+ one-time log access dialog in a tight loop if logd rejected/closed quickly.
+                val backoffMs = if (linesRead == 0 && aliveMs < 4_000L) {
+                    rapidFailureCount = (rapidFailureCount + 1).coerceAtMost(4)
+                    30_000L * rapidFailureCount
+                } else {
+                    rapidFailureCount = 0
+                    2_500L
+                }
                 try {
-                    Thread.sleep(1500L)
+                    Thread.sleep(backoffMs)
                 } catch (_: InterruptedException) {
                     break
                 }

@@ -170,12 +170,16 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     @Volatile private var hrSpreadPassUsed = false
     @Volatile private var spo2EmptyRetryUsed = false
     @Volatile private var postHrSpo2RetryUsed = false
+    @Volatile private var manualRingDisconnect = false
+    @Volatile private var connectingGraceActive = false
+    @Volatile private var autoMissRetryCount = 0
     private val hrOtherCmds = ArrayList<String>()
     private val hrSessionSamples = ArrayList<Int>()
     private val spo2SessionSamples = ArrayList<Int>()
     private var isForegroundActive = false
 
     private val offlineDismissRunnable = Runnable {
+        connectingGraceActive = false
         if (!currentState().ringConnected) {
             stopForegroundNotification()
         }
@@ -474,7 +478,15 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
 
         ensureNotificationChannels()
-        // Keep persistent notification hidden until the SR116 ring is actually connected.
+        val savedAddr = store.getRingAddress()
+        if (!savedAddr.isNullOrBlank()) {
+            // Promote immediately to Foreground Service when a ring is paired so HyperOS never kills the process
+            // or drops the persistent logcat/BLE session before GATT finishes connecting; auto-dismisses if still offline after 18s.
+            connectingGraceActive = true
+            startForegroundCompat(forceNotify = true)
+            mainHandler.removeCallbacks(offlineDismissRunnable)
+            mainHandler.postDelayed(offlineDismissRunnable, 18_000L)
+        }
 
         if (loaded.paseoPairingUrl.isNotBlank() && loaded.paseoEnabled) {
             relay.connect(loaded.paseoPairingUrl)
@@ -482,7 +494,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         if (loaded.geminiApiKey.isNotBlank()) {
             refreshGeminiModels()
         }
-        ble.connectBestRing(store.getRingAddress())
+        ble.connectBestRing(savedAddr)
         reschedulePeriodicMonitors()
         mainHandler.postDelayed(hourlyAutoExportRunnable, 45_000L)
         if (!hidStarted) {
@@ -492,16 +504,19 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val startedAsFgs = intent?.getBooleanExtra(EXTRA_STARTED_AS_FGS, false) == true
-        if (startedAsFgs) {
-            // Satisfy Android's 5s startForegroundService contract, then auto-dismiss if ring doesn't connect.
-            startForegroundCompat()
+        val hasPairedRing = !store.getRingAddress().isNullOrBlank()
+        if (currentState().ringConnected) {
+            connectingGraceActive = false
             mainHandler.removeCallbacks(offlineDismissRunnable)
-            if (!currentState().ringConnected) {
-                mainHandler.postDelayed(offlineDismissRunnable, 12_000L)
-            }
-        } else if (currentState().ringConnected) {
-            startForegroundCompat()
+            startForegroundCompat(forceNotify = intent?.action == ACTION_RESTORE_NOTIFICATION)
+        } else if (startedAsFgs || (hasPairedRing && !manualRingDisconnect)) {
+            // Keep FGS alive while connecting/reconnecting; auto-hide notification only if ring stays offline >18s.
+            connectingGraceActive = true
+            startForegroundCompat(forceNotify = intent?.action == ACTION_RESTORE_NOTIFICATION)
+            mainHandler.removeCallbacks(offlineDismissRunnable)
+            mainHandler.postDelayed(offlineDismissRunnable, 18_000L)
         } else {
+            connectingGraceActive = false
             stopForegroundNotification()
         }
 
@@ -575,24 +590,31 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             ACTION_SYNC_HEALTH -> syncAllHealthHistory()
             ACTION_MEASURE_VITALS, ACTION_MEASURE_HR, ACTION_MEASURE_SPO2 -> startVitalsMeasurement(manual = true)
             ACTION_AUTO_MEASURE_VITALS -> {
+                if (vitalsPhase != VitalsPhase.IDLE) return START_STICKY
                 if (ble.isConnected()) {
                     triggerScheduledAutoVitals()
                 } else {
                     connectRing(intent.getStringExtra(EXTRA_ADDRESS))
-                    mainHandler.postDelayed({ triggerScheduledAutoVitals() }, 5_000L)
+                    mainHandler.postDelayed({
+                        if (vitalsPhase == VitalsPhase.IDLE) triggerScheduledAutoVitals()
+                    }, 5_000L)
                 }
             }
             ACTION_RESTORE_NOTIFICATION -> {
                 if (currentState().ringConnected) {
                     startForegroundCompat(forceNotify = true)
-                } else {
-                    connectRing()
+                    mainHandler.removeCallbacks(notificationWatchdogRunnable)
+                    mainHandler.postDelayed(notificationWatchdogRunnable, NOTIFICATION_WATCHDOG_MS)
+                } else if (!manualRingDisconnect) {
+                    connectRing(intent.getStringExtra(EXTRA_ADDRESS))
                 }
             }
             ACTION_ENSURE_SERVICE -> {
                 if (currentState().ringConnected) {
                     startForegroundCompat(forceNotify = true)
-                } else {
+                    mainHandler.removeCallbacks(notificationWatchdogRunnable)
+                    mainHandler.postDelayed(notificationWatchdogRunnable, NOTIFICATION_WATCHDOG_MS)
+                } else if (!manualRingDisconnect) {
                     connectRing(intent.getStringExtra(EXTRA_ADDRESS))
                 }
             }
@@ -604,19 +626,23 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        val hasRing = currentState().ringConnected || !store.getRingAddress().isNullOrBlank()
+        val hasRing = !manualRingDisconnect && (currentState().ringConnected || !store.getRingAddress().isNullOrBlank())
         if (!hasRing) return
         if (currentState().ringConnected) {
             startForegroundCompat(forceNotify = true)
         }
-        // Schedule a 1.5s AlarmManager ping so even if HyperOS kills the process on Recents swipe,
-        // RingForegroundService relaunches, reconnects GATT, and restores the persistent notification.
-        scheduleServiceRecoveryAlarm(1_500L)
+        // Broadcast immediately + schedule alarm so even if HyperOS kills the task/process on Recents swipe,
+        // RingForegroundService stays alive (or relaunches), reconnects GATT, and restores the persistent notification.
+        runCatching {
+            sendBroadcast(Intent(this, RingReconnectReceiver::class.java).setAction(ACTION_ENSURE_SERVICE))
+        }
+        scheduleServiceRecoveryAlarm(1_200L)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        val shouldRecover = !manualRingDisconnect && !store.getRingAddress().isNullOrBlank()
         instance = null
         stopFindRing()
         releaseVitalsWakeLock()
@@ -629,6 +655,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         ble.disconnect(permanent = true)
         audio.release()
         relay.release()
+        if (shouldRecover) {
+            scheduleServiceRecoveryAlarm(1_800L)
+        }
         super.onDestroy()
     }
 
@@ -826,12 +855,17 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     }
 
     fun connectRing(address: String? = null) {
+        manualRingDisconnect = false
         ble.connectBestRing(address ?: store.getRingAddress())
     }
 
     fun disconnectRing() {
+        manualRingDisconnect = true
+        connectingGraceActive = false
+        mainHandler.removeCallbacks(offlineDismissRunnable)
         stopFindRing()
         ble.disconnect(permanent = true)
+        stopForegroundNotification()
     }
 
     // --- Find Ring (indefinite LED beep until Stop) ---
@@ -933,9 +967,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val delayMs = (nextAt - now).coerceAtLeast(15_000L)
 
         mainHandler.postDelayed(autoVitalsRunnable, delayMs)
-        runCatching {
-            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, nextAt, pi)
-        }
+        scheduleExactOrInexactAlarm(nextAt, pi)
         updateState { copy(nextVitalsAutoAtMs = nextAt) }
         appendLog("VITALS", "Next auto-measure scheduled in ${delayMs / 60_000L}m (${SimpleDateFormat("HH:mm", Locale.US).format(Date(nextAt))})")
         scheduleHealthSync()
@@ -944,12 +976,14 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private fun triggerScheduledAutoVitals() {
         val mins = currentState().settings.vitalsIntervalMin
         if (mins <= 0) return
-        if (!ble.isConnected() || pttSessionActive || vitalsPhase != VitalsPhase.IDLE) {
+        // If a measurement is already running right now, never overwrite nextVitalsAutoAtMs with a +5m retry.
+        if (vitalsPhase != VitalsPhase.IDLE) return
+        if (!ble.isConnected() || pttSessionActive) {
             // Retry shortly if ring is busy with PTT or temporarily out of range.
             val retryAt = System.currentTimeMillis() + 5 * 60_000L
             mainHandler.removeCallbacks(autoVitalsRunnable)
             mainHandler.postDelayed(autoVitalsRunnable, 5 * 60_000L)
-            runCatching { alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, retryAt, autoVitalsAlarmPendingIntent()) }
+            scheduleExactOrInexactAlarm(retryAt, autoVitalsAlarmPendingIntent())
             updateState { copy(nextVitalsAutoAtMs = retryAt) }
             return
         }
@@ -1000,6 +1034,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         synchronized(hrSessionSamples) { hrSessionSamples.clear() }
         synchronized(spo2SessionSamples) { spo2SessionSamples.clear() }
 
+        // Cancel any pending auto-measure alarm immediately so a delayed AlarmManager delivery cannot fire mid-run
+        // and overwrite Next HH:MM with +5m; preview next auto run as 1 full interval from now.
+        mainHandler.removeCallbacks(autoVitalsRunnable)
+        runCatching { alarmManager.cancel(autoVitalsAlarmPendingIntent()) }
+        val intervalMin = currentState().settings.vitalsIntervalMin
+        val previewNextAt = if (intervalMin > 0) System.currentTimeMillis() + intervalMin * 60_000L else 0L
+
         acquireVitalsWakeLock()
         ble.requestHighPriority()
         updateState {
@@ -1007,6 +1048,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 measuringHr = true,
                 measuringSpo2 = true,
                 vitalsMeasureStatus = "Measuring Blood Oxygen (Heart Rate next)…",
+                nextVitalsAutoAtMs = previewNextAt,
             )
         }
         refreshNotification()
@@ -1054,10 +1096,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             finalizeVitalsMeasurement(reason = "disconnected")
             return
         }
-        // Let SpO2 LEDs power down 500ms, then enable 0x001E(true, 30), then wait 3s before standalone 0x0007.
+        // Let SpO2 LEDs power down 1s, then enable 0x001E(true, 30), then wait 3s before standalone 0x0007.
         mainHandler.removeCallbacks(hrAutoEnableRunnable)
         mainHandler.removeCallbacks(hrStartDelayedRunnable)
-        mainHandler.postDelayed(hrAutoEnableRunnable, 500L)
+        mainHandler.postDelayed(hrAutoEnableRunnable, 1_000L)
     }
 
     private fun handleHrPassCompleted(reason: String, ringEnded: Boolean) {
@@ -1256,9 +1298,19 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             )
         }
         if (capturedAny) {
+            autoMissRetryCount = 0
             rescheduleAutoVitalsMeasure(anchorMs = now)
-        } else if (!wasManual) {
-            // Auto run missed a lock — try again on next interval from now rather than tight-looping.
+        } else if (!wasManual && autoMissRetryCount < 1 && currentState().settings.vitalsIntervalMin > 0) {
+            // Auto run missed optical lock (e.g. hand moving) — schedule one quiet retry in 10 minutes.
+            autoMissRetryCount += 1
+            val retryAt = now + 10 * 60_000L
+            mainHandler.removeCallbacks(autoVitalsRunnable)
+            mainHandler.postDelayed(autoVitalsRunnable, 10 * 60_000L)
+            scheduleExactOrInexactAlarm(retryAt, autoVitalsAlarmPendingIntent())
+            updateState { copy(nextVitalsAutoAtMs = retryAt) }
+            appendLog("VITALS", "Auto run missed lock — scheduled single retry in 10m")
+        } else {
+            autoMissRetryCount = 0
             rescheduleAutoVitalsMeasure(anchorMs = now)
         }
         refreshNotification()
@@ -1338,8 +1390,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val count = tapCount.coerceIn(1, 4)
         val cfg = currentState().settings
         val isManualTest = source == "ui_test" || source == "adb_test"
-        if (!isManualTest && cfg.tapsOnlyWhenLocked && !isDeviceLocked()) {
-            appendLog("TAP", "Ignored ${count}x tap while unlocked (tapsOnlyWhenLocked=true)")
+        if (shouldIgnoreTapForLockState(count, isManualTest, cfg.tapsOnlyWhenLocked, isDeviceLocked())) {
+            appendLog("TAP", "Ignored ${count}x tap while unlocked (tapsOnlyWhenLocked=true; 4x & Hold stay active)")
             return
         }
         val action = when (count) {
@@ -1825,11 +1877,29 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         appendLog("BLE", detail)
         mainHandler.removeCallbacks(offlineDismissRunnable)
         if (connected) {
+            connectingGraceActive = false
             startForegroundCompat(forceNotify = true)
             mainHandler.removeCallbacks(notificationWatchdogRunnable)
             mainHandler.postDelayed(notificationWatchdogRunnable, NOTIFICATION_WATCHDOG_MS)
         } else {
-            stopForegroundNotification()
+            val isTransientConnect = detail.startsWith("Connecting", ignoreCase = true) ||
+                detail.startsWith("Discovering", ignoreCase = true) ||
+                detail.startsWith("Scanning", ignoreCase = true) ||
+                detail.startsWith("Reconnecting", ignoreCase = true)
+            val isBtOff = detail.contains("Bluetooth", ignoreCase = true)
+            if (manualRingDisconnect || isBtOff) {
+                connectingGraceActive = false
+                stopForegroundNotification()
+            } else if (isTransientConnect || !store.getRingAddress().isNullOrBlank()) {
+                // Keep foreground alive briefly across connect/auto-reconnect blips so HyperOS doesn't kill the process
+                // or re-prompt READ_LOGS; hide notification automatically if the ring stays disconnected past grace window.
+                connectingGraceActive = true
+                val graceMs = if (isTransientConnect) 18_000L else 12_000L
+                mainHandler.postDelayed(offlineDismissRunnable, graceMs)
+            } else {
+                connectingGraceActive = false
+                stopForegroundNotification()
+            }
         }
         if (connected) {
             ringAudioRejectedForConn = false
@@ -2594,10 +2664,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val restoreIntent = PendingIntent.getService(
+        val restoreIntent = PendingIntent.getBroadcast(
             this,
             4103,
-            Intent(this, RingForegroundService::class.java).setAction(ACTION_RESTORE_NOTIFICATION),
+            Intent(this, RingReconnectReceiver::class.java).setAction(ACTION_RESTORE_NOTIFICATION),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val bodyText = when {
@@ -2610,6 +2680,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             .setContentTitle("Ringly · $ringPart · $relayPart")
             .setContentText(bodyText)
             .setOngoing(true)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openIntent)
             .setDeleteIntent(restoreIntent)
@@ -2621,6 +2695,19 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         return runCatching { nm.activeNotifications.any { it.id == NOTIFICATION_ID } }.getOrDefault(false)
     }
 
+    private fun scheduleExactOrInexactAlarm(triggerAtMs: Long, pi: PendingIntent) {
+        runCatching {
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+            if (canExact) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+            } else {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+            }
+        }.onFailure {
+            runCatching { alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi) }
+        }
+    }
+
     private fun scheduleServiceRecoveryAlarm(delayMs: Long) {
         val pi = PendingIntent.getBroadcast(
             this,
@@ -2628,9 +2715,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             Intent(this, RingReconnectReceiver::class.java).setAction(ACTION_ENSURE_SERVICE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        runCatching {
-            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + delayMs, pi)
-        }
+        scheduleExactOrInexactAlarm(System.currentTimeMillis() + delayMs, pi)
     }
 
     private fun startForegroundCompat(requireMicType: Boolean = false, forceNotify: Boolean = false) {
@@ -2671,7 +2756,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     private fun refreshNotification() {
         if (!currentState().ringConnected) {
-            if (isForegroundActive) stopForegroundNotification()
+            if (connectingGraceActive && isForegroundActive) {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                runCatching { nm.notify(NOTIFICATION_ID, buildNotification()) }
+            } else if (isForegroundActive) {
+                stopForegroundNotification()
+            }
             return
         }
         if (!isForegroundActive) {
@@ -2693,7 +2783,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         private const val NOTIFICATION_ID = 4101
         private const val REPLY_NOTIFICATION_ID = 4102
         private const val VITALS_RESULT_NOTIFICATION_ID = 4106
-        private const val NOTIFICATION_WATCHDOG_MS = 10_000L
+        private const val NOTIFICATION_WATCHDOG_MS = 4_000L
 
         const val ACTION_CONFIGURE_RELAY = "com.ringly.action.CONFIGURE_RELAY"
         const val ACTION_SET_PASEO_CONFIG = "com.ringly.action.SET_PASEO_CONFIG"
@@ -2730,6 +2820,14 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         const val EXTRA_GESTURE_ACTION = "gesture_action"
         const val EXTRA_TAP_COUNT = "tap_count"
         const val EXTRA_STARTED_AS_FGS = "started_as_fgs"
+
+        /** 1x–3x HID taps respect lock-screen gating; 4x tap (pure GATT) and Hold always work unlocked. */
+        fun shouldIgnoreTapForLockState(
+            tapCount: Int,
+            isManualTest: Boolean,
+            tapsOnlyWhenLocked: Boolean,
+            isDeviceLocked: Boolean,
+        ): Boolean = !isManualTest && tapCount in 1..3 && tapsOnlyWhenLocked && !isDeviceLocked
 
         fun needsHrSpreadPass(samples: List<Int>, spreadPassUsed: Boolean): Boolean {
             if (spreadPassUsed || samples.isEmpty()) return false

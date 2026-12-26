@@ -265,12 +265,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun startRingService() {
         val intent = Intent(this, RingForegroundService::class.java)
-        runCatching {
-            // Activity is in foreground: regular startService avoids flashing a persistent notification while ring is offline.
-            startService(intent)
-        }.onFailure {
+        val hasPairedRing = RingForegroundService.state.value.ringConnected ||
+            !RinglySettingsStore(this).getRingAddress().isNullOrBlank()
+        if (hasPairedRing) {
             intent.putExtra(RingForegroundService.EXTRA_STARTED_AS_FGS, true)
-            ContextCompat.startForegroundService(this, intent)
+            runCatching {
+                ContextCompat.startForegroundService(this, intent)
+            }.onFailure {
+                runCatching { startService(intent) }
+            }
+        } else {
+            runCatching {
+                startService(intent)
+            }.onFailure {
+                intent.putExtra(RingForegroundService.EXTRA_STARTED_AS_FGS, true)
+                ContextCompat.startForegroundService(this, intent)
+            }
         }
     }
 
@@ -994,14 +1004,14 @@ class MainActivity : AppCompatActivity() {
         }
         lockTextCol.addView(
             TextView(this).apply {
-                text = "Taps (1x–4x) only when screen is locked"
+                text = "Taps (1x–3x) only when screen is locked"
                 textSize = 13f
                 setTextColor(COLOR_TEXT)
             },
         )
         lockTextCol.addView(
             TextView(this).apply {
-                text = "Turns ring HID off while unlocked — Hold still works anytime"
+                text = "Turns ring HID off while unlocked — 4x tap & Hold always work"
                 textSize = 11f
                 setTextColor(COLOR_MUTED)
                 setPadding(0, dp(2), 0, 0)
@@ -1277,8 +1287,8 @@ class MainActivity : AppCompatActivity() {
                         val todayStr = dayKeyFmt.format(Date())
                         val dayLabel = if (dayHr?.dayKey == todayStr) "TODAY" else (dayHr?.dayKey ?: "LATEST")
                         val latestNote = latest?.let {
-                            val manualTag = if (it.manual) " · Manual" else ""
-                            " · Latest ${formatLogTimestamp(it.timestampMs)}$manualTag"
+                            val tag = if (it.manual) " · Manual" else " · Auto"
+                            " · Latest ${formatLogTimestamp(it.timestampMs)}$tag"
                         } ?: ""
                         val countNote = dayHr?.let { if (it.count > 1) " (${it.count})" else "" } ?: ""
                         kpiHeader.text = "$dayLabel$countNote$latestNote"
@@ -1310,8 +1320,8 @@ class MainActivity : AppCompatActivity() {
                     chartView.setRangeData(bars, unit, 0)
 
                     combined.reversed().take(24).forEach { rec ->
-                        val manualSuffix = if (rec.manual) " · Manual" else ""
-                        val left = formatLogTimestamp(rec.timestampMs) + manualSuffix
+                        val sourceSuffix = if (rec.manual) " · Manual" else " · Auto"
+                        val left = formatLogTimestamp(rec.timestampMs) + sourceSuffix
                         val hrPart = if (rec.hrAvg != null) {
                             "Min ${rec.hrMin ?: rec.hrAvg} · Avg ${rec.hrAvg} · Max ${rec.hrMax ?: rec.hrAvg}"
                         } else {

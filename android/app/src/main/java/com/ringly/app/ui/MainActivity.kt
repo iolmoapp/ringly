@@ -129,6 +129,7 @@ class MainActivity : AppCompatActivity() {
     // Active health chart dialog live-measuring & live-data refresh hooks
     private var activeHealthDialogMetric: String? = null
     private var activeHealthMeasureBtn: Button? = null
+    private var activeHealthStatusTv: TextView? = null
     private var activeHealthDialogRefresher: (() -> Unit)? = null
     private var lastDialogHealthRevision = -1L
 
@@ -1351,19 +1352,32 @@ class MainActivity : AppCompatActivity() {
             COLOR_CYAN,
             COLOR_DARK_INK,
         ) {
-            when (metric) {
+            val ok = when (metric) {
                 "hr" -> svc.startHeartRateMeasurement()
                 "spo2" -> svc.startSpo2Measurement()
-                else -> svc.syncAllHealthHistory()
+                else -> {
+                    svc.syncAllHealthHistory()
+                    true
+                }
             }
-            toast("Measuring...")
+            toast(if (ok) "Measuring..." else "Ring not connected")
+        }
+        val measureStatusTv = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(COLOR_CYAN)
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(6), dp(4), 0)
+            visibility = View.GONE
         }
         activeHealthDialogMetric = metric
         activeHealthMeasureBtn = measureBtn
+        activeHealthStatusTv = measureStatusTv
         activeHealthDialogRefresher = { populateHealthContent() }
         lastDialogHealthRevision = latestState.healthRevision
         updateMeasureButtonVisual(measureBtn, metric, isMeasuringNow)
+        updateHealthStatusLine(measureStatusTv, latestState, metric)
         root.addView(measureBtn, marginLp(top = 12))
+        root.addView(measureStatusTv)
 
         val currentInterval = when (metric) {
             "hr" -> cfg.hrIntervalMin
@@ -1396,6 +1410,7 @@ class MainActivity : AppCompatActivity() {
             if (activeHealthDialogMetric == metric) {
                 activeHealthDialogMetric = null
                 activeHealthMeasureBtn = null
+                activeHealthStatusTv = null
                 activeHealthDialogRefresher = null
                 lastDialogHealthRevision = -1L
             }
@@ -1660,6 +1675,7 @@ class MainActivity : AppCompatActivity() {
             val dlgBtn = activeHealthMeasureBtn
             if (dlgMetric != null && dlgBtn != null) {
                 updateMeasureButtonVisual(dlgBtn, dlgMetric, isMetricMeasuring(st, dlgMetric))
+                activeHealthStatusTv?.let { updateHealthStatusLine(it, st, dlgMetric) }
                 if (st.healthRevision != lastDialogHealthRevision) {
                     lastDialogHealthRevision = st.healthRevision
                     activeHealthDialogRefresher?.invoke()
@@ -1757,6 +1773,27 @@ class MainActivity : AppCompatActivity() {
         "spo2" -> st.measuringSpo2
         "steps" -> st.syncingSteps
         else -> st.syncingSleep
+    }
+
+    private fun updateHealthStatusLine(tv: TextView, st: RinglyUiState, metric: String) {
+        val msg = when (metric) {
+            "hr" -> st.hrMeasureStatus
+            "spo2" -> st.spo2MeasureStatus
+            else -> ""
+        }
+        if (msg.isBlank()) {
+            tv.visibility = View.GONE
+        } else {
+            tv.text = msg
+            tv.setTextColor(
+                when {
+                    msg.startsWith("Saved") || msg.startsWith("Live:") -> COLOR_EMERALD
+                    msg.startsWith("No ") || msg.startsWith("Ring not") -> COLOR_GREY_OFF
+                    else -> COLOR_CYAN
+                },
+            )
+            tv.visibility = View.VISIBLE
+        }
     }
 
     private fun updateMeasureButtonVisual(btn: Button, metric: String, measuring: Boolean) {

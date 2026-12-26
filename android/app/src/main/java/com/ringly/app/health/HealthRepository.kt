@@ -129,6 +129,45 @@ class HealthRepository(context: Context) {
         save()
     }
 
+    /** Replaces an in-progress manual measurement session record in place so sample #1 saves immediately with zero duplicates. */
+    @Synchronized
+    fun upsertSessionHeartRate(
+        previousTsMs: Long,
+        newTsMs: Long,
+        avgBpm: Int,
+        minBpm: Int,
+        maxBpm: Int,
+    ): Long {
+        if (avgBpm !in 30..240) return previousTsMs
+        if (previousTsMs > 0L) heartRates.remove(previousTsMs)
+        val ts = if (newTsMs > 0L) newTsMs else System.currentTimeMillis()
+        val lo = minBpm.coerceIn(30, 240).coerceAtMost(avgBpm)
+        val hi = maxBpm.coerceIn(30, 240).coerceAtLeast(avgBpm)
+        heartRates[ts] = HeartRatePoint(ts, avgBpm, lo, hi, manual = true)
+        trimMap(heartRates, 500)
+        save()
+        return ts
+    }
+
+    @Synchronized
+    fun upsertSessionSpo2(
+        previousTsMs: Long,
+        newTsMs: Long,
+        avgPercent: Int,
+        minPercent: Int,
+        maxPercent: Int,
+    ): Long {
+        if (avgPercent !in 50..100) return previousTsMs
+        if (previousTsMs > 0L) spo2s.remove(previousTsMs)
+        val ts = if (newTsMs > 0L) newTsMs else System.currentTimeMillis()
+        val lo = minPercent.coerceIn(50, 100).coerceAtMost(avgPercent)
+        val hi = maxPercent.coerceIn(50, 100).coerceAtLeast(avgPercent)
+        spo2s[ts] = Spo2Point(ts, avgPercent, lo, hi, manual = true)
+        trimMap(spo2s, 500)
+        save()
+        return ts
+    }
+
     @Synchronized
     fun updateSteps(
         timestampMs: Long,

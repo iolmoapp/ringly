@@ -47,6 +47,7 @@ class Sr116BleManager(
 
     private val writeQueue = ConcurrentLinkedQueue<ByteArray>()
     private var drainingQueue = false
+    private var writeInFlight = false
     private var writeRetryCount = 0
     private var manualDisconnect = false
     private var connected = false
@@ -65,6 +66,7 @@ class Sr116BleManager(
 
     private val queueDrainRunnable = object : Runnable {
         override fun run() {
+            writeInFlight = false
             drainCommandQueue()
         }
     }
@@ -166,6 +168,7 @@ class Sr116BleManager(
         handler.removeCallbacksAndMessages(null)
         writeQueue.clear()
         drainingQueue = false
+        writeInFlight = false
         connected = false
         closeGattInternal()
         listener.onConnectionChanged(false, targetName, targetAddress, if (permanent) "Disconnected" else "Reconnecting...")
@@ -200,6 +203,7 @@ class Sr116BleManager(
     }
 
     private fun drainCommandQueue() {
+        if (writeInFlight) return
         val next = writeQueue.peek()
         val g = gatt
         val ch = writeChar
@@ -211,18 +215,19 @@ class Sr116BleManager(
         if (performWrite(g, ch, next)) {
             writeQueue.poll()
             writeRetryCount = 0
+            writeInFlight = true
+            // Safety watchdog if Android omits onCharacteristicWrite on WRITE_NO_RESPONSE.
+            handler.removeCallbacks(queueDrainRunnable)
+            handler.postDelayed(queueDrainRunnable, 320L)
         } else {
             writeRetryCount += 1
-            if (writeRetryCount > 3) {
-                Log.w(TAG, "Dropping failed BLE write after 3 retries: ${Sr116Protocol.toHex(next)}")
+            if (writeRetryCount > 6) {
+                Log.w(TAG, "Dropping failed BLE write after 6 retries: ${Sr116Protocol.toHex(next)}")
                 writeQueue.poll()
                 writeRetryCount = 0
             }
-        }
-        if (writeQueue.isNotEmpty()) {
-            handler.postDelayed(queueDrainRunnable, 140L)
-        } else {
-            drainingQueue = false
+            handler.removeCallbacks(queueDrainRunnable)
+            handler.postDelayed(queueDrainRunnable, 160L)
         }
     }
 
@@ -255,6 +260,7 @@ class Sr116BleManager(
         handler.removeCallbacks(heartbeatRunnable)
         writeQueue.clear()
         drainingQueue = false
+        writeInFlight = false
         closeGattInternal()
         listener.onConnectionChanged(false, targetName, targetAddress, reason)
         if (!manualDisconnect) {
@@ -277,6 +283,7 @@ class Sr116BleManager(
                 handler.removeCallbacks(heartbeatRunnable)
                 writeQueue.clear()
                 drainingQueue = false
+                writeInFlight = false
                 closeGattInternal()
                 listener.onConnectionChanged(false, targetName, targetAddress, "Disconnected (status=$status)")
                 if (!manualDisconnect) {
@@ -356,6 +363,22 @@ class Sr116BleManager(
                     onRingReady()
                 } else {
                     handler.postDelayed({ notifyChar?.let { enableNotifications(g, it) } }, 500L)
+                }
+            }
+        }
+
+        override fun onCharacteristicWrite(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) {
+            handler.post {
+                writeInFlight = false
+                handler.removeCallbacks(queueDrainRunnable)
+                if (writeQueue.isNotEmpty()) {
+                    handler.postDelayed(queueDrainRunnable, 60L)
+                } else {
+                    drainingQueue = false
                 }
             }
         }

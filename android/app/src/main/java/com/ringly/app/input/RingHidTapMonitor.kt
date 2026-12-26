@@ -44,6 +44,7 @@ class RingHidTapMonitor(
     @Volatile private var workerThread: Thread? = null
     @Volatile private var logcatProcess: Process? = null
     @Volatile private var expectedRingName: String = "SR116"
+    @Volatile private var hasApprovedStream: Boolean = false
 
     private var lastEventTimeMs = -1L
     private var lastEventWallMs = 0L
@@ -132,6 +133,7 @@ class RingHidTapMonitor(
 
     fun stop() {
         running.set(false)
+        hasApprovedStream = false
         mainHandler.removeCallbacks(flushTapRunnable)
         runCatching { inputManager.unregisterInputDeviceListener(inputDeviceListener) }
         runCatching { logcatProcess?.destroy() }
@@ -139,6 +141,14 @@ class RingHidTapMonitor(
         workerThread?.interrupt()
         workerThread = null
         ringDeviceCache.clear()
+    }
+
+    /** If logcat started in background and was denied/sleeping before UI opened, wake backoff once; never touch an active stream. */
+    fun onAppForegrounded() {
+        if (!running.get() || hasApprovedStream) return
+        if (logcatProcess == null) {
+            workerThread?.interrupt()
+        }
     }
 
     /** Captures full MotionEvent swipe vector in foreground so 1x/2x/3x/4x classify cleanly. */
@@ -271,6 +281,7 @@ class RingHidTapMonitor(
                     while (running.get()) {
                         val line = reader.readLine() ?: break
                         linesRead += 1
+                        hasApprovedStream = true
                         rapidFailureCount = 0
                         val ev = parseLogLine(line) ?: continue
                         if (ev.isMotion && ev.isUp) {
@@ -308,7 +319,7 @@ class RingHidTapMonitor(
                 try {
                     Thread.sleep(backoffMs)
                 } catch (_: InterruptedException) {
-                    break
+                    if (!running.get()) break
                 }
             }
         }

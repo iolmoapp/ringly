@@ -313,5 +313,11 @@ class Sr116ProtocolTest {
         // Flash bucket detection distinguishes :59.000 flash rows from live auto/manual sessions.
         assertTrue(HealthRepository.isFlashBucketTimestamp(1_798_289_099_000L)) // 13:44:59.000
         assertFalse(HealthRepository.isFlashBucketTimestamp(1_798_288_810_310L)) // 13:40:10.310 auto session
+
+        // Auto single-sample motion artifacts (1 HR, 0 SpO2) are discarded & retried, while manual or multi-sample saves.
+        assertTrue(RingForegroundService.isUnreliableAutoMotionReading(wasManual = false, hrSampleCount = 1, spo2SampleCount = 0))
+        assertFalse(RingForegroundService.isUnreliableAutoMotionReading(wasManual = false, hrSampleCount = 2, spo2SampleCount = 0))
+        assertFalse(RingForegroundService.isUnreliableAutoMotionReading(wasManual = false, hrSampleCount = 1, spo2SampleCount = 1))
+        assertFalse(RingForegroundService.isUnreliableAutoMotionReading(wasManual = true, hrSampleCount = 1, spo2SampleCount = 0))
     }
 }

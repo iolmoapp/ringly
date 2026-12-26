@@ -244,6 +244,16 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
+    private val notificationDismissReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_NOTIFICATION_DISMISSED) return
+            if (currentState().ringConnected || connectingGraceActive) {
+                appendLog("NOTIF", "Persistent notification swiped — re-posting in-service")
+                startForegroundCompat(forceNotify = true)
+            }
+        }
+    }
+
     private val btStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
@@ -466,14 +476,17 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
             }
+            val notifDismissFilter = IntentFilter(ACTION_NOTIFICATION_DISMISSED)
             if (Build.VERSION.SDK_INT >= 33) {
                 registerReceiver(btStateReceiver, filter, RECEIVER_NOT_EXPORTED)
                 registerReceiver(volumeChangedReceiver, volFilter, RECEIVER_EXPORTED)
                 registerReceiver(screenLockReceiver, lockFilter, RECEIVER_EXPORTED)
+                registerReceiver(notificationDismissReceiver, notifDismissFilter, RECEIVER_NOT_EXPORTED)
             } else {
                 registerReceiver(btStateReceiver, filter)
                 registerReceiver(volumeChangedReceiver, volFilter)
                 registerReceiver(screenLockReceiver, lockFilter)
+                registerReceiver(notificationDismissReceiver, notifDismissFilter)
             }
         }
 
@@ -649,6 +662,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         runCatching { unregisterReceiver(btStateReceiver) }
         runCatching { unregisterReceiver(volumeChangedReceiver) }
         runCatching { unregisterReceiver(screenLockReceiver) }
+        runCatching { unregisterReceiver(notificationDismissReceiver) }
         mainHandler.removeCallbacksAndMessages(null)
         scope.cancel()
         hidMonitor.stop()
@@ -671,9 +685,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     // --- Public control API ---
 
-    fun ensureHidMonitorStarted(): Boolean {
+    fun ensureHidMonitorStarted(fromForegroundUi: Boolean = false): Boolean {
         val prev = currentState().physicalTapCaptureActive
         val active = if (hidMonitor.isActive()) true else hidMonitor.start()
+        if (fromForegroundUi && active) {
+            hidMonitor.onAppForegrounded()
+        }
         updateState { copy(physicalTapCaptureActive = active) }
         if (active != prev) scheduleHealthSync()
         return active
@@ -1220,8 +1237,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val spo2Avg = if (spo2Collected.isNotEmpty()) spo2Collected.average().roundToInt() else null
 
         val now = System.currentTimeMillis()
-        val capturedAny = hrAvg != null || spo2Avg != null
         val wasManual = vitalsSessionManual
+        val unreliableAuto = isUnreliableAutoMotionReading(wasManual, hrCollected.size, spo2Collected.size)
+        if (unreliableAuto && vitalsSessionRecordTs > 0L) {
+            health.removeSessionVitals(vitalsSessionRecordTs)
+        }
+        val capturedAny = !unreliableAuto && (hrAvg != null || spo2Avg != null)
         val hrDiag = buildString {
             append(if (hrAckReceived) "ack" else "no-ack")
             append("/rx=").append(hrRxPacketCount)
@@ -1254,12 +1275,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 "VITALS",
                 "Saved ($reason, manual=$wasManual): HR=$hrMin/$hrAvg/$hrMax bpm (${hrCollected.size}, $hrDiag), SpO2=$spo2Avg% (${spo2Collected.size}, $spo2Diag)",
             )
-            if (hrAvg == null && ble.isConnected()) {
+            if ((hrAvg == null || spo2Avg == null) && ble.isConnected()) {
                 mainHandler.postDelayed({
                     if (ble.isConnected()) ble.enqueueCommand(Sr116Protocol.cmdGetHealthHistory(0))
                 }, 1_500L)
                 // Also schedule one quiet poll right after the current 5-minute flash bucket closes (:x4:59 / :x9:59)
-                // so SR116's onboard flash HR reading backfills cleanly into this manual session.
+                // so SR116's onboard flash HR/SpO2 reading backfills cleanly into this session.
                 val next5MinBoundaryMs = ((now / 300_000L) + 1L) * 300_000L + 4_000L
                 val backfillDelayMs = (next5MinBoundaryMs - now).coerceIn(10_000L, 310_000L)
                 mainHandler.removeCallbacks(flashBackfillRunnable)
@@ -1270,6 +1291,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 hrAvg != null -> "Saved · Min $hrMin · Avg $hrAvg · Max $hrMax bpm (SpO2 no lock: $spo2Diag)"
                 else -> "Saved · O2 $spo2Avg% (HR no lock: $hrDiag · syncing flash…)"
             }
+        } else if (unreliableAuto) {
+            appendLog(
+                "VITALS",
+                "Discarded single-sample auto reading during motion ($reason, HR=$hrAvg n=${hrCollected.size}, SpO2=$spo2Diag)",
+            )
+            "Auto skipped (motion detected — retrying in 10m)"
         } else {
             appendLog(
                 "VITALS",
@@ -2278,7 +2305,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 val latestHrNow = health.latestHeartRate()
                 val latestSpo2Now = health.latestSpo2()
                 updateState {
-                    val upgradedStatus = if (backfilled && vitalsMeasureStatus.contains("HR no lock")) {
+                    val upgradedStatus = if (backfilled && (vitalsMeasureStatus.contains("HR no lock") || vitalsMeasureStatus.contains("SpO2 no lock"))) {
                         val hrStr = latestHrNow?.let { "HR ${it.bpm} bpm" } ?: "HR --"
                         val oxStr = latestSpo2Now?.let { "O2 ${it.percent}%" } ?: "O2 --"
                         "Saved · $hrStr · $oxStr"
@@ -2667,7 +2694,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val restoreIntent = PendingIntent.getBroadcast(
             this,
             4103,
-            Intent(this, RingReconnectReceiver::class.java).setAction(ACTION_RESTORE_NOTIFICATION),
+            Intent(ACTION_NOTIFICATION_DISMISSED).setPackage(packageName),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val bodyText = when {
@@ -2720,22 +2747,27 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     private fun startForegroundCompat(requireMicType: Boolean = false, forceNotify: Boolean = false) {
         val notif = buildNotification()
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val started = runCatching {
-            if (forceNotify) runCatching { nm.notify(NOTIFICATION_ID, notif) }
             if (Build.VERSION.SDK_INT >= 34) {
-                val fullTypes =
+                // Only request MICROPHONE FGS type during active PTT; CONNECTED_DEVICE stays valid in background on Android 14/15.
+                val fgsType = if (requireMicType) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                }
                 try {
-                    startForeground(NOTIFICATION_ID, notif, fullTypes)
+                    startForeground(NOTIFICATION_ID, notif, fgsType)
                 } catch (sec: SecurityException) {
-                    // Android 14+ blocks background microphone FGS unless exempted; keep connectedDevice alive.
                     if (requireMicType) Log.w(TAG, "Mic FGS restricted in background: ${sec.message}")
                     startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
                 }
             } else {
                 startForeground(NOTIFICATION_ID, notif)
+            }
+            if (forceNotify) {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                runCatching { nm.notify(NOTIFICATION_ID, notif) }
             }
             true
         }.getOrElse { err ->
@@ -2783,7 +2815,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         private const val NOTIFICATION_ID = 4101
         private const val REPLY_NOTIFICATION_ID = 4102
         private const val VITALS_RESULT_NOTIFICATION_ID = 4106
-        private const val NOTIFICATION_WATCHDOG_MS = 4_000L
+        private const val NOTIFICATION_WATCHDOG_MS = 3_000L
+        private const val ACTION_NOTIFICATION_DISMISSED = "com.ringly.action.NOTIFICATION_DISMISSED"
 
         const val ACTION_CONFIGURE_RELAY = "com.ringly.action.CONFIGURE_RELAY"
         const val ACTION_SET_PASEO_CONFIG = "com.ringly.action.SET_PASEO_CONFIG"
@@ -2820,6 +2853,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         const val EXTRA_GESTURE_ACTION = "gesture_action"
         const val EXTRA_TAP_COUNT = "tap_count"
         const val EXTRA_STARTED_AS_FGS = "started_as_fgs"
+
+        /** Discards single-sample HR-only auto measurements caused by walking/motion artifact (e.g. 1 sample, 0 SpO2). */
+        fun isUnreliableAutoMotionReading(
+            wasManual: Boolean,
+            hrSampleCount: Int,
+            spo2SampleCount: Int,
+        ): Boolean = !wasManual && hrSampleCount <= 1 && spo2SampleCount == 0
 
         /** 1x–3x HID taps respect lock-screen gating; 4x tap (pure GATT) and Hold always work unlocked. */
         fun shouldIgnoreTapForLockState(

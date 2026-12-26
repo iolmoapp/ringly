@@ -161,21 +161,45 @@ class HealthRepository(context: Context) {
         if (!validHr && !validSpo2) return false
         val ts = if (timestampMs > 0L) timestampMs else System.currentTimeMillis()
 
-        val backfillTargetTs = findSessionBackfillTargetTs(
+        var backfilled = false
+        val hrBackfillTargetTs = findSessionBackfillTargetTs(
             flashTsMs = ts,
             sessionSpo2Timestamps = spo2s.values.filter { !isFlashBucketTimestamp(it.timestampMs) }.map { it.timestampMs },
             existingHrTimestamps = heartRates.keys.toList(),
         )
-        if (backfillTargetTs != null && validHr) {
-            val wasManual = spo2s[backfillTargetTs]?.manual == true
-            heartRates[backfillTargetTs] = HeartRatePoint(
-                timestampMs = backfillTargetTs,
+        if (hrBackfillTargetTs != null && validHr) {
+            val wasManual = spo2s[hrBackfillTargetTs]?.manual == true
+            heartRates[hrBackfillTargetTs] = HeartRatePoint(
+                timestampMs = hrBackfillTargetTs,
                 bpm = heartRate,
                 minBpm = heartRate,
                 maxBpm = heartRate,
                 manual = wasManual,
             )
             trimMap(heartRates, 500)
+            backfilled = true
+        }
+
+        // Symmetric backfill: if a recent live session captured HR without SpO2, fill O2 into that same row.
+        val spo2BackfillTargetTs = findSessionBackfillTargetTs(
+            flashTsMs = ts,
+            sessionSpo2Timestamps = heartRates.values.filter { !isFlashBucketTimestamp(it.timestampMs) }.map { it.timestampMs },
+            existingHrTimestamps = spo2s.keys.toList(),
+        )
+        if (spo2BackfillTargetTs != null && validSpo2) {
+            val wasManual = heartRates[spo2BackfillTargetTs]?.manual == true
+            spo2s[spo2BackfillTargetTs] = Spo2Point(
+                timestampMs = spo2BackfillTargetTs,
+                percent = spo2,
+                minPercent = spo2,
+                maxPercent = spo2,
+                manual = wasManual,
+            )
+            trimMap(spo2s, 500)
+            backfilled = true
+        }
+
+        if (backfilled) {
             save()
             return true
         }
@@ -228,6 +252,15 @@ class HealthRepository(context: Context) {
         }
         save()
         return ts
+    }
+
+    /** Removes a provisional single-sample session record when an automatic run ended on motion artifact. */
+    @Synchronized
+    fun removeSessionVitals(tsMs: Long) {
+        if (tsMs <= 0L) return
+        val removedHr = heartRates.remove(tsMs) != null
+        val removedSpo2 = spo2s.remove(tsMs) != null
+        if (removedHr || removedSpo2) save()
     }
 
     /** Replaces an in-progress manual measurement session record in place so sample #1 saves immediately with zero duplicates. */

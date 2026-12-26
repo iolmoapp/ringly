@@ -1947,47 +1947,29 @@ export function createRinglyScreen(
                         : "Waiting for Ringly Android phone sync…"}
                   </Text>
 
-                  <View style={{ flexDirection: "row", width: "100%", gap: 10 }}>
-                    <Pressable
-                      onPress={() => commandMutation.mutate("sync_health")}
-                      style={({ pressed }) => ({
-                        flex: 1,
-                        paddingVertical: 12,
-                        borderRadius: 13,
-                        alignItems: "center",
-                        backgroundColor: C_BTN_EMERALD,
-                        borderWidth: 1,
-                        borderColor: C_EMERALD,
-                        opacity: pressed ? 0.82 : 1,
-                      })}
+                  <Pressable
+                    onPress={() => commandMutation.mutate(isFinding ? "stop_find_ring" : "find_ring")}
+                    style={({ pressed }) => ({
+                      width: "100%",
+                      paddingVertical: 12,
+                      borderRadius: 13,
+                      alignItems: "center",
+                      backgroundColor: isFinding ? C_DANGER_SOFT : C_SURFACE,
+                      borderWidth: 1,
+                      borderColor: isFinding ? C_DANGER : C_SURFACE_BORDER,
+                      opacity: pressed ? 0.82 : 1,
+                    })}
+                  >
+                    <Text
+                      style={{
+                        color: isFinding ? C_DANGER : C_TEXT,
+                        fontSize: 13.5,
+                        fontWeight: isFinding ? "700" : "600",
+                      }}
                     >
-                      <Text style={{ color: C_DARK_INK, fontSize: 13.5, fontWeight: "700" }}>Sync Now</Text>
-                    </Pressable>
-
-                    <Pressable
-                      onPress={() => commandMutation.mutate(isFinding ? "stop_find_ring" : "find_ring")}
-                      style={({ pressed }) => ({
-                        flex: 1,
-                        paddingVertical: 12,
-                        borderRadius: 13,
-                        alignItems: "center",
-                        backgroundColor: isFinding ? C_DANGER_SOFT : C_SURFACE,
-                        borderWidth: 1,
-                        borderColor: isFinding ? C_DANGER : C_SURFACE_BORDER,
-                        opacity: pressed ? 0.82 : 1,
-                      })}
-                    >
-                      <Text
-                        style={{
-                          color: isFinding ? C_DANGER : C_TEXT,
-                          fontSize: 13.5,
-                          fontWeight: isFinding ? "700" : "600",
-                        }}
-                      >
-                        {isFinding ? "Stop" : "Find Ring"}
-                      </Text>
-                    </Pressable>
-                  </View>
+                      {isFinding ? "Stop" : "Find Ring"}
+                    </Text>
+                  </Pressable>
                 </View>
 
                 {/* Unified Featured Vitals Tile (Heart Rate + Oxygen fused) above symmetrical Steps | Sleep row */}

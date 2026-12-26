@@ -786,26 +786,14 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(3), 0, dp(12))
         }
-        val heroActions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-        heroActions.addView(
-            makeGradientButton("Sync Now", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
-                RingForegroundService.instance?.syncAllHealthHistory()
-                toast("Syncing vitals & sleep…")
-            },
-            weightLp(1f, right = 6),
-        )
         btnFindRing = makeSecondaryButton("Find Ring") {
             RingForegroundService.instance?.toggleFindRing()
         }
-        heroActions.addView(btnFindRing, weightLp(1f, left = 6))
 
         heroCard.addView(saturnRingView)
         heroCard.addView(tvHeroTitle)
         heroCard.addView(tvHeroSub)
-        heroCard.addView(heroActions)
+        heroCard.addView(btnFindRing, marginLp())
         col.addView(heroCard)
 
         // Unified Featured Vitals Tile (Heart Rate + Blood Oxygen fused) above symmetrical Steps | Sleep row

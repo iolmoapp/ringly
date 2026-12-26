@@ -1,0 +1,2510 @@
+package com.ringly.app.ui
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.text.Editable
+import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.health.connect.client.PermissionController
+import androidx.lifecycle.lifecycleScope
+import com.ringly.app.config.GestureAction
+import com.ringly.app.config.MicSourceId
+import com.ringly.app.config.RinglySettingsStore
+import com.ringly.app.config.SpeakPolicy
+import com.ringly.app.config.ThinkingOption
+import com.ringly.app.config.TtsEngineMode
+import com.ringly.app.config.VoicePlatformId
+import com.ringly.app.health.HealthConnectExporter
+import com.ringly.app.input.ShizukuGrantState
+import com.ringly.app.input.ShizukuPermissionHelper
+import com.ringly.app.service.RinglyUiState
+import com.ringly.app.service.RingForegroundService
+import kotlinx.coroutines.launch
+import rikka.shizuku.Shizuku
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Saturn Superwallpaper-themed 3-tab UI for Ringly:
+ *   Tab 0 (Left):   Platforms (3 platforms enable/disable + priority order, Paseo & Gemini 3/4 thinking)
+ *   Tab 1 (Middle): Orbit (default home — Saturn orb, Find Ring/Stop, clickable chronological health charts + Sleep)
+ *   Tab 2 (Right):  Settings (Ring hardware Connected/Connect, Mic input priority, Output policy, Tap remapper)
+ * Strictly emerald -> jade teal -> sky blue palette (zero orange), green = connected / grey = disconnected,
+ * tactile ripple + haptic + press-scale on every control, zero logs & zero recent conversations.
+ */
+class MainActivity : AppCompatActivity() {
+
+    private var activeTab = 1 // Middle tab (Orbit) is default home
+    private val tabContainers = ArrayList<View>()
+    private val tabButtons = ArrayList<TextView>()
+
+    // Header pills (strictly green = connected, grey = not connected)
+    private lateinit var tvRingPill: TextView
+    private lateinit var tvRelayPill: TextView
+    private lateinit var tvBudsPill: TextView
+
+    // Tab 0: Platforms
+    private lateinit var tvVoiceLangVal: TextView
+    private lateinit var micOrderContainer: LinearLayout
+    private var lastMicOrderSig: String = ""
+    private lateinit var tvPlatformsOutputVal: TextView
+    private lateinit var platformListContainer: LinearLayout
+    private var lastPlatformOrderSig: String = ""
+
+    // Dynamic platform card references (re-rendered in priority order)
+    private var tvPaseoStatus: TextView? = null
+    private var etPaseoUrl: EditText? = null
+    private var btnPaseoConnect: Button? = null
+    private var tvPaseoModelVal: TextView? = null
+    private var rowPaseoAccount: View? = null
+    private var tvPaseoAccountVal: TextView? = null
+    private var tvPaseoThinkingVal: TextView? = null
+    private var tvPaseoTtsVal: TextView? = null
+    private var tvPaseoProjectVal: TextView? = null
+    private var tvPaseoAutoArchiveVal: TextView? = null
+    private var rowPaseoIdleAction: View? = null
+    private var tvPaseoIdleActionVal: TextView? = null
+    private var etGeminiKey: EditText? = null
+    private var tvGeminiModelVal: TextView? = null
+    private var tvGeminiThinkingVal: TextView? = null
+    private var tvGeminiTestStatus: TextView? = null
+    private val platformSwitches = HashMap<VoicePlatformId, Switch>()
+
+    // Tab 1: Orbit
+    private lateinit var saturnRingView: SaturnRingView
+    private lateinit var tvHeroTitle: TextView
+    private lateinit var tvHeroSub: TextView
+    private lateinit var btnFindRing: Button
+    private lateinit var tvMetricSteps: TextView
+    private lateinit var tvMetricStepsSub: TextView
+    private lateinit var tvMetricHr: TextView
+    private lateinit var tvMetricHrSub: TextView
+    private lateinit var tvMetricSpo2: TextView
+    private lateinit var tvMetricSpo2Sub: TextView
+    private lateinit var tvMetricSleep: TextView
+    private lateinit var tvMetricSleepSub: TextView
+    private lateinit var swAutoHcDaily: Switch
+    private lateinit var tvSyncBadge: TextView
+
+    // Active health chart dialog live-measuring hook
+    private var activeHealthDialogMetric: String? = null
+    private var activeHealthMeasureBtn: Button? = null
+
+    // Tab 2: Settings (SR116 Ring Hardware + Tap Remapper)
+    private lateinit var tvRingDetail: TextView
+    private lateinit var tvPhysicalTapStatus: TextView
+    private lateinit var tapGrantRow: LinearLayout
+    private lateinit var btnShizukuGrant: Button
+    private lateinit var btnRingConnect: Button
+    private var shizukuGrantInFlight = false
+    private lateinit var tvRowHoldVal: TextView
+    private lateinit var tvRowTap1Val: TextView
+    private lateinit var tvRowTap2Val: TextView
+    private lateinit var tvRowTap3Val: TextView
+    private lateinit var tvRowTap4Val: TextView
+    private lateinit var swTapsOnlyWhenLocked: Switch
+    private lateinit var swTasker: Switch
+
+    private var syncingControls = false
+    private var latestState = RinglyUiState()
+    private val timeFmt = SimpleDateFormat("HH:mm", Locale.US)
+    private val hourBucketFmt = SimpleDateFormat("MM/dd HH", Locale.US)
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        startRingService()
+    }
+
+    private val healthConnectLauncher = registerForActivityResult(
+        PermissionController.createRequestPermissionResultContract(),
+    ) {
+        RingForegroundService.instance?.exportHealthConnect(manual = true)
+    }
+
+    private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
+        runOnUiThread { render(latestState) }
+    }
+
+    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
+        runOnUiThread { render(latestState) }
+    }
+
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode != ShizukuPermissionHelper.REQUEST_CODE_SHIZUKU) return@OnRequestPermissionResultListener
+        runOnUiThread {
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                runShizukuReadLogsGrant()
+            } else {
+                shizukuGrantInFlight = false
+                render(latestState)
+                toast("Shizuku permission denied")
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(buildRootLayout())
+        requestNeededPermissions()
+        startRingService()
+
+        runCatching {
+            Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
+            Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
+            Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+        }
+
+        lifecycleScope.launch {
+            RingForegroundService.state.collect { st ->
+                latestState = st
+                render(st)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        runCatching {
+            Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener)
+            Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
+            Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        }
+        super.onDestroy()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        RingForegroundService.instance?.ensureHidMonitorStarted()
+        render(latestState)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            if (RingForegroundService.instance?.onForegroundRingKeyDown(event) == true) return true
+        } else if (event.action == KeyEvent.ACTION_UP) {
+            val dev = event.device
+            if (dev != null && dev.isExternal && dev.name.orEmpty().contains("SR116", ignoreCase = true)) {
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (RingForegroundService.instance?.onForegroundRingTouch(ev) == true) {
+            return true
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun startRingService() {
+        ContextCompat.startForegroundService(this, Intent(this, RingForegroundService::class.java))
+    }
+
+    private fun requestNeededPermissions() {
+        val perms = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= 31) {
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
+        }
+        perms.add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) permissionLauncher.launch(missing.toTypedArray())
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestIgnoreBatteryOptimizations() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    },
+                )
+            }
+        } else {
+            toast("Battery optimization already unrestricted")
+        }
+    }
+
+    private fun buildRootLayout(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COLOR_BG)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            fitsSystemWindows = true
+        }
+
+        // Top cosmic status bar
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(14), dp(16), dp(10))
+        }
+        val brand = TextView(this).apply {
+            text = "Ringly"
+            textSize = 22f
+            setTextColor(COLOR_TEXT)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tvRingPill = makeStatusPill("Ring OFF")
+        tvRelayPill = makeStatusPill("Paseo")
+        tvBudsPill = makeStatusPill("Buds")
+
+        header.addView(brand)
+        header.addView(tvRingPill, wrapLp(left = 6))
+        header.addView(tvRelayPill, wrapLp(left = 6))
+        header.addView(tvBudsPill, wrapLp(left = 6))
+        root.addView(header)
+
+        // Content container: 0 = Platforms (left), 1 = Orbit (middle), 2 = Settings (right)
+        val contentFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val tabs = listOf(
+            wrapScroll(buildPlatformsTab()),
+            wrapScroll(buildOrbitTab()),
+            wrapScroll(buildSettingsTab()),
+        )
+        tabs.forEachIndexed { idx, v ->
+            v.visibility = if (idx == 1) View.VISIBLE else View.GONE
+            tabContainers.add(v)
+            contentFrame.addView(v)
+        }
+        root.addView(contentFrame)
+
+        // Bottom 3-tab navigation dock: Platforms (left) | Orbit (middle) | Settings (right)
+        val navBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(COLOR_NAV_BG)
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            gravity = Gravity.CENTER
+            elevation = dp(8).toFloat()
+        }
+        val labels = listOf("Platforms", "Orbit", "Settings")
+        labels.forEachIndexed { idx, label ->
+            val tv = TextView(this).apply {
+                text = label
+                textSize = 13.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(11), dp(8), dp(11))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(dp(4), 0, dp(4), 0)
+                }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    selectTab(idx)
+                }
+            }
+            attachPressScale(tv)
+            tabButtons.add(tv)
+            navBar.addView(tv)
+        }
+        root.addView(navBar)
+        selectTab(1)
+        return root
+    }
+
+    private fun selectTab(index: Int) {
+        activeTab = index
+        tabContainers.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.GONE }
+        tabButtons.forEachIndexed { i, tv ->
+            val selected = i == index
+            tv.setTextColor(if (selected) COLOR_EMERALD else COLOR_MUTED)
+            tv.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            tv.background = makeRippleSurface(
+                fillColor = if (selected) COLOR_TAB_ACTIVE else Color.TRANSPARENT,
+                strokeColor = if (selected) COLOR_TEAL_BORDER else Color.TRANSPARENT,
+                radiusDp = 12,
+                rippleColor = COLOR_RIPPLE_CYAN,
+            )
+        }
+    }
+
+    // --- TAB 0 (LEFT): PLATFORMS (3 Enable/Disable + Priority Order) ---
+
+    private fun buildPlatformsTab(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(6), dp(16), dp(22))
+        }
+
+        val voiceCard = makeCard()
+        voiceCard.addView(makeSectionLabel("LANGUAGE & INPUT & OUTPUT"))
+        val (langRow, langVal) = makePickerRow("Spoken Language (IT / EN · synced)", "Auto (IT / EN)") {
+            showVoiceLanguagePicker()
+        }
+        tvVoiceLangVal = langVal
+        voiceCard.addView(langRow, marginLp(top = 6))
+
+        voiceCard.addView(
+            TextView(this).apply {
+                text = "MICROPHONE PRIORITY (AUTO-FALLBACK)"
+                textSize = 10.5f
+                setTextColor(COLOR_MUTED)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                letterSpacing = 0.07f
+                setPadding(dp(2), dp(12), dp(2), dp(4))
+            },
+        )
+        micOrderContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        voiceCard.addView(micOrderContainer)
+        rebuildMicOrderRows(MicSourceId.DEFAULT_ORDER, earbudsHasMic = false)
+
+        val (outRow, outVal) = makePickerRow("Voice Output Routing", SpeakPolicy.EARBUDS_ONLY.label) {
+            showOutputPolicyPicker()
+        }
+        tvPlatformsOutputVal = outVal
+        voiceCard.addView(outRow, marginLp(top = 10))
+        col.addView(voiceCard)
+
+        val prioHeader = TextView(this).apply {
+            text = "PLATFORM PRIORITY ORDER (FALLBACK TOP → BOTTOM)"
+            textSize = 11f
+            setTextColor(COLOR_CYAN)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            letterSpacing = 0.08f
+            setPadding(dp(4), dp(14), dp(4), dp(2))
+        }
+        col.addView(prioHeader)
+
+        platformListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        col.addView(platformListContainer)
+        rebuildPlatformCards(VoicePlatformId.DEFAULT_ORDER)
+
+        return col
+    }
+
+    private fun rebuildPlatformCards(order: List<VoicePlatformId>) {
+        val normalized = VoicePlatformId.normalize(order)
+        val sig = normalized.joinToString(",") { it.id }
+        if (sig == lastPlatformOrderSig && platformListContainer.childCount == normalized.size) return
+        lastPlatformOrderSig = sig
+
+        val savedUrl = etPaseoUrl?.text?.toString()
+        val savedKey = etGeminiKey?.text?.toString()
+
+        platformListContainer.removeAllViews()
+        platformSwitches.clear()
+        tvPaseoStatus = null
+        etPaseoUrl = null
+        btnPaseoConnect = null
+        tvPaseoModelVal = null
+        rowPaseoAccount = null
+        tvPaseoAccountVal = null
+        tvPaseoThinkingVal = null
+        tvPaseoTtsVal = null
+        tvPaseoProjectVal = null
+        tvPaseoAutoArchiveVal = null
+        rowPaseoIdleAction = null
+        tvPaseoIdleActionVal = null
+        etGeminiKey = null
+        tvGeminiModelVal = null
+        tvGeminiThinkingVal = null
+        tvGeminiTestStatus = null
+
+        normalized.forEachIndexed { idx, plat ->
+            val card = makeCard(topMarginDp = 10)
+
+            // Header row: #Rank badge + Name/Subtitle + Up/Down reorder + Enable switch
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val rankBadge = TextView(this).apply {
+                text = "#${idx + 1}"
+                textSize = 12f
+                setTextColor(COLOR_CYAN)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = makeRoundedRect(withAlpha(COLOR_CYAN, 0x24), withAlpha(COLOR_CYAN, 0x77), 8)
+            }
+            val titleCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(10)
+                    marginEnd = dp(6)
+                }
+            }
+            titleCol.addView(
+                TextView(this).apply {
+                    text = plat.label
+                    textSize = 15.5f
+                    setTextColor(COLOR_TEXT)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+            )
+            titleCol.addView(
+                TextView(this).apply {
+                    text = plat.subtitle
+                    textSize = 11.5f
+                    setTextColor(COLOR_MUTED)
+                    maxLines = 2
+                },
+            )
+            val btnUp = makeSmallIconButton("↑", enabled = idx > 0) {
+                movePlatformPriority(idx, -1)
+            }
+            val btnDown = makeSmallIconButton("↓", enabled = idx < normalized.size - 1) {
+                movePlatformPriority(idx, 1)
+            }
+            val sw = makeStyledSwitch { checked ->
+                if (!syncingControls) {
+                    val cur = latestState.settings
+                    val updated = when (plat) {
+                        VoicePlatformId.PASEO -> cur.copy(paseoEnabled = checked)
+                        VoicePlatformId.PHONE_ASSISTANT -> cur.copy(phoneAssistantEnabled = checked)
+                        VoicePlatformId.GEMINI_API -> cur.copy(geminiApiEnabled = checked)
+                    }
+                    RingForegroundService.instance?.updateSettings(updated)
+                }
+            }
+            platformSwitches[plat] = sw
+
+            topRow.addView(rankBadge)
+            topRow.addView(titleCol)
+            topRow.addView(btnUp, wrapLp(right = 4))
+            topRow.addView(btnDown, wrapLp(right = 6))
+            topRow.addView(sw)
+            card.addView(topRow)
+
+            when (plat) {
+                VoicePlatformId.PASEO -> {
+                    val statusTv = TextView(this).apply {
+                        text = "Not paired yet — paste your Paseo pairing URL"
+                        textSize = 12.5f
+                        setTextColor(COLOR_GREY_OFF)
+                        setPadding(0, dp(8), 0, dp(8))
+                    }
+                    val urlEt = makeEditText("Paste Paseo pairing URL (relay://…)", password = true).apply {
+                        if (!savedUrl.isNullOrBlank()) setText(savedUrl)
+                    }
+                    tvPaseoStatus = statusTv
+                    etPaseoUrl = urlEt
+                    card.addView(statusTv)
+                    card.addView(urlEt)
+
+                    val btns = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            topMargin = dp(10)
+                        }
+                    }
+                    btns.addView(
+                        makeSecondaryButton("Paste") {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+                            if (clip.isNotEmpty()) {
+                                etPaseoUrl?.setText(clip)
+                                toast("Pasted pairing URL")
+                            } else {
+                                toast("Clipboard is empty")
+                            }
+                        },
+                        weightLp(1f, right = 6),
+                    )
+                    val paseoBtn = makeGradientButton("Connect", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+                        if (latestState.relayState == "connected") {
+                            toast("Paseo Relay is already connected")
+                        } else {
+                            val url = etPaseoUrl?.text?.toString()?.trim().orEmpty()
+                            if (url.isEmpty()) {
+                                toast("Paste a Paseo pairing URL first")
+                            } else {
+                                RingForegroundService.instance?.updateSettings(
+                                    latestState.settings.copy(paseoPairingUrl = url, paseoEnabled = true),
+                                    reconnectRelay = true,
+                                    syncToPaseo = false,
+                                )
+                                toast("Saved securely — connecting…")
+                            }
+                        }
+                    }
+                    btnPaseoConnect = paseoBtn
+                    btns.addView(paseoBtn, weightLp(1.25f, right = 6))
+                    btns.addView(
+                        makeSecondaryButton("Disconnect") {
+                            RingForegroundService.instance?.disconnectRelay()
+                        },
+                        weightLp(1f),
+                    )
+                    card.addView(btns)
+
+                    val (mRow, mVal) = makePickerRow("Paseo Agent Model", "Auto") { showPaseoModelPicker() }
+                    val (accRow, accVal) = makePickerRow("Paseo Account", "Auto") {
+                        showPaseoAccountPicker()
+                    }
+                    accRow.visibility = View.GONE
+                    val (tRow, tVal) = makePickerRow("Paseo Thinking Level", "Auto") { showPaseoThinkingPicker() }
+                    val (ttsRow, ttsVal) = makePickerRow("Voice Synthesis Engine", TtsEngineMode.PHONE_NEURAL.label) {
+                        showTtsEnginePicker()
+                    }
+                    val (projRow, projVal) = makePickerRow("Ringly Session Project", "/") {
+                        showPaseoProjectPicker()
+                    }
+                    val (archRow, archVal) = makePickerRow("Idle Ringly Chat Timeout", formatAutoArchive(30)) {
+                        showPaseoAutoArchivePicker()
+                    }
+                    val (idleActRow, idleActVal) = makePickerRow("When Idle Chat Expires", "Archive chat") {
+                        showPaseoIdleActionPicker()
+                    }
+                    tvPaseoModelVal = mVal
+                    rowPaseoAccount = accRow
+                    tvPaseoAccountVal = accVal
+                    tvPaseoThinkingVal = tVal
+                    tvPaseoTtsVal = ttsVal
+                    tvPaseoProjectVal = projVal
+                    tvPaseoAutoArchiveVal = archVal
+                    rowPaseoIdleAction = idleActRow
+                    tvPaseoIdleActionVal = idleActVal
+
+                    card.addView(mRow, marginLp(top = 10))
+                    card.addView(accRow, marginLp(top = 8))
+                    card.addView(tRow, marginLp(top = 8))
+                    card.addView(ttsRow, marginLp(top = 8))
+                    card.addView(projRow, marginLp(top = 8))
+                    card.addView(archRow, marginLp(top = 8))
+                    card.addView(idleActRow, marginLp(top = 8))
+                    card.addView(
+                        makeSecondaryButton("Refresh Paseo Models") {
+                            RingForegroundService.instance?.refreshPaseoModels()
+                            toast("Refreshing models from Paseo…")
+                        },
+                        marginLp(top = 8),
+                    )
+                }
+
+                VoicePlatformId.PHONE_ASSISTANT -> {
+                    card.addView(
+                        TextView(this).apply {
+                            text = "Launches your phone's built-in Gemini Assistant overlay whenever higher-priority platforms are offline or disabled."
+                            textSize = 12f
+                            setTextColor(COLOR_MUTED)
+                            setPadding(0, dp(8), 0, 0)
+                        },
+                    )
+                }
+
+                VoicePlatformId.GEMINI_API -> {
+                    val keyEt = makeEditText("Gemini API key (stored encrypted locally)", password = true).apply {
+                        if (!savedKey.isNullOrBlank()) setText(savedKey)
+                    }
+                    etGeminiKey = keyEt
+                    card.addView(keyEt, marginLp(top = 10))
+
+                    val gemBtns = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            topMargin = dp(10)
+                        }
+                    }
+                    gemBtns.addView(
+                        makeGradientButton("Save Key", COLOR_TEAL, COLOR_CYAN, COLOR_DARK_INK) {
+                            val key = etGeminiKey?.text?.toString()?.trim().orEmpty()
+                            RingForegroundService.instance?.updateSettings(
+                                latestState.settings.copy(geminiApiKey = key),
+                                syncToPaseo = false,
+                            )
+                            toast(if (key.isNotEmpty()) "API key saved in Android Keystore" else "API key cleared")
+                        },
+                        weightLp(1f, right = 6),
+                    )
+                    gemBtns.addView(
+                        makeSecondaryButton("Test & Sync") {
+                            val key = etGeminiKey?.text?.toString()?.trim().orEmpty()
+                            if (key != latestState.settings.geminiApiKey) {
+                                RingForegroundService.instance?.updateSettings(
+                                    latestState.settings.copy(geminiApiKey = key),
+                                    syncToPaseo = false,
+                                )
+                            }
+                            RingForegroundService.instance?.testGeminiConnection()
+                        },
+                        weightLp(1f, left = 6),
+                    )
+                    card.addView(gemBtns)
+
+                    val testTv = TextView(this).apply {
+                        text = ""
+                        textSize = 12f
+                        setTextColor(COLOR_MUTED)
+                        setPadding(0, dp(6), 0, dp(4))
+                    }
+                    tvGeminiTestStatus = testTv
+                    card.addView(testTv)
+
+                    val (gmRow, gmVal) = makePickerRow("Gemini API Model", "gemini-4-neon") {
+                        showGeminiModelPicker()
+                    }
+                    val (gtRow, gtVal) = makePickerRow("Gemini Thinking Level", "Auto") {
+                        showGeminiThinkingPicker()
+                    }
+                    tvGeminiModelVal = gmVal
+                    tvGeminiThinkingVal = gtVal
+                    card.addView(gmRow, marginLp(top = 4))
+                    card.addView(gtRow, marginLp(top = 8))
+                }
+            }
+
+            platformListContainer.addView(card)
+        }
+    }
+
+    private fun movePlatformPriority(index: Int, delta: Int) {
+        val cur = VoicePlatformId.normalize(latestState.settings.platformPriority).toMutableList()
+        val target = index + delta
+        if (target !in cur.indices) return
+        val item = cur.removeAt(index)
+        cur.add(target, item)
+        RingForegroundService.instance?.updateSettings(latestState.settings.copy(platformPriority = cur))
+    }
+
+    // --- TAB 1 (MIDDLE — DEFAULT): ORBIT ---
+
+    private fun buildOrbitTab(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(6), dp(16), dp(22))
+            clipChildren = false
+            clipToPadding = false
+        }
+
+        // Saturn Hero Card
+        val heroCard = makeCard().apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(16), dp(10), dp(16), dp(16))
+        }
+        saturnRingView = SaturnRingView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(188))
+        }
+        tvHeroTitle = TextView(this).apply {
+            text = "SR116 Smart Ring"
+            textSize = 18f
+            setTextColor(COLOR_TEXT)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+        tvHeroSub = TextView(this).apply {
+            text = "Searching for SR116-07A9…"
+            textSize = 12.5f
+            setTextColor(COLOR_MUTED)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(3), 0, dp(12))
+        }
+        val heroActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        heroActions.addView(
+            makeGradientButton("Sync Now", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+                RingForegroundService.instance?.syncAllHealthHistory()
+                toast("Syncing vitals & sleep…")
+            },
+            weightLp(1f, right = 6),
+        )
+        btnFindRing = makeSecondaryButton("Find Ring") {
+            RingForegroundService.instance?.toggleFindRing()
+        }
+        heroActions.addView(btnFindRing, weightLp(1f, left = 6))
+
+        heroCard.addView(saturnRingView)
+        heroCard.addView(tvHeroTitle)
+        heroCard.addView(tvHeroSub)
+        heroCard.addView(heroActions)
+        col.addView(heroCard)
+
+        // Clickable 2x2 Cosmic Vitals Grid (opens LoraFit-style chronological charts + Measure Now + Periodic Interval)
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12)
+            }
+        }
+        val (stepsCard, stepsVal, stepsSub) = makeVitalTile("STEPS TODAY", COLOR_EMERALD) {
+            showHealthDetailDialog("steps")
+        }
+        tvMetricSteps = stepsVal
+        tvMetricStepsSub = stepsSub
+        val (hrCard, hrVal, hrSub) = makeVitalTile("HEART RATE", COLOR_CYAN) {
+            showHealthDetailDialog("hr")
+        }
+        tvMetricHr = hrVal
+        tvMetricHrSub = hrSub
+        row1.addView(stepsCard, weightLp(1f, right = 6, matchHeight = true))
+        row1.addView(hrCard, weightLp(1f, left = 6, matchHeight = true))
+        col.addView(row1)
+
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12)
+            }
+        }
+        val (spo2Card, spo2Val, spo2Sub) = makeVitalTile("BLOOD OXYGEN", COLOR_TEAL_BRIGHT) {
+            showHealthDetailDialog("spo2")
+        }
+        tvMetricSpo2 = spo2Val
+        tvMetricSpo2Sub = spo2Sub
+        val (sleepCard, sleepVal, sleepSub) = makeVitalTile("SLEEP TRACKER", COLOR_ICE_BLUE) {
+            showHealthDetailDialog("sleep")
+        }
+        tvMetricSleep = sleepVal
+        tvMetricSleepSub = sleepSub
+        row2.addView(spo2Card, weightLp(1f, right = 6, matchHeight = true))
+        row2.addView(sleepCard, weightLp(1f, left = 6, matchHeight = true))
+        col.addView(row2)
+
+        // Health Connect Card (Automatic Daily Export + Manual Export)
+        val hcCard = makeCard(topMarginDp = 12)
+        hcCard.addView(makeSectionLabel("ANDROID HEALTH CONNECT"))
+        val (hcAutoRow, hcSw) = makeSwitchRow("Auto-export health data daily") { checked ->
+            if (!syncingControls) {
+                RingForegroundService.instance?.updateSettings(
+                    latestState.settings.copy(autoHealthExportDaily = checked),
+                )
+            }
+        }
+        swAutoHcDaily = hcSw
+        tvSyncBadge = TextView(this).apply {
+            text = "Syncs automatically to Ringly & daily to Health Connect"
+            textSize = 12f
+            setTextColor(COLOR_MUTED)
+            setPadding(0, dp(2), 0, dp(10))
+        }
+        val btnHc = makeGradientButton("Export to Health Connect Now", COLOR_TEAL, COLOR_CYAN, COLOR_DARK_INK) {
+            lifecycleScope.launch {
+                val granted = HealthConnectExporter.hasAllPermissions(this@MainActivity)
+                if (!granted) {
+                    runCatching { healthConnectLauncher.launch(HealthConnectExporter.REQUIRED_PERMISSIONS) }
+                        .onFailure { toast("Health Connect not available on this phone") }
+                } else {
+                    RingForegroundService.instance?.exportHealthConnect(manual = true)
+                    toast("Exporting vitals to Health Connect…")
+                }
+            }
+        }
+        hcCard.addView(hcAutoRow)
+        hcCard.addView(tvSyncBadge)
+        hcCard.addView(btnHc)
+        col.addView(hcCard)
+
+        return col
+    }
+
+    // --- TAB 2 (RIGHT): SETTINGS (Ring + Mic/Output Priority + Tap Remapper — NO Voice Test Panel) ---
+
+    private fun buildSettingsTab(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(6), dp(16), dp(22))
+        }
+
+        // Ring Hardware Card
+        val hwCard = makeCard()
+        hwCard.addView(makeSectionLabel("SR116 RING HARDWARE"))
+        tvRingDetail = TextView(this).apply {
+            text = "Device: Searching…"
+            textSize = 13.5f
+            setTextColor(COLOR_TEXT)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        tvPhysicalTapStatus = TextView(this).apply {
+            text = "Physical Tap Capture: Checking…"
+            textSize = 12f
+            setTextColor(COLOR_EMERALD)
+            setPadding(0, 0, 0, dp(10))
+        }
+        hwCard.addView(tvRingDetail)
+        hwCard.addView(tvPhysicalTapStatus)
+
+        tapGrantRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            }
+            visibility = View.GONE
+        }
+        btnShizukuGrant = makeGradientButton("Grant via Shizuku", COLOR_EMERALD, COLOR_CYAN, COLOR_DARK_INK) {
+            onGrantViaShizukuClicked()
+        }
+        val btnCopyAdb = makeSecondaryButton("Copy ADB") {
+            copyAdbGrantCommand()
+        }
+        tapGrantRow.addView(btnShizukuGrant, weightLp(1.45f, right = 6))
+        tapGrantRow.addView(btnCopyAdb, weightLp(0.95f))
+        hwCard.addView(tapGrantRow)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        btnRingConnect = makeGradientButton("Connect", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+            if (latestState.ringConnected) {
+                toast("SR116 is already connected")
+            } else {
+                RingForegroundService.instance?.connectRing()
+                toast("Connecting to SR116…")
+            }
+        }
+        btnRow.addView(btnRingConnect, weightLp(1.1f, right = 6))
+        btnRow.addView(
+            makeSecondaryButton("Disconnect") {
+                RingForegroundService.instance?.disconnectRing()
+                toast("Disconnected ring")
+            },
+            weightLp(1f, right = 6),
+        )
+        btnRow.addView(
+            makeSecondaryButton("Battery") {
+                requestIgnoreBatteryOptimizations()
+            },
+            weightLp(0.9f),
+        )
+        hwCard.addView(btnRow)
+        col.addView(hwCard)
+
+        // Ring Button & Tap Remapper Card
+        val tapCard = makeCard(topMarginDp = 12)
+        tapCard.addView(makeSectionLabel("RING BUTTON & TAP REMAPPER (SYNCED)"))
+        val (rowHold, holdVal) = makePickerRow("Hold Button", GestureAction.PASEO_PTT.label) {
+            showGesturePicker("Hold Button") { act ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(holdAction = act))
+            }
+        }
+        val (row1, v1) = makePickerRow("1x Single Tap", GestureAction.MEDIA_PLAY_PAUSE.label) {
+            showGesturePicker("1x Single Tap") { act ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap1Action = act))
+            }
+        }
+        val (row2, v2) = makePickerRow("2x Double Tap", GestureAction.MEDIA_NEXT.label) {
+            showGesturePicker("2x Double Tap") { act ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap2Action = act))
+            }
+        }
+        val (row3, v3) = makePickerRow("3x Triple Tap", GestureAction.SYSTEM_ASSISTANT.label) {
+            showGesturePicker("3x Triple Tap") { act ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap3Action = act))
+            }
+        }
+        val (row4, v4) = makePickerRow("4x Quadruple Tap", GestureAction.TASKER_ONLY.label) {
+            showGesturePicker("4x Quadruple Tap") { act ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap4Action = act))
+            }
+        }
+        tvRowHoldVal = holdVal
+        tvRowTap1Val = v1
+        tvRowTap2Val = v2
+        tvRowTap3Val = v3
+        tvRowTap4Val = v4
+
+        tapCard.addView(rowHold, marginLp(top = 4))
+        tapCard.addView(row1, marginLp(top = 8))
+        tapCard.addView(row2, marginLp(top = 8))
+        tapCard.addView(row3, marginLp(top = 8))
+        tapCard.addView(row4, marginLp(top = 8))
+
+        val lockRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(6), dp(2), dp(6))
+        }
+        val lockTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            }
+        }
+        lockTextCol.addView(
+            TextView(this).apply {
+                text = "Taps (1x–4x) only when screen is locked"
+                textSize = 13f
+                setTextColor(COLOR_TEXT)
+            },
+        )
+        lockTextCol.addView(
+            TextView(this).apply {
+                text = "Turns ring HID off while unlocked — Hold still works anytime"
+                textSize = 11f
+                setTextColor(COLOR_MUTED)
+                setPadding(0, dp(2), 0, 0)
+            },
+        )
+        swTapsOnlyWhenLocked = makeStyledSwitch { checked ->
+            if (!syncingControls) {
+                RingForegroundService.instance?.updateSettings(
+                    latestState.settings.copy(tapsOnlyWhenLocked = checked),
+                )
+            }
+        }
+        lockRow.addView(lockTextCol)
+        lockRow.addView(swTapsOnlyWhenLocked)
+        tapCard.addView(lockRow, marginLp(top = 10))
+
+        val (taskerRow, taskerSw) = makeSwitchRow("Broadcast Tasker intents (com.ringly.TAP_1..4)") { checked ->
+            if (!syncingControls) {
+                RingForegroundService.instance?.updateSettings(
+                    latestState.settings.copy(taskerBroadcastsEnabled = checked),
+                )
+            }
+        }
+        swTasker = taskerSw
+        tapCard.addView(taskerRow, marginLp(top = 4))
+
+        val taskerGuide = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = makeRoundedRect(COLOR_INPUT, COLOR_CARD_BORDER, 12)
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = "TASKER QUICK SETUP"
+                    textSize = 10.5f
+                    setTextColor(COLOR_CYAN)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    letterSpacing = 0.08f
+                },
+            )
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = "1. Open Tasker → Profiles → + → Event → System → Intent Received\n" +
+                        "2. Set Action to com.ringly.TAP_1 (or TAP_2, TAP_3, TAP_4, HOLD_START, HOLD_END)\n" +
+                        "3. Go back and link any Task (optional vars: %tap_count, %battery, %steps, %hr)"
+                    textSize = 11.5f
+                    setTextColor(COLOR_MUTED)
+                    setLineSpacing(dp(2).toFloat(), 1.15f)
+                    setPadding(0, dp(4), 0, 0)
+                },
+            )
+        }
+        tapCard.addView(taskerGuide, marginLp(top = 6))
+
+        val testRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        }
+        for (n in 1..4) {
+            testRow.addView(
+                makeSecondaryButton("Test ${n}x") {
+                    RingForegroundService.instance?.handleRingTap(n, source = "ui_test")
+                    toast("Triggered ${n}x tap")
+                },
+                weightLp(1f, right = if (n < 4) 6 else 0),
+            )
+        }
+        tapCard.addView(testRow)
+        col.addView(tapCard)
+
+        return col
+    }
+
+    private fun rebuildMicOrderRows(order: List<MicSourceId>, earbudsHasMic: Boolean) {
+        val normalized = MicSourceId.normalize(order)
+        val sig = normalized.joinToString(",") { it.id } + "|$earbudsHasMic"
+        if (sig == lastMicOrderSig && micOrderContainer.childCount == normalized.size) return
+        lastMicOrderSig = sig
+
+        micOrderContainer.removeAllViews()
+        normalized.forEachIndexed { idx, src ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = makeRoundedRect(COLOR_SURFACE, COLOR_SURFACE_BORDER, 12)
+            }
+            val rank = TextView(this).apply {
+                text = "#${idx + 1}"
+                textSize = 11.5f
+                setTextColor(COLOR_EMERALD)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(7), dp(3), dp(7), dp(3))
+                background = makeRoundedRect(withAlpha(COLOR_EMERALD, 0x22), withAlpha(COLOR_EMERALD, 0x66), 7)
+            }
+            val infoCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(10)
+                    marginEnd = dp(6)
+                }
+            }
+            val titleSuffix = if (src == MicSourceId.EARBUDS) {
+                if (earbudsHasMic) " · Mic Ready" else " · No Mic Detected"
+            } else {
+                ""
+            }
+            infoCol.addView(
+                TextView(this).apply {
+                    text = src.label + titleSuffix
+                    textSize = 13.5f
+                    setTextColor(COLOR_TEXT)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+            )
+            infoCol.addView(
+                TextView(this).apply {
+                    text = src.detail
+                    textSize = 11f
+                    setTextColor(COLOR_MUTED)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+            )
+            val btnUp = makeSmallIconButton("↑", enabled = idx > 0) { moveMicOrder(idx, -1) }
+            val btnDown = makeSmallIconButton("↓", enabled = idx < normalized.size - 1) { moveMicOrder(idx, 1) }
+
+            row.addView(rank)
+            row.addView(infoCol)
+            row.addView(btnUp, wrapLp(right = 4))
+            row.addView(btnDown)
+            micOrderContainer.addView(row, marginLp(top = if (idx == 0) 0 else 8))
+        }
+    }
+
+    private fun moveMicOrder(index: Int, delta: Int) {
+        val cur = MicSourceId.normalize(latestState.settings.micInputOrder).toMutableList()
+        val target = index + delta
+        if (target !in cur.indices) return
+        val item = cur.removeAt(index)
+        cur.add(target, item)
+        RingForegroundService.instance?.updateSettings(latestState.settings.copy(micInputOrder = cur))
+    }
+
+    // --- LoraFit-Style Chronological Graphical Health Detail Dialog ---
+
+    private fun showHealthDetailDialog(metric: String) {
+        val svc = RingForegroundService.instance ?: return
+        val cfg = latestState.settings
+
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            background = makeRoundedRect(COLOR_CARD, COLOR_TEAL_BORDER, 22)
+        }
+
+        val titleText = when (metric) {
+            "hr" -> "Heart Rate"
+            "spo2" -> "Blood Oxygen (SpO2)"
+            "steps" -> "Daily Steps"
+            else -> "Sleep Tracker"
+        }
+
+        val headRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headRow.addView(
+            TextView(this).apply {
+                text = titleText
+                textSize = 20f
+                setTextColor(COLOR_TEXT)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            },
+        )
+        headRow.addView(
+            makeSecondaryButton("Close") { dialog.dismiss() }.apply {
+                minHeight = dp(36)
+                minimumHeight = dp(36)
+                setPadding(dp(14), dp(6), dp(14), dp(6))
+            },
+        )
+        root.addView(headRow)
+
+        val kpiRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12)
+            }
+        }
+
+        val chartView = HealthChartView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200)).apply {
+                topMargin = dp(12)
+            }
+            background = makeRoundedRect(COLOR_INPUT, COLOR_CARD_BORDER, 14)
+        }
+
+        val readingsList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        when (metric) {
+            "hr", "spo2" -> {
+                val points: List<Pair<Long, Double>> = when (metric) {
+                    "hr" -> svc.getHeartRateHistory().map { it.timestampMs to it.bpm.toDouble() }
+                    else -> svc.getSpo2History().map { it.timestampMs to it.percent.toDouble() }
+                }
+                val unit = if (metric == "hr") "bpm" else "%"
+                val fmt: (Double) -> String = { "${it.toInt()}" }
+
+                val minV = points.minOfOrNull { it.second }
+                val avgV = if (points.isNotEmpty()) points.map { it.second }.average() else null
+                val maxV = points.maxOfOrNull { it.second }
+
+                kpiRow.addView(makeMiniKpi("MIN", minV?.let { "${fmt(it)} $unit" } ?: "--", COLOR_CYAN), weightLp(1f, right = 6))
+                kpiRow.addView(makeMiniKpi("AVG", avgV?.let { "${fmt(it)} $unit" } ?: "--", COLOR_EMERALD), weightLp(1f, right = 6))
+                kpiRow.addView(makeMiniKpi("MAX", maxV?.let { "${fmt(it)} $unit" } ?: "--", COLOR_ICE_BLUE), weightLp(1f))
+
+                // Group chronologically by hour into LoraFit-style Min/Avg/Max range bars
+                val grouped = LinkedHashMap<String, MutableList<Double>>()
+                points.forEach { (ts, v) ->
+                    val key = hourBucketFmt.format(Date(ts))
+                    grouped.getOrPut(key) { ArrayList() }.add(v)
+                }
+                val bars = grouped.entries.toList().takeLast(14).map { (k, vals) ->
+                    HealthChartView.RangeBar(
+                        label = k.takeLast(2) + "h",
+                        min = vals.min(),
+                        max = vals.max(),
+                        avg = vals.average(),
+                    )
+                }
+                chartView.setRangeData(bars, unit, 0)
+
+                points.reversed().take(12).forEach { (ts, v) ->
+                    readingsList.addView(makeReadingRow(timeFmt.format(Date(ts)), "${fmt(v)} $unit"))
+                }
+            }
+
+            "steps" -> {
+                val days = svc.getStepsHistory().takeLast(10)
+                val today = days.lastOrNull()
+                kpiRow.addView(makeMiniKpi("STEPS", today?.steps?.toString() ?: "--", COLOR_EMERALD), weightLp(1f, right = 6))
+                kpiRow.addView(makeMiniKpi("KCAL", today?.let { "${it.calories}" } ?: "--", COLOR_CYAN), weightLp(1f, right = 6))
+                kpiRow.addView(makeMiniKpi("DIST", today?.let { "${it.distanceMeters} m" } ?: "--", COLOR_ICE_BLUE), weightLp(1f))
+
+                chartView.setColumnData(
+                    days.map {
+                        HealthChartView.ColumnBar(
+                            label = it.date.takeLast(5),
+                            value = it.steps.toDouble(),
+                            displayValue = "${it.steps}",
+                        )
+                    },
+                )
+                days.reversed().forEach {
+                    readingsList.addView(makeReadingRow(it.date, "${it.steps} steps · ${it.calories} kcal"))
+                }
+            }
+
+            else -> {
+                val sleeps = svc.getSleepHistory().takeLast(10)
+                val latest = sleeps.lastOrNull()
+                kpiRow.addView(makeMiniKpi("DEEP", "${latest?.deepMinutes ?: 0}m", COLOR_TEAL), weightLp(1f, right = 4))
+                kpiRow.addView(makeMiniKpi("LIGHT", "${latest?.lightMinutes ?: 0}m", COLOR_EMERALD), weightLp(1f, right = 4))
+                kpiRow.addView(makeMiniKpi("REM", "${latest?.remMinutes ?: 0}m", COLOR_CYAN), weightLp(1f, right = 4))
+                kpiRow.addView(makeMiniKpi("AWAKE", "${latest?.awakeMinutes ?: 0}m", COLOR_GREY_OFF), weightLp(1f))
+
+                chartView.setSleepData(
+                    sleeps.map {
+                        HealthChartView.SleepBar(
+                            label = it.date.takeLast(5),
+                            deepMin = it.deepMinutes,
+                            lightMin = it.lightMinutes,
+                            remMin = it.remMinutes,
+                            awakeMin = it.awakeMinutes,
+                        )
+                    },
+                )
+                sleeps.reversed().forEach {
+                    val h = it.totalMinutes / 60
+                    val m = it.totalMinutes % 60
+                    readingsList.addView(makeReadingRow(it.date, "${h}h ${m}m (D ${it.deepMinutes}m · L ${it.lightMinutes}m · R ${it.remMinutes}m)"))
+                }
+            }
+        }
+
+        root.addView(kpiRow)
+        root.addView(chartView)
+
+        // On-Demand Measure Now + Periodic Interval Picker
+        val measureLabel = measureLabelFor(metric)
+        val isMeasuringNow = isMetricMeasuring(latestState, metric)
+        val measureBtn = makeGradientButton(
+            if (isMeasuringNow) "Measuring..." else measureLabel,
+            COLOR_EMERALD,
+            COLOR_CYAN,
+            COLOR_DARK_INK,
+        ) {
+            when (metric) {
+                "hr" -> svc.startHeartRateMeasurement()
+                "spo2" -> svc.startSpo2Measurement()
+                else -> svc.syncAllHealthHistory()
+            }
+            toast("Measuring...")
+        }
+        activeHealthDialogMetric = metric
+        activeHealthMeasureBtn = measureBtn
+        updateMeasureButtonVisual(measureBtn, metric, isMeasuringNow)
+        root.addView(measureBtn, marginLp(top = 12))
+
+        val currentInterval = when (metric) {
+            "hr" -> cfg.hrIntervalMin
+            "spo2" -> cfg.spo2IntervalMin
+            else -> cfg.stepsSyncIntervalMin
+        }
+        var intValRef: TextView? = null
+        val (intRow, intVal) = makePickerRow("Auto-Measure Interval (synced)", formatInterval(currentInterval)) {
+            showIntervalPicker(titleText) { mins ->
+                val cur = latestState.settings
+                val next = when (metric) {
+                    "hr" -> cur.copy(hrIntervalMin = mins)
+                    "spo2" -> cur.copy(spo2IntervalMin = mins)
+                    else -> cur.copy(stepsSyncIntervalMin = mins)
+                }
+                svc.updateSettings(next)
+                intValRef?.text = formatInterval(mins)
+            }
+        }
+        intValRef = intVal
+        root.addView(intRow, marginLp(top = 10))
+
+        if (readingsList.childCount > 0) {
+            root.addView(
+                makeSectionLabel("CHRONOLOGICAL MEASUREMENTS").apply {
+                    setPadding(0, dp(12), 0, dp(4))
+                },
+            )
+            root.addView(readingsList)
+        }
+
+        val scroll = ScrollView(this).apply {
+            addView(root)
+        }
+        dialog.setContentView(scroll)
+        dialog.setOnDismissListener {
+            if (activeHealthDialogMetric == metric) {
+                activeHealthDialogMetric = null
+                activeHealthMeasureBtn = null
+            }
+        }
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        dialog.show()
+    }
+
+    private fun makeMiniKpi(label: String, value: String, color: Int): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        setPadding(dp(8), dp(9), dp(8), dp(9))
+        background = makeRoundedRect(COLOR_SURFACE, COLOR_SURFACE_BORDER, 12)
+        addView(
+            TextView(this@MainActivity).apply {
+                text = label
+                textSize = 10.5f
+                setTextColor(COLOR_MUTED)
+                typeface = Typeface.DEFAULT_BOLD
+            },
+        )
+        addView(
+            TextView(this@MainActivity).apply {
+                text = value
+                textSize = 14.5f
+                setTextColor(color)
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+            },
+        )
+    }
+
+    private fun makeReadingRow(leftText: String, rightText: String): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(12), dp(8), dp(12), dp(8))
+        background = makeRoundedRect(COLOR_SURFACE, COLOR_SURFACE_BORDER, 10)
+        layoutParams = marginLp(top = 6)
+        addView(
+            TextView(this@MainActivity).apply {
+                text = leftText
+                textSize = 12.5f
+                setTextColor(COLOR_MUTED)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            },
+        )
+        addView(
+            TextView(this@MainActivity).apply {
+                text = rightText
+                textSize = 13f
+                setTextColor(COLOR_EMERALD)
+                typeface = Typeface.DEFAULT_BOLD
+            },
+        )
+    }
+
+    // --- State Renderer ---
+
+    private fun render(st: RinglyUiState) {
+        syncingControls = true
+        try {
+            // Top status pills: strictly green = connected, grey = not connected
+            val ringText = when {
+                st.ringConnected && st.battery != null -> "Ring ${st.battery}%"
+                st.ringConnected -> "Ring ON"
+                else -> "Ring OFF"
+            }
+            updatePill(tvRingPill, ringText, if (st.ringConnected) COLOR_EMERALD else COLOR_GREY_OFF)
+
+            val relayActive = st.relayState == "connected"
+            val relayConnecting = st.relayState == "connecting"
+            updatePill(
+                tvRelayPill,
+                if (relayConnecting) "Paseo…" else "Paseo",
+                if (relayActive) COLOR_EMERALD else COLOR_GREY_OFF,
+            )
+            updatePill(tvBudsPill, "Buds", if (st.earbudsConnected) COLOR_EMERALD else COLOR_GREY_OFF)
+
+            // Tab 0: Platforms
+            tvVoiceLangVal.text = when (st.settings.voiceLanguage) {
+                "it" -> "Italiano"
+                "en" -> "English"
+                else -> "Auto (IT / EN)"
+            }
+            rebuildMicOrderRows(st.settings.micInputOrder, st.earbudsHasMic)
+            tvPlatformsOutputVal.text = st.settings.outputPolicy.label
+            rebuildPlatformCards(st.settings.platformPriority)
+
+            platformSwitches[VoicePlatformId.PASEO]?.isChecked = st.settings.paseoEnabled
+            platformSwitches[VoicePlatformId.PHONE_ASSISTANT]?.isChecked = st.settings.phoneAssistantEnabled
+            platformSwitches[VoicePlatformId.GEMINI_API]?.isChecked = st.settings.geminiApiEnabled
+
+            tvPaseoStatus?.apply {
+                text = when (st.relayState) {
+                    "connected" -> "Connected · ${st.relayDetail} (2-way synced)"
+                    "connecting" -> "Connecting to Paseo Relay…"
+                    else -> if (!st.settings.paseoEnabled) {
+                        "Disabled"
+                    } else if (st.settings.paseoPairingUrl.isBlank()) {
+                        "Not paired yet — paste Paseo pairing URL"
+                    } else {
+                        "Offline (${st.relayDetail.ifBlank { "reconnecting" }})"
+                    }
+                }
+                setTextColor(if (relayActive) COLOR_EMERALD else COLOR_GREY_OFF)
+            }
+            btnPaseoConnect?.let { btn ->
+                btn.text = when {
+                    relayActive -> "Connected"
+                    relayConnecting -> "Connecting…"
+                    else -> "Connect"
+                }
+                styleConnectButton(btn, connected = relayActive)
+            }
+            etPaseoUrl?.let { et ->
+                if (!et.hasFocus() && et.text.toString() != st.settings.paseoPairingUrl) {
+                    et.setText(st.settings.paseoPairingUrl)
+                }
+            }
+            val modelLabel = st.paseoModels.firstOrNull { it.id == st.settings.paseoModel }?.label ?: st.settings.paseoModel
+            tvPaseoModelVal?.text = modelLabel
+
+            val effectiveProviderRoot = (if (st.settings.paseoModel == "auto") st.paseoDefaultProvider else st.settings.paseoModel)
+                .trim()
+                .substringBefore("/")
+                .lowercase()
+            val showAccountPicker =
+                effectiveProviderRoot == "antigravity" ||
+                    effectiveProviderRoot == "antigravitly" ||
+                    effectiveProviderRoot == "gemini"
+            rowPaseoAccount?.visibility = if (showAccountPicker) View.VISIBLE else View.GONE
+            if (showAccountPicker) {
+                val defAcc = if (effectiveProviderRoot == "antigravity") {
+                    st.paseoAccounts.firstOrNull { it.isDefaultAgy } ?: st.paseoAccounts.firstOrNull()
+                } else {
+                    st.paseoAccounts.firstOrNull { it.isDefaultWeb } ?: st.paseoAccounts.firstOrNull()
+                }
+                val selAcc = st.paseoAccounts.firstOrNull { it.id == st.settings.paseoAccountId }
+                tvPaseoAccountVal?.text = when {
+                    selAcc != null -> selAcc.email.ifBlank { selAcc.label }
+                    defAcc != null -> "Auto (${defAcc.email.ifBlank { defAcc.label }})"
+                    else -> "Auto"
+                }
+            }
+
+            val activeThinkingOpts = resolveThinkingOptions(st)
+            tvPaseoThinkingVal?.text = activeThinkingOpts.firstOrNull { it.id == st.settings.paseoThinkingLevel }?.label
+                ?: st.settings.paseoThinkingLevel.replaceFirstChar { it.uppercase() }
+            tvPaseoTtsVal?.text = st.settings.paseoTtsMode.label
+            val selProj = st.paseoProjects.firstOrNull { it.path == st.settings.paseoProjectPath }
+            tvPaseoProjectVal?.text = when {
+                selProj == null -> st.settings.paseoProjectPath.ifBlank { "/" }
+                selProj.name == selProj.path -> selProj.path
+                else -> "${selProj.name} (${selProj.path})"
+            }
+            tvPaseoAutoArchiveVal?.text = formatAutoArchive(st.settings.paseoAutoArchiveMin)
+            rowPaseoIdleAction?.visibility = if (st.settings.paseoAutoArchiveMin > 0) View.VISIBLE else View.GONE
+            tvPaseoIdleActionVal?.text =
+                if (st.settings.paseoAutoArchiveAction == "delete") "Delete chat permanently" else "Archive chat"
+
+            etGeminiKey?.let { et ->
+                if (!et.hasFocus() && et.text.toString() != st.settings.geminiApiKey) {
+                    et.setText(st.settings.geminiApiKey)
+                }
+            }
+            tvGeminiModelVal?.text = st.settings.geminiModel
+            tvGeminiThinkingVal?.text = RinglySettingsStore.GEMINI_THINKING_OPTIONS
+                .firstOrNull { it.id == st.settings.geminiThinkingLevel }?.label
+                ?: st.settings.geminiThinkingLevel
+            tvGeminiTestStatus?.text = st.geminiTestStatus.ifBlank {
+                if (st.settings.geminiApiKey.isNotBlank()) "API key saved in Android Keystore" else "No API key saved yet"
+            }
+
+            // Tab 1: Orbit
+            saturnRingView.connected = st.ringConnected
+            saturnRingView.batteryPercent = st.battery ?: 0
+            saturnRingView.listening = st.pttActive
+            tvHeroTitle.text = st.ringName ?: "SR116 Smart Ring"
+            tvHeroSub.text = buildString {
+                append(if (st.findingRing) "Ring LED beeping — tap Stop when found" else st.ringStatusText)
+                st.firmware?.let { append(" · ").append(it) }
+            }
+
+            if (st.findingRing) {
+                btnFindRing.text = "Stop"
+                btnFindRing.setTextColor(COLOR_DANGER)
+                btnFindRing.background = makeRippleSurface(
+                    withAlpha(COLOR_DANGER, 0x26),
+                    COLOR_DANGER,
+                    13,
+                    withAlpha(COLOR_DANGER, 0x55),
+                )
+            } else {
+                btnFindRing.text = "Find Ring"
+                btnFindRing.setTextColor(COLOR_TEXT)
+                btnFindRing.background = makeRippleSurface(COLOR_SURFACE, COLOR_SURFACE_BORDER, 13, COLOR_RIPPLE_CYAN)
+            }
+
+            tvMetricSteps.text = if (st.syncingSteps) "Measuring..." else (st.todaySteps?.steps?.toString() ?: "--")
+            tvMetricSteps.setTextColor(if (st.syncingSteps) COLOR_CYAN else COLOR_TEXT)
+            tvMetricSteps.textSize = if (st.syncingSteps) 19f else 24f
+            tvMetricStepsSub.text = if (st.syncingSteps) {
+                "Syncing from SR116…"
+            } else {
+                st.todaySteps?.let { "${it.calories} kcal · ${it.distanceMeters} m" } ?: "Tap for chart"
+            }
+
+            tvMetricHr.text = if (st.measuringHr) "Measuring..." else (st.latestHr?.let { "${it.bpm} bpm" } ?: "--")
+            tvMetricHr.setTextColor(if (st.measuringHr) COLOR_CYAN else COLOR_TEXT)
+            tvMetricHr.textSize = if (st.measuringHr) 19f else 24f
+            tvMetricHrSub.text = if (st.measuringHr) {
+                "Sensor active…"
+            } else {
+                "Auto: ${formatInterval(st.settings.hrIntervalMin)} · Tap chart"
+            }
+
+            tvMetricSpo2.text = if (st.measuringSpo2) "Measuring..." else (st.latestSpo2?.let { "${it.percent}%" } ?: "--")
+            tvMetricSpo2.setTextColor(if (st.measuringSpo2) COLOR_CYAN else COLOR_TEXT)
+            tvMetricSpo2.textSize = if (st.measuringSpo2) 19f else 24f
+            tvMetricSpo2Sub.text = if (st.measuringSpo2) {
+                "Sensor active…"
+            } else {
+                "Auto: ${formatInterval(st.settings.spo2IntervalMin)} · Tap chart"
+            }
+
+            tvMetricSleep.text = if (st.syncingSleep) {
+                "Measuring..."
+            } else {
+                st.latestSleep?.let { "${it.totalMinutes / 60}h ${it.totalMinutes % 60}m" } ?: "--"
+            }
+            tvMetricSleep.setTextColor(if (st.syncingSleep) COLOR_CYAN else COLOR_TEXT)
+            tvMetricSleep.textSize = if (st.syncingSleep) 19f else 24f
+            tvMetricSleepSub.text = if (st.syncingSleep) {
+                "Syncing sleep…"
+            } else {
+                st.latestSleep?.let { "D ${it.deepMinutes}m · L ${it.lightMinutes}m · R ${it.remMinutes}m" }
+                    ?: "Tap for chart"
+            }
+
+            val dlgMetric = activeHealthDialogMetric
+            val dlgBtn = activeHealthMeasureBtn
+            if (dlgMetric != null && dlgBtn != null) {
+                updateMeasureButtonVisual(dlgBtn, dlgMetric, isMetricMeasuring(st, dlgMetric))
+            }
+
+            swAutoHcDaily.isChecked = st.settings.autoHealthExportDaily
+            tvSyncBadge.text = when {
+                st.lastSyncText.isNotBlank() -> st.lastSyncText
+                st.settings.lastAutoHealthExportDate.isNotBlank() ->
+                    "Last daily export: ${st.settings.lastAutoHealthExportDate}"
+                else -> "Exports daily automatically when Health Connect is authorized"
+            }
+
+            // Tab 2: Settings
+            tvRingDetail.text = buildString {
+                append(st.ringName ?: "SR116-07A9")
+                st.ringAddress?.let { append(" ($it)") }
+                append("\nStatus: ").append(st.ringStatusText)
+                st.firmware?.let { append(" · ").append(it) }
+            }
+            if (st.physicalTapCaptureActive) {
+                tvPhysicalTapStatus.text = "Physical 1x–4x Tap Capture: Active (SR116 HID)"
+                tvPhysicalTapStatus.setTextColor(COLOR_EMERALD)
+                tapGrantRow.visibility = View.GONE
+            } else {
+                val shizukuState = ShizukuPermissionHelper.getState(this)
+                tvPhysicalTapStatus.text = when (shizukuState) {
+                    ShizukuGrantState.READY, ShizukuGrantState.PERMISSION_REQUIRED ->
+                        "Physical Tap Capture: Ready — tap Grant via Shizuku once"
+                    ShizukuGrantState.NOT_RUNNING ->
+                        "Physical Tap Capture: Start Shizuku or run ADB once"
+                    ShizukuGrantState.UNSUPPORTED_VERSION ->
+                        "Physical Tap Capture: Update Shizuku (v11+) or run ADB once"
+                    else ->
+                        "Physical Tap Capture: Grant READ_LOGS once via Shizuku or ADB"
+                }
+                tvPhysicalTapStatus.setTextColor(
+                    if (shizukuState == ShizukuGrantState.READY || shizukuState == ShizukuGrantState.PERMISSION_REQUIRED) {
+                        COLOR_CYAN
+                    } else {
+                        COLOR_GREY_OFF
+                    },
+                )
+                btnShizukuGrant.text = when {
+                    shizukuGrantInFlight -> "Granting…"
+                    shizukuState == ShizukuGrantState.NOT_RUNNING -> "Open Shizuku"
+                    shizukuState == ShizukuGrantState.UNSUPPORTED_VERSION -> "Update Shizuku"
+                    else -> "Grant via Shizuku"
+                }
+                btnShizukuGrant.isEnabled = !shizukuGrantInFlight
+                tapGrantRow.visibility = View.VISIBLE
+            }
+
+            btnRingConnect.text = if (st.ringConnected) "Connected" else "Connect"
+            styleConnectButton(btnRingConnect, connected = st.ringConnected)
+
+            tvRowHoldVal.text = st.settings.holdAction.label
+            tvRowTap1Val.text = st.settings.tap1Action.label
+            tvRowTap2Val.text = st.settings.tap2Action.label
+            tvRowTap3Val.text = st.settings.tap3Action.label
+            tvRowTap4Val.text = st.settings.tap4Action.label
+            swTapsOnlyWhenLocked.isChecked = st.settings.tapsOnlyWhenLocked
+            swTasker.isChecked = st.settings.taskerBroadcastsEnabled
+        } finally {
+            syncingControls = false
+        }
+    }
+
+    private fun styleConnectButton(btn: Button, connected: Boolean) {
+        btn.background = if (connected) {
+            makeRippleSurface(withAlpha(COLOR_EMERALD, 0x26), COLOR_EMERALD, 13, COLOR_RIPPLE_LIGHT)
+        } else {
+            val base = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(COLOR_EMERALD, COLOR_TEAL)).apply {
+                cornerRadius = dp(13).toFloat()
+            }
+            val mask = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = dp(13).toFloat()
+            }
+            RippleDrawable(ColorStateList.valueOf(COLOR_RIPPLE_LIGHT), base, mask)
+        }
+        btn.setTextColor(if (connected) COLOR_EMERALD else COLOR_DARK_INK)
+    }
+
+    private fun measureLabelFor(metric: String): String = when (metric) {
+        "hr" -> "Measure Heart Rate Now"
+        "spo2" -> "Measure Blood Oxygen Now"
+        "steps" -> "Sync Steps Now"
+        else -> "Sync Sleep Data Now"
+    }
+
+    private fun isMetricMeasuring(st: RinglyUiState, metric: String): Boolean = when (metric) {
+        "hr" -> st.measuringHr
+        "spo2" -> st.measuringSpo2
+        "steps" -> st.syncingSteps
+        else -> st.syncingSleep
+    }
+
+    private fun updateMeasureButtonVisual(btn: Button, metric: String, measuring: Boolean) {
+        if (measuring) {
+            btn.text = "Measuring..."
+            btn.setTextColor(COLOR_CYAN)
+            btn.background = makeRippleSurface(withAlpha(COLOR_CYAN, 0x22), COLOR_CYAN, 13, COLOR_RIPPLE_CYAN)
+        } else {
+            btn.text = measureLabelFor(metric)
+            val base = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(COLOR_EMERALD, COLOR_CYAN)).apply {
+                cornerRadius = dp(13).toFloat()
+            }
+            val mask = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = dp(13).toFloat()
+            }
+            btn.background = RippleDrawable(ColorStateList.valueOf(COLOR_RIPPLE_LIGHT), base, mask)
+            btn.setTextColor(COLOR_DARK_INK)
+        }
+    }
+
+    private fun resolveThinkingOptions(st: RinglyUiState): List<ThinkingOption> {
+        val model = st.paseoModels.firstOrNull { it.id == st.settings.paseoModel } ?: st.paseoModels.firstOrNull()
+        val opts = model?.thinkingOptions.orEmpty()
+        if (opts.isEmpty()) return RinglySettingsStore.DEFAULT_THINKING_OPTIONS
+        return if (opts.any { it.id == "auto" }) opts else listOf(ThinkingOption("auto", "Auto")) + opts
+    }
+
+    private fun formatInterval(mins: Int): String = when {
+        mins <= 0 -> "Manual only"
+        mins < 60 -> "Every ${mins}m"
+        mins % 60 == 0 -> "Every ${mins / 60}h"
+        else -> "Every ${mins}m"
+    }
+
+    // --- Pickers ---
+
+    private fun showVoiceLanguagePicker() {
+        val labels = arrayOf("Auto (Italian & English)", "Italiano (forced)", "English (forced)")
+        val ids = arrayOf("auto", "it", "en")
+        showDarkPicker("Voice Language") {
+            setItems(labels) { _, which ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(voiceLanguage = ids[which]))
+            }
+        }
+    }
+
+    private fun showOutputPolicyPicker() {
+        val items = listOf(SpeakPolicy.EARBUDS_ONLY, SpeakPolicy.ALWAYS, SpeakPolicy.NEVER)
+        showDarkPicker("Voice Output Routing") {
+            setItems(items.map { it.label }.toTypedArray()) { _, which ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(outputPolicy = items[which]))
+            }
+        }
+    }
+
+    private fun showPaseoModelPicker() {
+        val models = latestState.paseoModels
+        val providers = listOf("all") + models.map { it.provider }.filter { it.isNotBlank() && it != "auto" }.distinct()
+        showSearchableModelDialog(
+            title = "Paseo Agent Model (${models.size})",
+            items = models.map { Triple(it.id, it.label, it.provider) },
+            selectedId = latestState.settings.paseoModel,
+            providers = providers,
+        ) { chosenId ->
+            RingForegroundService.instance?.updateSettings(latestState.settings.copy(paseoModel = chosenId))
+        }
+    }
+
+    private fun showSearchableModelDialog(
+        title: String,
+        items: List<Triple<String, String, String>>,
+        selectedId: String,
+        providers: List<String>,
+        onPick: (String) -> Unit,
+    ) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = makeRoundedRect(COLOR_CARD, COLOR_TEAL_BORDER, 20)
+        }
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(
+            TextView(this).apply {
+                text = title
+                textSize = 16.5f
+                setTextColor(COLOR_TEXT)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            },
+        )
+        head.addView(
+            makeSecondaryButton("Close") { dialog.dismiss() }.apply {
+                minHeight = dp(34)
+                minimumHeight = dp(34)
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+            },
+        )
+        root.addView(head)
+
+        val searchEt = makeEditText("Search models…", password = false)
+        root.addView(searchEt, marginLp(top = 10))
+
+        var activeProvider = "all"
+        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val pillViews = HashMap<String, TextView>()
+
+        fun refreshList() {
+            val q = searchEt.text.toString().trim().lowercase()
+            listContainer.removeAllViews()
+            val filtered = items.filter { (id, label, prov) ->
+                val provOk = activeProvider == "all" || id == "auto" || prov == activeProvider
+                val qOk = q.isEmpty() ||
+                    label.lowercase().contains(q) ||
+                    id.lowercase().contains(q) ||
+                    prov.lowercase().contains(q)
+                provOk && qOk
+            }
+            if (filtered.isEmpty()) {
+                listContainer.addView(
+                    TextView(this).apply {
+                        text = "No matching models"
+                        textSize = 13f
+                        setTextColor(COLOR_MUTED)
+                        gravity = Gravity.CENTER
+                        setPadding(0, dp(20), 0, dp(20))
+                    },
+                )
+                return
+            }
+            filtered.forEach { (id, label, _) ->
+                val active = id == selectedId
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(13), dp(11), dp(13), dp(11))
+                    background = makeRippleSurface(
+                        if (active) COLOR_TAB_ACTIVE else COLOR_SURFACE,
+                        if (active) COLOR_EMERALD else COLOR_SURFACE_BORDER,
+                        12,
+                        COLOR_RIPPLE_CYAN,
+                    )
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        onPick(id)
+                        dialog.dismiss()
+                    }
+                }
+                row.addView(
+                    TextView(this).apply {
+                        text = label
+                        textSize = 13.5f
+                        setTextColor(if (active) COLOR_EMERALD else COLOR_TEXT)
+                        typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    },
+                )
+                if (active) {
+                    row.addView(
+                        TextView(this).apply {
+                            text = "✓"
+                            textSize = 13.5f
+                            setTextColor(COLOR_EMERALD)
+                            typeface = Typeface.DEFAULT_BOLD
+                            setPadding(dp(8), 0, 0, 0)
+                        },
+                    )
+                }
+                listContainer.addView(row, marginLp(top = 6))
+            }
+        }
+
+        if (providers.size > 2) {
+            val pillRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            providers.chunked(4).forEachIndexed { rIdx, chunk ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.START
+                }
+                chunk.forEach { prov ->
+                    val tv = TextView(this).apply {
+                        text = if (prov == "all") "All" else prov
+                        textSize = 12f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(dp(11), dp(6), dp(11), dp(6))
+                        setOnClickListener {
+                            activeProvider = prov
+                            pillViews.forEach { (k, v) ->
+                                val sel = k == activeProvider
+                                v.setTextColor(if (sel) COLOR_EMERALD else COLOR_MUTED)
+                                v.background = makeRoundedRect(
+                                    if (sel) withAlpha(COLOR_EMERALD, 0x24) else COLOR_SURFACE,
+                                    if (sel) COLOR_EMERALD else COLOR_SURFACE_BORDER,
+                                    99,
+                                )
+                            }
+                            refreshList()
+                        }
+                    }
+                    val sel = prov == activeProvider
+                    tv.setTextColor(if (sel) COLOR_EMERALD else COLOR_MUTED)
+                    tv.background = makeRoundedRect(
+                        if (sel) withAlpha(COLOR_EMERALD, 0x24) else COLOR_SURFACE,
+                        if (sel) COLOR_EMERALD else COLOR_SURFACE_BORDER,
+                        99,
+                    )
+                    pillViews[prov] = tv
+                    row.addView(tv, wrapLp(right = 6))
+                }
+                pillRows.addView(row, marginLp(top = if (rIdx == 0) 10 else 6))
+            }
+            root.addView(pillRows)
+        }
+
+        searchEt.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                refreshList()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        val scroll = ScrollView(this).apply {
+            addView(listContainer)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.46f).toInt(),
+            ).apply { topMargin = dp(8) }
+        }
+        root.addView(scroll)
+        refreshList()
+
+        dialog.setContentView(root)
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.92f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        dialog.show()
+    }
+
+    private fun showPaseoAccountPicker() {
+        val accounts = latestState.paseoAccounts
+        val effectiveRoot = (if (latestState.settings.paseoModel == "auto") latestState.paseoDefaultProvider else latestState.settings.paseoModel)
+            .trim()
+            .substringBefore("/")
+            .lowercase()
+        val defAcc = if (effectiveRoot == "antigravity") {
+            accounts.firstOrNull { it.isDefaultAgy } ?: accounts.firstOrNull()
+        } else {
+            accounts.firstOrNull { it.isDefaultWeb } ?: accounts.firstOrNull()
+        }
+        val labels = ArrayList<String>()
+        val ids = ArrayList<String>()
+        labels.add(if (defAcc != null) "Auto (${defAcc.email.ifBlank { defAcc.label }})" else "Auto")
+        ids.add("auto")
+        accounts.forEach { acc ->
+            labels.add(acc.email.ifBlank { acc.label })
+            ids.add(acc.id)
+        }
+        showDarkPicker("Paseo Account") {
+            setItems(labels.toTypedArray()) { _, which ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(paseoAccountId = ids[which]))
+            }
+        }
+    }
+
+    private fun formatAutoArchive(mins: Int): String = when {
+        mins <= 0 -> "Never (Off)"
+        mins < 60 -> "After ${mins} min idle"
+        mins % 60 == 0 -> {
+            val h = mins / 60
+            "After $h ${if (h == 1) "hour" else "hours"} idle"
+        }
+        else -> "After ${mins} min idle"
+    }
+
+    private fun showPaseoProjectPicker() {
+        val projs = latestState.paseoProjects.ifEmpty {
+            listOf(com.ringly.app.config.PaseoProjectOption("root", "/", "/"))
+        }
+        val labels = projs.map { if (it.name == it.path) it.path else "${it.name} · ${it.path}" }.toTypedArray()
+        showDarkPicker("Ringly Session Project") {
+            setItems(labels) { _, which ->
+                RingForegroundService.instance?.updateSettings(
+                    latestState.settings.copy(paseoProjectPath = projs[which].path),
+                )
+            }
+        }
+    }
+
+    private fun showPaseoAutoArchivePicker() {
+        val opts = RinglySettingsStore.AUTO_ARCHIVE_OPTIONS_MIN
+        val labels = opts.map { formatAutoArchive(it) }.toTypedArray()
+        showDarkPicker("Idle Ringly Chat Timeout") {
+            setItems(labels) { _, which ->
+                RingForegroundService.instance?.updateSettings(
+                    latestState.settings.copy(paseoAutoArchiveMin = opts[which]),
+                )
+            }
+        }
+    }
+
+    private fun showPaseoIdleActionPicker() {
+        val labels = arrayOf("Archive chat", "Delete chat permanently")
+        val ids = arrayOf("archive", "delete")
+        showDarkPicker("When Idle Chat Expires") {
+            setItems(labels) { _, which ->
+                RingForegroundService.instance?.updateSettings(
+                    latestState.settings.copy(paseoAutoArchiveAction = ids[which]),
+                )
+            }
+        }
+    }
+
+    private fun showPaseoThinkingPicker() {
+        val opts = resolveThinkingOptions(latestState)
+        showDarkPicker("Paseo Thinking Level") {
+            setItems(opts.map { it.label }.toTypedArray()) { _, which ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(paseoThinkingLevel = opts[which].id))
+            }
+        }
+    }
+
+    private fun showTtsEnginePicker() {
+        val items = TtsEngineMode.entries
+        showDarkPicker("Voice Synthesis Engine") {
+            setItems(items.map { it.label }.toTypedArray()) { _, which ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(paseoTtsMode = items[which]))
+            }
+        }
+    }
+
+    private fun showGeminiModelPicker() {
+        val items = latestState.geminiModels
+        showSearchableModelDialog(
+            title = "Gemini API Model (${items.size})",
+            items = items.map { Triple(it, it, "gemini") },
+            selectedId = latestState.settings.geminiModel,
+            providers = emptyList(),
+        ) { chosen ->
+            RingForegroundService.instance?.updateSettings(latestState.settings.copy(geminiModel = chosen))
+        }
+    }
+
+    private fun showGeminiThinkingPicker() {
+        val opts = RinglySettingsStore.GEMINI_THINKING_OPTIONS
+        showDarkPicker("Gemini Thinking Level") {
+            setItems(opts.map { it.label }.toTypedArray()) { _, which ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(geminiThinkingLevel = opts[which].id))
+            }
+        }
+    }
+
+    private fun showGesturePicker(title: String, onSelect: (GestureAction) -> Unit) {
+        val items = GestureAction.entries
+        showDarkPicker(title) {
+            setItems(items.map { it.label }.toTypedArray()) { _, which -> onSelect(items[which]) }
+        }
+    }
+
+    private fun showIntervalPicker(statTitle: String, onSelect: (Int) -> Unit) {
+        val mins = RinglySettingsStore.INTERVAL_OPTIONS_MIN
+        val labels = mins.map { formatInterval(it) }.toTypedArray()
+        showDarkPicker("$statTitle Auto-Measure") {
+            setItems(labels) { _, which -> onSelect(mins[which]) }
+        }
+    }
+
+    private fun showDarkPicker(title: String, configure: AlertDialog.Builder.() -> Unit) {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(title)
+            .apply(configure)
+            .show()
+    }
+
+    // --- UI Component Builders ---
+
+    private fun wrapScroll(content: View): ScrollView = ScrollView(this).apply {
+        isFillViewport = true
+        clipToPadding = false
+        overScrollMode = View.OVER_SCROLL_ALWAYS
+        addView(content)
+    }
+
+    private fun makeCard(topMarginDp: Int = 0): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(15), dp(16), dp(16))
+        background = makeRoundedRect(COLOR_CARD, COLOR_CARD_BORDER, 18)
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(topMarginDp) }
+    }
+
+    private fun makeVitalTile(
+        label: String,
+        accentColor: Int,
+        onClick: () -> Unit,
+    ): Triple<LinearLayout, TextView, TextView> {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = makeRippleSurface(COLOR_CARD, COLOR_CARD_BORDER, 16, withAlpha(accentColor, 0x44))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                onClick()
+            }
+        }
+        attachPressScale(box)
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(
+            TextView(this).apply {
+                text = label
+                textSize = 11f
+                setTextColor(accentColor)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                letterSpacing = 0.08f
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            },
+        )
+        head.addView(
+            TextView(this).apply {
+                text = "›"
+                textSize = 16f
+                setTextColor(accentColor)
+            },
+        )
+
+        val tvVal = TextView(this).apply {
+            text = "--"
+            textSize = 24f
+            setTextColor(COLOR_TEXT)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(0, dp(4), 0, dp(2))
+            maxLines = 1
+        }
+        val tvSub = TextView(this).apply {
+            text = "Tap for chart"
+            textSize = 11.5f
+            setTextColor(COLOR_MUTED)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        box.addView(head)
+        box.addView(tvVal)
+        box.addView(tvSub)
+        return Triple(box, tvVal, tvSub)
+    }
+
+    private fun makeSectionLabel(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 11f
+        setTextColor(COLOR_CYAN)
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        letterSpacing = 0.1f
+        setPadding(0, 0, 0, dp(4))
+    }
+
+    private fun makePickerRow(label: String, initialValue: String, onClick: () -> Unit): Pair<LinearLayout, TextView> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = makeRippleSurface(COLOR_SURFACE, COLOR_SURFACE_BORDER, 13, COLOR_RIPPLE_CYAN)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                onClick()
+            }
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(
+            TextView(this).apply {
+                text = label
+                textSize = 11.5f
+                setTextColor(COLOR_MUTED)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            },
+        )
+        val tvValue = TextView(this).apply {
+            text = initialValue
+            textSize = 14f
+            setTextColor(COLOR_EMERALD)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), dp(8), 0)
+        }
+        textCol.addView(tvValue)
+        row.addView(textCol)
+        row.addView(
+            TextView(this).apply {
+                text = "›"
+                textSize = 20f
+                setTextColor(COLOR_CYAN)
+                setPadding(dp(4), 0, 0, 0)
+            },
+        )
+        attachPressScale(row)
+        return row to tvValue
+    }
+
+    private fun makeStyledSwitch(onChange: (Boolean) -> Unit): Switch = Switch(this).apply {
+        thumbTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(COLOR_EMERALD, COLOR_GREY_OFF),
+        )
+        trackTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(COLOR_TEAL_DARK, COLOR_SURFACE_BORDER),
+        )
+        setOnCheckedChangeListener { v, checked ->
+            if (!syncingControls) v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            onChange(checked)
+        }
+    }
+
+    private fun makeSwitchRow(label: String, onChange: (Boolean) -> Unit): Pair<LinearLayout, Switch> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(6), dp(2), dp(6))
+        }
+        val tv = TextView(this).apply {
+            text = label
+            textSize = 13f
+            setTextColor(COLOR_TEXT)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            }
+        }
+        val sw = makeStyledSwitch(onChange)
+        row.addView(tv)
+        row.addView(sw)
+        return row to sw
+    }
+
+    private fun makeSmallIconButton(symbol: String, enabled: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = symbol
+        textSize = 14f
+        gravity = Gravity.CENTER
+        setTextColor(if (enabled) COLOR_TEXT else COLOR_GREY_OFF)
+        alpha = if (enabled) 1f else 0.35f
+        isEnabled = enabled
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        background = makeRippleSurface(COLOR_SURFACE, COLOR_SURFACE_BORDER, 9, COLOR_RIPPLE_CYAN)
+        if (enabled) {
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                onClick()
+            }
+            attachPressScale(this)
+        }
+    }
+
+    private fun makeEditText(hintText: String, password: Boolean): EditText = EditText(this).apply {
+        hint = hintText
+        setHintTextColor(COLOR_MUTED)
+        setTextColor(COLOR_TEXT)
+        textSize = 13.5f
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        background = makeRoundedRect(COLOR_INPUT, COLOR_SURFACE_BORDER, 12)
+        isSingleLine = true
+        inputType = if (password) {
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        } else {
+            InputType.TYPE_CLASS_TEXT
+        }
+    }
+
+    private fun makeGradientButton(
+        label: String,
+        startColor: Int,
+        endColor: Int,
+        textColor: Int,
+        onClick: () -> Unit,
+    ): Button {
+        val base = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(startColor, endColor)).apply {
+            cornerRadius = dp(13).toFloat()
+        }
+        val mask = GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = dp(13).toFloat()
+        }
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(textColor)
+            background = RippleDrawable(ColorStateList.valueOf(COLOR_RIPPLE_LIGHT), base, mask)
+            setPadding(dp(10), dp(11), dp(10), dp(11))
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            stateListAnimator = null
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                onClick()
+            }
+            attachPressScale(this)
+        }
+    }
+
+    private fun makeSecondaryButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        textSize = 13f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(COLOR_TEXT)
+        background = makeRippleSurface(COLOR_SURFACE, COLOR_SURFACE_BORDER, 13, COLOR_RIPPLE_CYAN)
+        setPadding(dp(10), dp(11), dp(10), dp(11))
+        minHeight = dp(44)
+        minimumHeight = dp(44)
+        stateListAnimator = null
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            onClick()
+        }
+        attachPressScale(this)
+    }
+
+    private fun makeStatusPill(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 11f
+        maxLines = 1
+        setTextColor(COLOR_GREY_OFF)
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        setPadding(dp(9), dp(4), dp(9), dp(4))
+        background = makeRoundedRect(COLOR_SURFACE, COLOR_SURFACE_BORDER, 99)
+    }
+
+    private fun updatePill(pill: TextView, text: String, accentColor: Int) {
+        pill.text = text
+        pill.setTextColor(accentColor)
+        pill.background = makeRoundedRect(
+            fillColor = withAlpha(accentColor, 0x22),
+            strokeColor = withAlpha(accentColor, 0x77),
+            radiusDp = 99,
+        )
+    }
+
+    private fun makeRoundedRect(fillColor: Int, strokeColor: Int, radiusDp: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fillColor)
+            cornerRadius = dp(radiusDp).toFloat()
+            if (strokeColor != Color.TRANSPARENT) setStroke(dp(1), strokeColor)
+        }
+
+    private fun makeRippleSurface(fillColor: Int, strokeColor: Int, radiusDp: Int, rippleColor: Int): Drawable {
+        val content = makeRoundedRect(fillColor, strokeColor, radiusDp)
+        val mask = GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = dp(radiusDp).toFloat()
+        }
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachPressScale(view: View) {
+        view.setOnTouchListener { v, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().scaleX(0.965f).scaleY(0.965f).alpha(0.86f).setDuration(65).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120).start()
+                }
+            }
+            false
+        }
+    }
+
+    private fun withAlpha(color: Int, alpha: Int): Int =
+        (color and 0x00FFFFFF) or ((alpha and 0xFF) shl 24)
+
+    private fun weightLp(
+        weight: Float,
+        left: Int = 0,
+        right: Int = 0,
+        matchHeight: Boolean = false,
+    ): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            0,
+            if (matchHeight) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT,
+            weight,
+        ).apply { setMargins(dp(left), 0, dp(right), 0) }
+
+    private fun wrapLp(left: Int = 0, top: Int = 0, right: Int = 0, bottom: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            setMargins(dp(left), dp(top), dp(right), dp(bottom))
+        }
+
+    private fun marginLp(left: Int = 0, top: Int = 0, right: Int = 0, bottom: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            setMargins(dp(left), dp(top), dp(right), dp(bottom))
+        }
+
+    private fun onGrantViaShizukuClicked() {
+        when (ShizukuPermissionHelper.getState(this)) {
+            ShizukuGrantState.ALREADY_GRANTED -> {
+                RingForegroundService.instance?.ensureHidMonitorStarted()
+                render(latestState)
+                toast("READ_LOGS already granted")
+            }
+            ShizukuGrantState.READY -> runShizukuReadLogsGrant()
+            ShizukuGrantState.PERMISSION_REQUIRED -> {
+                shizukuGrantInFlight = true
+                render(latestState)
+                runCatching {
+                    Shizuku.requestPermission(ShizukuPermissionHelper.REQUEST_CODE_SHIZUKU)
+                }.onFailure { err ->
+                    shizukuGrantInFlight = false
+                    render(latestState)
+                    toast("Shizuku request failed: ${err.message}")
+                }
+            }
+            ShizukuGrantState.NOT_RUNNING -> {
+                if (ShizukuPermissionHelper.launchShizukuApp(this)) {
+                    toast("Start Shizuku, then return and tap Grant via Shizuku")
+                } else {
+                    showShizukuSetupDialog()
+                }
+            }
+            ShizukuGrantState.NOT_INSTALLED -> showShizukuSetupDialog()
+            ShizukuGrantState.UNSUPPORTED_VERSION -> {
+                toast("Update Shizuku to v11+ to grant READ_LOGS")
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ShizukuPermissionHelper.SHIZUKU_WEBSITE)))
+                }
+            }
+        }
+    }
+
+    private fun runShizukuReadLogsGrant() {
+        shizukuGrantInFlight = true
+        render(latestState)
+        ShizukuPermissionHelper.grantReadLogsViaShizuku(this) { granted, message ->
+            shizukuGrantInFlight = false
+            RingForegroundService.instance?.ensureHidMonitorStarted()
+            render(latestState)
+            if (granted) {
+                toast(message)
+            } else {
+                AlertDialog.Builder(this)
+                    .setTitle("Shizuku READ_LOGS Grant")
+                    .setMessage(message)
+                    .setPositiveButton("Copy ADB Command") { _, _ -> copyAdbGrantCommand() }
+                    .setNegativeButton("Close", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun showShizukuSetupDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("Enable 1x–4x Tap Capture Once")
+            .setMessage(
+                "Grant READ_LOGS once — Android keeps it across reboots and app updates.\n\n" +
+                    "• No PC: Install & start Shizuku (Wireless Debugging), then tap Grant via Shizuku.\n" +
+                    "• With PC: Run the ADB command once over USB.",
+            )
+            .setPositiveButton("Get Shizuku") { _, _ ->
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ShizukuPermissionHelper.SHIZUKU_WEBSITE)))
+                }
+            }
+            .setNeutralButton("Copy ADB") { _, _ -> copyAdbGrantCommand() }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun copyAdbGrantCommand() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Ringly READ_LOGS ADB", ShizukuPermissionHelper.ADB_GRANT_CMD))
+        toast("Copied ADB grant command")
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    companion object {
+        // Saturn Superwallpaper Emerald -> Jade Teal -> Glacial Sky Blue Palette (zero orange/amber)
+        private val COLOR_BG = Color.parseColor("#050C0B")
+        private val COLOR_NAV_BG = Color.parseColor("#081412")
+        private val COLOR_CARD = Color.parseColor("#0B1715")
+        private val COLOR_CARD_BORDER = Color.parseColor("#17332E")
+        private val COLOR_SURFACE = Color.parseColor("#102320")
+        private val COLOR_SURFACE_BORDER = Color.parseColor("#1F443D")
+        private val COLOR_INPUT = Color.parseColor("#071210")
+        private val COLOR_TAB_ACTIVE = Color.parseColor("#122D28")
+        private val COLOR_TEAL_BORDER = Color.parseColor("#1F6B5E")
+        private val COLOR_TEAL_DARK = Color.parseColor("#134E4A")
+        private val COLOR_EMERALD = Color.parseColor("#22D37A")
+        private val COLOR_TEAL = Color.parseColor("#14B8A6")
+        private val COLOR_TEAL_BRIGHT = Color.parseColor("#2DD4BF")
+        private val COLOR_CYAN = Color.parseColor("#38BDF8")
+        private val COLOR_ICE_BLUE = Color.parseColor("#7DD3FC")
+        private val COLOR_TEXT = Color.parseColor("#ECFDF8")
+        private val COLOR_MUTED = Color.parseColor("#7FA9A0")
+        private val COLOR_GREY_OFF = Color.parseColor("#7D8A90")
+        private val COLOR_DANGER = Color.parseColor("#F87171")
+        private val COLOR_DARK_INK = Color.parseColor("#041612")
+        private val COLOR_RIPPLE_CYAN = Color.parseColor("#4438BDF8")
+        private val COLOR_RIPPLE_LIGHT = Color.parseColor("#55FFFFFF")
+    }
+}

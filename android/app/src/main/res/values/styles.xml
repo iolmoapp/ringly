@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Ringly.Saturn" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">#050C0B</item>
+        <item name="android:statusBarColor">#050C0B</item>
+        <item name="android:navigationBarColor">#081412</item>
+        <item name="colorPrimary">#22D37A</item>
+        <item name="colorSecondary">#38BDF8</item>
+        <item name="colorSurface">#0B1715</item>
+    </style>
+</resources>

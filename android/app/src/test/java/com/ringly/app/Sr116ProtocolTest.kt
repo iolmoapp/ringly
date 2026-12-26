@@ -1,0 +1,160 @@
+package com.ringly.app
+
+import android.view.KeyEvent
+import com.ringly.app.ai.GeminiClient
+import com.ringly.app.ble.Sr116Protocol
+import com.ringly.app.config.GestureAction
+import com.ringly.app.config.MicSourceId
+import com.ringly.app.config.RinglySettingsStore
+import com.ringly.app.config.PlatformSettings
+import com.ringly.app.config.SpeakPolicy
+import com.ringly.app.config.VoicePlatformId
+import com.ringly.app.input.RingHidTapMonitor
+import com.ringly.app.input.ShizukuPermissionHelper
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class Sr116ProtocolTest {
+    @Test
+    fun heartbeatMatchesExactLoraFitHex() {
+        assertEquals("FEFC3E00010001000000", Sr116Protocol.toHex(Sr116Protocol.cmdHeartbeat()))
+    }
+
+    @Test
+    fun parseButtonPressAndRelease() {
+        val pressRaw = Sr116Protocol.buildPacket(Sr116Protocol.CMD_BUTTON_EVENT, 1, 1, byteArrayOf(1))
+        val press = Sr116Protocol.parsePacket(pressRaw) as Sr116Protocol.Packet.ButtonEvent
+        assertEquals(true, press.pressed)
+
+        val releaseRaw = Sr116Protocol.buildPacket(Sr116Protocol.CMD_BUTTON_EVENT, 1, 1, byteArrayOf(2))
+        val release = Sr116Protocol.parsePacket(releaseRaw) as Sr116Protocol.Packet.ButtonEvent
+        assertEquals(false, release.pressed)
+    }
+
+    @Test
+    fun parseBatteryAndAudioOpusFrames() {
+        val batRaw = Sr116Protocol.buildPacket(Sr116Protocol.CMD_BATTERY, 1, 1, byteArrayOf(93, 0))
+        val bat = Sr116Protocol.parsePacket(batRaw) as Sr116Protocol.Packet.Battery
+        assertEquals(93, bat.percent)
+        assertFalse(bat.charging)
+
+        val payload = ByteArray(6 + 80) { i -> (i and 0xFF).toByte() }
+        val audRaw = Sr116Protocol.buildPacket(Sr116Protocol.CMD_AUDIO_AI_DIALOG, 0, 1, payload)
+        val aud = Sr116Protocol.parsePacket(audRaw) as Sr116Protocol.Packet.AudioData
+        assertTrue(aud.streaming)
+        assertEquals(2, aud.opusFrames.size)
+        assertEquals(40, aud.opusFrames[0].size)
+    }
+
+    @Test
+    fun parseCameraControlAndOfflineCommands() {
+        val camOn = Sr116Protocol.cmdSetCameraControl(true)
+        val parsed = Sr116Protocol.parsePacket(camOn) as Sr116Protocol.Packet.CameraControl
+        assertTrue(parsed.enabled)
+
+        val stopOffline = Sr116Protocol.cmdStopOfflineRecording()
+        assertEquals("FEFC3F00010001000000", Sr116Protocol.toHex(stopOffline))
+    }
+
+    @Test
+    fun detectsItalianAndEnglishAndBuildsWavHeader() {
+        assertEquals("it", GeminiClient.detectLanguage("Ciao, come stanno gli agenti oggi? Quanti passi ho fatto?"))
+        assertEquals("en", GeminiClient.detectLanguage("How are my agents doing and what is my ring battery?"))
+        assertEquals("it", GeminiClient.detectLanguage("Hello", preferred = "it"))
+
+        val wav = GeminiClient.pcm16ToWav(ByteArray(3200), 16000, 1)
+        assertEquals(3244, wav.size)
+        assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+    }
+
+    @Test
+    fun defaultsMatchUserPriorityAndRoutingSpec() {
+        val defaults = PlatformSettings()
+        assertEquals(
+            listOf(VoicePlatformId.PASEO, VoicePlatformId.PHONE_ASSISTANT, VoicePlatformId.GEMINI_API),
+            defaults.platformPriority,
+        )
+        assertEquals(
+            listOf(MicSourceId.RING, MicSourceId.EARBUDS, MicSourceId.PHONE),
+            defaults.micInputOrder,
+        )
+        assertEquals(SpeakPolicy.EARBUDS_ONLY, defaults.outputPolicy)
+        assertEquals("gemini-4-neon", defaults.geminiModel)
+        assertTrue(RinglySettingsStore.DEFAULT_GEMINI_MODELS.containsAll(listOf(
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-4-helium",
+        )))
+        assertEquals("auto", defaults.geminiThinkingLevel)
+        assertEquals("auto", defaults.paseoThinkingLevel)
+        assertEquals("auto", defaults.paseoAccountId)
+        assertEquals("/", defaults.paseoProjectPath)
+        assertEquals(30, defaults.paseoAutoArchiveMin)
+        assertEquals("archive", defaults.paseoAutoArchiveAction)
+        assertFalse(defaults.tapsOnlyWhenLocked)
+        assertEquals(GestureAction.PASEO_PTT, defaults.holdAction)
+        assertEquals(GestureAction.MEDIA_PLAY_PAUSE, defaults.tap1Action)
+        assertEquals(GestureAction.MEDIA_NEXT, defaults.tap2Action)
+        assertTrue(defaults.autoHealthExportDaily)
+        assertTrue(defaults.taskerBroadcastsEnabled)
+    }
+
+    @Test
+    fun parsesAndClassifiesPocoF7RingHidGestures() {
+        val keyLogLine =
+            "W/MiuiInputKeyEventLog( 1806): keyCode:24 down:true eventTime:3377896 downTime:3377896 policyFlags:22000000 flags:8 metaState:0 deviceId:10 isScreenOn:true keyguardActive:false repeatCount:0"
+        val ev1 = RingHidTapMonitor.parseLogLine(keyLogLine)
+        assertNotNull(ev1)
+        assertEquals(10, ev1!!.deviceId)
+        assertEquals(24, ev1.keyCode)
+
+        val motionDown =
+            "I/MIUIInput( 1806): [MotionEvent] notifyMotion - eventTime=8462976465000, deviceId=10, source=0x1002, policyFlags=0x1, action=0x0, flags=0x0, downTime=8462976465000"
+        val evDown = RingHidTapMonitor.parseLogLine(motionDown)
+        assertNotNull(evDown)
+        assertTrue(evDown!!.isMotion)
+        assertFalse(evDown.isUp)
+
+        val motionUp =
+            "I/MIUIInput( 1806): [MotionEvent] notifyMotion - eventTime=8463145286000, deviceId=10, source=0x1002, policyFlags=0x0, action=0x1, flags=0x0, downTime=8462976465000"
+        val evUp = RingHidTapMonitor.parseLogLine(motionUp)
+        assertNotNull(evUp)
+        assertTrue(evUp!!.isMotion && evUp.isUp)
+        assertEquals(169L, evUp.eventTimeMs - evUp.downTimeMs)
+
+        // Duration, KeyCode (3x = VOLUME_UP), & directional vector classification
+        assertEquals(3, RingHidTapMonitor.classifyKeyCode(KeyEvent.KEYCODE_VOLUME_UP))
+        assertEquals(2, RingHidTapMonitor.classifyKeyCode(KeyEvent.KEYCODE_VOLUME_DOWN))
+        assertEquals(1, RingHidTapMonitor.classifyBackgroundMotionDuration(119L))
+        assertEquals(1, RingHidTapMonitor.classifyBackgroundMotionDuration(134L))
+        assertEquals(2, RingHidTapMonitor.classifyBackgroundMotionDuration(148L))
+        assertEquals(2, RingHidTapMonitor.classifyBackgroundMotionDuration(165L))
+        assertEquals(1, RingHidTapMonitor.classifyMotionGesture(0f, -200f, 118L, 3))
+        assertEquals(2, RingHidTapMonitor.classifyMotionGesture(0f, 200f, 120L, 3))
+        assertEquals(3, RingHidTapMonitor.classifyMotionGesture(-200f, 0f, 120L, 3))
+        assertEquals(4, RingHidTapMonitor.classifyMotionGesture(200f, 0f, 120L, 3))
+
+        val keyUpLine =
+            "W/MiuiInputKeyEventLog( 1806): keyCode:24 down:false eventTime:3377910 downTime:3377896 policyFlags:22000000 flags:8 metaState:0 deviceId:10 isScreenOn:true keyguardActive:false repeatCount:0"
+        assertNull(RingHidTapMonitor.parseLogLine(keyUpLine))
+    }
+
+    @Test
+    fun formatsShizukuGrantErrorsClearly() {
+        val hyperOsMsg = ShizukuPermissionHelper.formatGrantError(
+            "ERR(255): SecurityException: Granting permission requires android.permission.GRANT_RUNTIME_PERMISSIONS",
+        )
+        assertTrue(hyperOsMsg.contains("USB debugging (Security settings)"))
+        assertEquals(
+            "adb shell pm grant com.ringly.app android.permission.READ_LOGS",
+            ShizukuPermissionHelper.ADB_GRANT_CMD,
+        )
+        assertEquals("custom failure", ShizukuPermissionHelper.formatGrantError("ERR: custom failure"))
+    }
+}

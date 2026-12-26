@@ -1,0 +1,16 @@
+{
+  "name": "ringly-paseo-bridge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --minify --platform=browser --format=iife --target=es2022 --define:global=globalThis --alias:ws=./src/browser-ws.ts --outfile=../app/src/main/assets/paseo-bridge.js"
+  },
+  "dependencies": {
+    "@getpaseo/client": "0.22.4",
+    "@getpaseo/protocol": "0.22.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.3"
+  }
+}

@@ -2248,7 +2248,7 @@ export function createRinglyScreen(
                         else commandMutation.mutate("reconnect_ring");
                       }}
                       style={({ pressed }) => ({
-                        flex: 1.1,
+                        flex: 1,
                         paddingVertical: 11,
                         borderRadius: 13,
                         alignItems: "center",
@@ -2264,6 +2264,7 @@ export function createRinglyScreen(
                           fontSize: 13.5,
                           fontWeight: "700",
                         }}
+                        numberOfLines={1}
                       >
                         {isRingConnected ? "Connected" : "Connect"}
                       </Text>
@@ -2282,71 +2283,13 @@ export function createRinglyScreen(
                         opacity: pressed ? 0.82 : 1,
                       })}
                     >
-                      <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }}>Disconnect</Text>
-                    </Pressable>
-
-                    <Pressable
-                      onPress={() =>
-                        showToast(
-                          isBatteryUnrestricted
-                            ? "Battery optimization: Unrestricted on phone"
-                            : "Open Ringly on phone → Settings → Battery to allow unrestricted background",
-                        )
-                      }
-                      style={({ pressed }) => ({
-                        flex: 0.9,
-                        paddingVertical: 11,
-                        borderRadius: 13,
-                        alignItems: "center",
-                        backgroundColor: isBatteryUnrestricted ? C_EMERALD_SOFT : C_EMERALD,
-                        borderWidth: isBatteryUnrestricted ? 1 : 0,
-                        borderColor: C_EMERALD,
-                        opacity: pressed ? 0.82 : 1,
-                      })}
-                    >
-                      <Text
-                        style={{
-                          color: isBatteryUnrestricted ? C_EMERALD : C_DARK_INK,
-                          fontSize: 13,
-                          fontWeight: "700",
-                        }}
-                      >
-                        Battery
+                      <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
+                        Disconnect
                       </Text>
                     </Pressable>
                   </View>
 
                   <View style={{ flexDirection: "row", gap: 8, marginTop: 8 }}>
-                    <Pressable
-                      onPress={() =>
-                        showToast(
-                          isAutostartConfigured
-                            ? "Background Autostart configured on phone"
-                            : "Open Ringly on phone → Settings → Autostart to allow background wake",
-                        )
-                      }
-                      style={({ pressed }) => ({
-                        flex: 1,
-                        paddingVertical: 11,
-                        borderRadius: 13,
-                        alignItems: "center",
-                        backgroundColor: isAutostartConfigured ? C_EMERALD_SOFT : C_EMERALD,
-                        borderWidth: isAutostartConfigured ? 1 : 0,
-                        borderColor: C_EMERALD,
-                        opacity: pressed ? 0.82 : 1,
-                      })}
-                    >
-                      <Text
-                        style={{
-                          color: isAutostartConfigured ? C_EMERALD : C_DARK_INK,
-                          fontSize: 13,
-                          fontWeight: "700",
-                        }}
-                      >
-                        Autostart
-                      </Text>
-                    </Pressable>
-
                     <Pressable
                       onPress={() =>
                         showToast(
@@ -2358,6 +2301,7 @@ export function createRinglyScreen(
                       style={({ pressed }) => ({
                         flex: 1,
                         paddingVertical: 11,
+                        paddingHorizontal: 6,
                         borderRadius: 13,
                         alignItems: "center",
                         backgroundColor: isCompanionBound ? C_EMERALD_SOFT : C_EMERALD,
@@ -2369,11 +2313,76 @@ export function createRinglyScreen(
                       <Text
                         style={{
                           color: isCompanionBound ? C_EMERALD : C_DARK_INK,
-                          fontSize: 13,
+                          fontSize: 12.5,
                           fontWeight: "700",
                         }}
+                        numberOfLines={1}
                       >
                         Bind Ring
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      onPress={() =>
+                        showToast(
+                          isAutostartConfigured
+                            ? "Background Autostart configured on phone"
+                            : "Open Ringly on phone → Settings → Autostart to allow background wake",
+                        )
+                      }
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        paddingVertical: 11,
+                        paddingHorizontal: 6,
+                        borderRadius: 13,
+                        alignItems: "center",
+                        backgroundColor: isAutostartConfigured ? C_EMERALD_SOFT : C_EMERALD,
+                        borderWidth: isAutostartConfigured ? 1 : 0,
+                        borderColor: C_EMERALD,
+                        opacity: pressed ? 0.82 : 1,
+                      })}
+                    >
+                      <Text
+                        style={{
+                          color: isAutostartConfigured ? C_EMERALD : C_DARK_INK,
+                          fontSize: 12.5,
+                          fontWeight: "700",
+                        }}
+                        numberOfLines={1}
+                      >
+                        Autostart
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      onPress={() =>
+                        showToast(
+                          isBatteryUnrestricted
+                            ? "Battery optimization: Unrestricted on phone"
+                            : "Open Ringly on phone → Settings → Battery to allow unrestricted background",
+                        )
+                      }
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        paddingVertical: 11,
+                        paddingHorizontal: 6,
+                        borderRadius: 13,
+                        alignItems: "center",
+                        backgroundColor: isBatteryUnrestricted ? C_EMERALD_SOFT : C_EMERALD,
+                        borderWidth: isBatteryUnrestricted ? 1 : 0,
+                        borderColor: C_EMERALD,
+                        opacity: pressed ? 0.82 : 1,
+                      })}
+                    >
+                      <Text
+                        style={{
+                          color: isBatteryUnrestricted ? C_EMERALD : C_DARK_INK,
+                          fontSize: 12.5,
+                          fontWeight: "700",
+                        }}
+                        numberOfLines={1}
+                      >
+                        Battery
                       </Text>
                     </Pressable>
                   </View>

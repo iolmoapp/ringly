@@ -1096,32 +1096,47 @@ class MainActivity : AppCompatActivity() {
                 toast("Connecting to SR116…")
             }
         }
-        btnRingBattery = makeGradientButton("Battery", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
-            requestIgnoreBatteryOptimizations()
-        }
-        btnRow.addView(btnRingConnect, weightLp(1.1f, right = 6))
+        btnRow.addView(btnRingConnect, weightLp(1f, right = 6))
         btnRow.addView(
             makeSecondaryButton("Disconnect") {
                 RingForegroundService.instance?.disconnectRing()
                 toast("Disconnected ring")
             },
-            weightLp(1f, right = 6),
+            weightLp(1f),
         )
-        btnRow.addView(btnRingBattery, weightLp(0.9f))
         hwCard.addView(btnRow)
 
         val bgRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = marginLp(top = 8)
         }
-        btnRingAutostart = makeGradientButton("Autostart", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
-            openHyperOsAutostartSettings()
-        }
         btnRingBind = makeGradientButton("Bind Ring", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
             requestCompanionRingAssociation()
+        }.apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            textSize = 12.5f
+            setPadding(dp(6), dp(10), dp(6), dp(10))
         }
+        btnRingAutostart = makeGradientButton("Autostart", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+            openHyperOsAutostartSettings()
+        }.apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            textSize = 12.5f
+            setPadding(dp(6), dp(10), dp(6), dp(10))
+        }
+        btnRingBattery = makeGradientButton("Battery", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+            requestIgnoreBatteryOptimizations()
+        }.apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            textSize = 12.5f
+            setPadding(dp(6), dp(10), dp(6), dp(10))
+        }
+        bgRow.addView(btnRingBind, weightLp(1f, right = 6))
         bgRow.addView(btnRingAutostart, weightLp(1f, right = 6))
-        bgRow.addView(btnRingBind, weightLp(1f))
+        bgRow.addView(btnRingBattery, weightLp(1f))
         hwCard.addView(bgRow)
         col.addView(hwCard)
 

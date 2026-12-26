@@ -172,11 +172,17 @@ export type RingDeviceInfo = z.output<typeof ringDeviceSchema>;
 export const heartRateSampleSchema = z.object({
   timestamp: z.number(),
   bpm: z.number().min(20).max(260),
+  min: z.number().min(20).max(260).optional(),
+  max: z.number().min(20).max(260).optional(),
+  manual: z.boolean().optional(),
 });
 
 export const spo2SampleSchema = z.object({
   timestamp: z.number(),
   percent: z.number().min(50).max(100),
+  min: z.number().min(50).max(100).optional(),
+  max: z.number().min(50).max(100).optional(),
+  manual: z.boolean().optional(),
 });
 
 export const stepDaySchema = z.object({

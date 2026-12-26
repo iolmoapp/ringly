@@ -43,6 +43,7 @@ import com.ringly.app.health.HeartRatePoint
 import com.ringly.app.health.SleepDayRecord
 import com.ringly.app.health.Spo2Point
 import com.ringly.app.health.StepDayRecord
+import com.ringly.app.health.VitalSummaryRecord
 import com.ringly.app.input.RingHidTapMonitor
 import com.ringly.app.relay.PaseoRelayBridge
 import com.ringly.app.ui.MainActivity
@@ -59,6 +60,8 @@ import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 data class RinglyUiState(
     val ringConnected: Boolean = false,
@@ -140,6 +143,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private var findingRingActive = false
     private var hrMeasureStartedMs = 0L
     private var spo2MeasureStartedMs = 0L
+    private var hrFirstValidMs = 0L
+    private var spo2FirstValidMs = 0L
+    private val hrSessionSamples = ArrayList<Int>()
+    private val spo2SessionSamples = ArrayList<Int>()
     private var isForegroundActive = false
 
     private val offlineDismissRunnable = Runnable {
@@ -236,21 +243,27 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
+    private val hrSessionFinalizeRunnable = Runnable {
+        if (currentState().measuringHr) {
+            finalizeHrMeasurement(reason = "window")
+        }
+    }
+
+    private val spo2SessionFinalizeRunnable = Runnable {
+        if (currentState().measuringSpo2) {
+            finalizeSpo2Measurement(reason = "window")
+        }
+    }
+
     private val hrMeasureTimeoutRunnable = Runnable {
         if (currentState().measuringHr) {
-            if (ble.isConnected()) ble.enqueueCommand(Sr116Protocol.cmdCloseHeartRate())
-            updateState { copy(measuringHr = false) }
-            pushHealthToRingly()
-            appendLog("HEALTH", "Heart Rate measurement completed (timeout)")
+            finalizeHrMeasurement(reason = "timeout")
         }
     }
 
     private val spo2MeasureTimeoutRunnable = Runnable {
         if (currentState().measuringSpo2) {
-            if (ble.isConnected()) ble.enqueueCommand(Sr116Protocol.cmdOpenCloseSpo2(false))
-            updateState { copy(measuringSpo2 = false) }
-            pushHealthToRingly()
-            appendLog("HEALTH", "SpO2 measurement completed (timeout)")
+            finalizeSpo2Measurement(reason = "timeout")
         }
     }
 
@@ -486,8 +499,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     // --- Health history getters for graphical detail views ---
 
-    fun getHeartRateHistory(): List<HeartRatePoint> = health.sortedHeartRates()
-    fun getSpo2History(): List<Spo2Point> = health.sortedSpo2s()
+    fun getHeartRateHistory(): List<VitalSummaryRecord> = health.coalescedHeartRates()
+    fun getSpo2History(): List<VitalSummaryRecord> = health.coalescedSpo2s()
     fun getStepsHistory(): List<StepDayRecord> = health.sortedSteps()
     fun getSleepHistory(): List<SleepDayRecord> = health.sortedSleeps()
 
@@ -729,23 +742,91 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     fun startHeartRateMeasurement() {
         if (!ble.isConnected()) return
         hrMeasureStartedMs = System.currentTimeMillis()
+        hrFirstValidMs = 0L
+        synchronized(hrSessionSamples) { hrSessionSamples.clear() }
         updateState { copy(measuringHr = true) }
         pushHealthToRingly()
+        ble.enqueueCommand(Sr116Protocol.cmdSetTime(), silent = true)
         ble.enqueueCommand(Sr116Protocol.cmdOpenHeartRate())
-        appendLog("HEALTH", "Started live Heart Rate measurement (30s)")
+        appendLog("HEALTH", "Started live Heart Rate measurement (35s max)")
+        mainHandler.removeCallbacks(hrSessionFinalizeRunnable)
         mainHandler.removeCallbacks(hrMeasureTimeoutRunnable)
-        mainHandler.postDelayed(hrMeasureTimeoutRunnable, 30_000L)
+        mainHandler.postDelayed(hrMeasureTimeoutRunnable, 35_000L)
     }
 
     fun startSpo2Measurement() {
         if (!ble.isConnected()) return
         spo2MeasureStartedMs = System.currentTimeMillis()
+        spo2FirstValidMs = 0L
+        synchronized(spo2SessionSamples) { spo2SessionSamples.clear() }
         updateState { copy(measuringSpo2 = true) }
         pushHealthToRingly()
+        ble.enqueueCommand(Sr116Protocol.cmdSetTime(), silent = true)
         ble.enqueueCommand(Sr116Protocol.cmdOpenCloseSpo2(true))
-        appendLog("HEALTH", "Started live SpO2 measurement")
+        appendLog("HEALTH", "Started live SpO2 measurement (45s max)")
+        mainHandler.removeCallbacks(spo2SessionFinalizeRunnable)
         mainHandler.removeCallbacks(spo2MeasureTimeoutRunnable)
         mainHandler.postDelayed(spo2MeasureTimeoutRunnable, 45_000L)
+    }
+
+    private fun finalizeHrMeasurement(reason: String) {
+        mainHandler.removeCallbacks(hrSessionFinalizeRunnable)
+        mainHandler.removeCallbacks(hrMeasureTimeoutRunnable)
+        if (ble.isConnected()) ble.enqueueCommand(Sr116Protocol.cmdCloseHeartRate())
+        val collected = synchronized(hrSessionSamples) {
+            val copy = hrSessionSamples.toList()
+            hrSessionSamples.clear()
+            copy
+        }
+        val now = System.currentTimeMillis()
+        if (collected.isNotEmpty()) {
+            val minV = collected.min()
+            val maxV = collected.max()
+            val avgV = collected.average().roundToInt()
+            health.addHeartRate(now, avgV, minBpm = minV, maxBpm = maxV, manual = true)
+            appendLog("HR", "Manual HR saved ($reason): min=$minV avg=$avgV max=$maxV (${collected.size} samples)")
+        } else {
+            appendLog("HR", "Heart Rate measurement ended without valid pulse ($reason)")
+        }
+        updateState {
+            copy(
+                latestHr = health.latestHeartRate(),
+                measuringHr = false,
+                healthRevision = System.currentTimeMillis(),
+            )
+        }
+        refreshNotification()
+        pushHealthToRingly()
+    }
+
+    private fun finalizeSpo2Measurement(reason: String) {
+        mainHandler.removeCallbacks(spo2SessionFinalizeRunnable)
+        mainHandler.removeCallbacks(spo2MeasureTimeoutRunnable)
+        if (ble.isConnected()) ble.enqueueCommand(Sr116Protocol.cmdOpenCloseSpo2(false))
+        val collected = synchronized(spo2SessionSamples) {
+            val copy = spo2SessionSamples.toList()
+            spo2SessionSamples.clear()
+            copy
+        }
+        val now = System.currentTimeMillis()
+        if (collected.isNotEmpty()) {
+            val minV = collected.min()
+            val maxV = collected.max()
+            val avgV = collected.average().roundToInt()
+            health.addSpo2(now, avgV, minPercent = minV, maxPercent = maxV, manual = true)
+            appendLog("SPO2", "Manual SpO2 saved ($reason): min=$minV avg=$avgV max=$maxV (${collected.size} samples)")
+        } else {
+            appendLog("SPO2", "SpO2 measurement ended without valid reading ($reason)")
+        }
+        updateState {
+            copy(
+                latestSpo2 = health.latestSpo2(),
+                measuringSpo2 = false,
+                healthRevision = System.currentTimeMillis(),
+            )
+        }
+        refreshNotification()
+        pushHealthToRingly()
     }
 
     fun syncAllHealthHistory() {
@@ -1273,10 +1354,14 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         if (connected && !deviceName.isNullOrBlank()) hidMonitor.setExpectedRingName(deviceName)
         if (!connected) {
             stopFindRing()
+            mainHandler.removeCallbacks(hrSessionFinalizeRunnable)
+            mainHandler.removeCallbacks(spo2SessionFinalizeRunnable)
             mainHandler.removeCallbacks(hrMeasureTimeoutRunnable)
             mainHandler.removeCallbacks(spo2MeasureTimeoutRunnable)
             mainHandler.removeCallbacks(stepsSyncTimeoutRunnable)
             mainHandler.removeCallbacks(sleepSyncTimeoutRunnable)
+            synchronized(hrSessionSamples) { hrSessionSamples.clear() }
+            synchronized(spo2SessionSamples) { spo2SessionSamples.clear() }
         }
         val hidActive = ensureHidMonitorStarted()
         updateState {
@@ -1379,49 +1464,109 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 }
             }
             is Sr116Protocol.Packet.HeartRate -> {
-                health.addHeartRate(packet.timestampMs, packet.bpm)
-                val finishedLiveHr = currentState().measuringHr &&
-                    (System.currentTimeMillis() - hrMeasureStartedMs >= 1500L)
-                if (finishedLiveHr) {
-                    mainHandler.removeCallbacks(hrMeasureTimeoutRunnable)
-                    if (ble.isConnected()) ble.enqueueCommand(Sr116Protocol.cmdCloseHeartRate())
+                // Ignore optical PPG warm-up packets (bpm == 0) so manual measurements never abort early.
+                if (packet.bpm !in 30..240) {
+                    appendLog("HR", "Warm-up HR packet ignored (bpm=${packet.bpm})")
+                    return
                 }
-                updateState {
-                    copy(
-                        latestHr = health.latestHeartRate(),
-                        measuringHr = if (finishedLiveHr) false else measuringHr,
-                        healthRevision = System.currentTimeMillis(),
-                    )
-                }
-                appendLog("HR", "${packet.bpm} bpm")
-                refreshNotification()
-                scheduleHealthSync()
-            }
-            is Sr116Protocol.Packet.Spo2 -> {
-                health.addSpo2(packet.timestampMs, packet.percent)
-                val finishedLiveSpo2 = currentState().measuringSpo2 &&
-                    (System.currentTimeMillis() - spo2MeasureStartedMs >= 1500L)
-                if (finishedLiveSpo2) {
-                    mainHandler.removeCallbacks(spo2MeasureTimeoutRunnable)
-                }
-                updateState {
-                    copy(
-                        latestSpo2 = health.latestSpo2(),
-                        measuringSpo2 = if (finishedLiveSpo2) false else measuringSpo2,
-                        healthRevision = System.currentTimeMillis(),
-                    )
-                }
-                appendLog("SPO2", "${packet.percent}%")
-                refreshNotification()
-                scheduleHealthSync()
-            }
-            is Sr116Protocol.Packet.Spo2Finished -> {
-                mainHandler.removeCallbacks(spo2MeasureTimeoutRunnable)
-                if (currentState().measuringSpo2) {
-                    updateState { copy(measuringSpo2 = false) }
+                val now = System.currentTimeMillis()
+                if (currentState().measuringHr) {
+                    val snapshot = synchronized(hrSessionSamples) {
+                        hrSessionSamples.add(packet.bpm)
+                        hrSessionSamples.toList()
+                    }
+                    if (hrFirstValidMs == 0L) {
+                        hrFirstValidMs = now
+                        mainHandler.removeCallbacks(hrSessionFinalizeRunnable)
+                        mainHandler.postDelayed(hrSessionFinalizeRunnable, 8_000L)
+                    }
+                    val liveMin = snapshot.min()
+                    val liveMax = snapshot.max()
+                    val liveAvg = snapshot.average().roundToInt()
+                    updateState {
+                        copy(
+                            latestHr = HeartRatePoint(now, liveAvg, liveMin, liveMax, manual = true),
+                            healthRevision = now,
+                        )
+                    }
+                    refreshNotification()
+                    appendLog("HR", "Live manual sample ${packet.bpm} bpm (n=${snapshot.size}, min=$liveMin avg=$liveAvg max=$liveMax)")
+                    if (snapshot.size >= 8 && now - hrFirstValidMs >= 5_000L) {
+                        finalizeHrMeasurement(reason = "samples")
+                    }
+                } else {
+                    val accurateTs = if (packet.timestampMs > 0L && abs(now - packet.timestampMs) <= 3 * 60_000L) {
+                        packet.timestampMs
+                    } else {
+                        now
+                    }
+                    health.addHeartRate(accurateTs, packet.bpm)
+                    updateState {
+                        copy(
+                            latestHr = health.latestHeartRate(),
+                            healthRevision = now,
+                        )
+                    }
+                    appendLog("HR", "${packet.bpm} bpm")
+                    refreshNotification()
                     scheduleHealthSync()
                 }
-                appendLog("SPO2", "Measurement finished")
+            }
+            is Sr116Protocol.Packet.Spo2 -> {
+                // Ignore red/IR warm-up packets (percent == 0) so manual SpO2 measurements never abort early.
+                if (packet.percent !in 50..100) {
+                    appendLog("SPO2", "Warm-up SpO2 packet ignored (percent=${packet.percent})")
+                    return
+                }
+                val now = System.currentTimeMillis()
+                if (currentState().measuringSpo2) {
+                    val snapshot = synchronized(spo2SessionSamples) {
+                        spo2SessionSamples.add(packet.percent)
+                        spo2SessionSamples.toList()
+                    }
+                    if (spo2FirstValidMs == 0L) {
+                        spo2FirstValidMs = now
+                        mainHandler.removeCallbacks(spo2SessionFinalizeRunnable)
+                        mainHandler.postDelayed(spo2SessionFinalizeRunnable, 8_000L)
+                    }
+                    val liveMin = snapshot.min()
+                    val liveMax = snapshot.max()
+                    val liveAvg = snapshot.average().roundToInt()
+                    updateState {
+                        copy(
+                            latestSpo2 = Spo2Point(now, liveAvg, liveMin, liveMax, manual = true),
+                            healthRevision = now,
+                        )
+                    }
+                    refreshNotification()
+                    appendLog("SPO2", "Live manual sample ${packet.percent}% (n=${snapshot.size}, min=$liveMin avg=$liveAvg max=$liveMax)")
+                    if (snapshot.size >= 8 && now - spo2FirstValidMs >= 5_000L) {
+                        finalizeSpo2Measurement(reason = "samples")
+                    }
+                } else {
+                    val accurateTs = if (packet.timestampMs > 0L && abs(now - packet.timestampMs) <= 3 * 60_000L) {
+                        packet.timestampMs
+                    } else {
+                        now
+                    }
+                    health.addSpo2(accurateTs, packet.percent)
+                    updateState {
+                        copy(
+                            latestSpo2 = health.latestSpo2(),
+                            healthRevision = now,
+                        )
+                    }
+                    appendLog("SPO2", "${packet.percent}%")
+                    refreshNotification()
+                    scheduleHealthSync()
+                }
+            }
+            is Sr116Protocol.Packet.Spo2Finished -> {
+                if (currentState().measuringSpo2) {
+                    finalizeSpo2Measurement(reason = "ring_end")
+                } else {
+                    appendLog("SPO2", "Measurement finished")
+                }
             }
             is Sr116Protocol.Packet.Temperature -> {
                 // Skin temperature sensor on SR116 is fixed at 31.0 C and removed.

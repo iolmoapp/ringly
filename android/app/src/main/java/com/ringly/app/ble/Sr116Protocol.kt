@@ -337,17 +337,25 @@ object Sr116Protocol {
                 }
             }
 
-            CMD_HR_DATA -> if (dataLen >= 7) {
-                val ts = readDeviceTimestampMs(p)
-                val hr = p.get().toInt() and 0xFF
-                Packet.HeartRate(ts, hr)
-            } else null
+            CMD_HR_DATA -> when {
+                dataLen >= 7 -> {
+                    val ts = readDeviceTimestampMs(p)
+                    val hr = p.get().toInt() and 0xFF
+                    Packet.HeartRate(ts, hr)
+                }
+                dataLen >= 1 -> Packet.HeartRate(0L, p.get().toInt() and 0xFF)
+                else -> null
+            }
 
-            CMD_SPO2_DATA -> if (dataLen >= 7) {
-                val ts = readDeviceTimestampMs(p)
-                val spo2 = p.get().toInt() and 0xFF
-                Packet.Spo2(ts, spo2)
-            } else null
+            CMD_SPO2_DATA -> when {
+                dataLen >= 7 -> {
+                    val ts = readDeviceTimestampMs(p)
+                    val spo2 = p.get().toInt() and 0xFF
+                    Packet.Spo2(ts, spo2)
+                }
+                dataLen >= 1 -> Packet.Spo2(0L, p.get().toInt() and 0xFF)
+                else -> null
+            }
 
             CMD_SPO2_END -> Packet.Spo2Finished
 

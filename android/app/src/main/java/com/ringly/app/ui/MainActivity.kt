@@ -126,9 +126,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swAutoHcDaily: Switch
     private lateinit var tvSyncBadge: TextView
 
-    // Active health chart dialog live-measuring hook
+    // Active health chart dialog live-measuring & live-data refresh hooks
     private var activeHealthDialogMetric: String? = null
     private var activeHealthMeasureBtn: Button? = null
+    private var activeHealthDialogRefresher: (() -> Unit)? = null
+    private var lastDialogHealthRevision = -1L
 
     // Tab 2: Settings (SR116 Ring Hardware + Tap Remapper)
     private lateinit var tvRingDetail: TextView
@@ -149,6 +151,8 @@ class MainActivity : AppCompatActivity() {
     private var syncingControls = false
     private var latestState = RinglyUiState()
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.US)
+    private val dateTimeFmt = SimpleDateFormat("MMM d HH:mm", Locale.US)
+    private val dayKeyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     private val hourBucketFmt = SimpleDateFormat("MM/dd HH", Locale.US)
 
     private val permissionLauncher = registerForActivityResult(
@@ -1207,10 +1211,20 @@ class MainActivity : AppCompatActivity() {
         )
         root.addView(headRow)
 
+        val kpiHeader = TextView(this).apply {
+            textSize = 11f
+            setTextColor(COLOR_MUTED)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            letterSpacing = 0.06f
+            setPadding(dp(2), dp(10), 0, 0)
+            visibility = View.GONE
+        }
+        root.addView(kpiHeader)
+
         val kpiRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(12)
+                topMargin = dp(6)
             }
         }
 
@@ -1221,93 +1235,109 @@ class MainActivity : AppCompatActivity() {
             background = makeRoundedRect(COLOR_INPUT, COLOR_CARD_BORDER, 14)
         }
 
+        val readingsHeader = makeSectionLabel("CHRONOLOGICAL MEASUREMENTS").apply {
+            setPadding(0, dp(12), 0, dp(4))
+        }
         val readingsList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        when (metric) {
-            "hr", "spo2" -> {
-                val points: List<Pair<Long, Double>> = when (metric) {
-                    "hr" -> svc.getHeartRateHistory().map { it.timestampMs to it.bpm.toDouble() }
-                    else -> svc.getSpo2History().map { it.timestampMs to it.percent.toDouble() }
+        fun populateHealthContent() {
+            kpiRow.removeAllViews()
+            readingsList.removeAllViews()
+            when (metric) {
+                "hr", "spo2" -> {
+                    val records = if (metric == "hr") svc.getHeartRateHistory() else svc.getSpo2History()
+                    val unit = if (metric == "hr") "bpm" else "%"
+                    val latest = records.lastOrNull()
+
+                    if (latest != null) {
+                        val manualTag = if (latest.manual) " · Manual" else ""
+                        kpiHeader.text = "LATEST MEASUREMENT · ${formatLogTimestamp(latest.timestampMs)}$manualTag"
+                        kpiHeader.visibility = View.VISIBLE
+                    } else {
+                        kpiHeader.visibility = View.GONE
+                    }
+
+                    kpiRow.addView(makeMiniKpi("MIN", latest?.let { "${it.min} $unit" } ?: "--", COLOR_CYAN), weightLp(1f, right = 6))
+                    kpiRow.addView(makeMiniKpi("AVG", latest?.let { "${it.avg} $unit" } ?: "--", COLOR_EMERALD), weightLp(1f, right = 6))
+                    kpiRow.addView(makeMiniKpi("MAX", latest?.let { "${it.max} $unit" } ?: "--", COLOR_ICE_BLUE), weightLp(1f))
+
+                    // Group chronologically by hour into LoraFit-style Min/Avg/Max range bars using true min/max
+                    val grouped = LinkedHashMap<String, MutableList<com.ringly.app.health.VitalSummaryRecord>>()
+                    records.forEach { rec ->
+                        val key = hourBucketFmt.format(Date(rec.timestampMs))
+                        grouped.getOrPut(key) { ArrayList() }.add(rec)
+                    }
+                    val bars = grouped.entries.toList().takeLast(14).map { (k, recs) ->
+                        HealthChartView.RangeBar(
+                            label = k.takeLast(2) + "h",
+                            min = recs.minOf { it.min }.toDouble(),
+                            max = recs.maxOf { it.max }.toDouble(),
+                            avg = recs.map { it.avg }.average(),
+                        )
+                    }
+                    chartView.setRangeData(bars, unit, 0)
+
+                    records.reversed().take(20).forEach { rec ->
+                        val manualSuffix = if (rec.manual) " · Manual" else ""
+                        val left = formatLogTimestamp(rec.timestampMs) + manualSuffix
+                        val right = "Min ${rec.min} · Avg ${rec.avg} · Max ${rec.max} $unit"
+                        readingsList.addView(makeReadingRow(left, right))
+                    }
                 }
-                val unit = if (metric == "hr") "bpm" else "%"
-                val fmt: (Double) -> String = { "${it.toInt()}" }
 
-                val minV = points.minOfOrNull { it.second }
-                val avgV = if (points.isNotEmpty()) points.map { it.second }.average() else null
-                val maxV = points.maxOfOrNull { it.second }
+                "steps" -> {
+                    kpiHeader.visibility = View.GONE
+                    val days = svc.getStepsHistory().takeLast(10)
+                    val today = days.lastOrNull()
+                    kpiRow.addView(makeMiniKpi("STEPS", today?.steps?.toString() ?: "--", COLOR_EMERALD), weightLp(1f, right = 6))
+                    kpiRow.addView(makeMiniKpi("KCAL", today?.let { "${it.calories}" } ?: "--", COLOR_CYAN), weightLp(1f, right = 6))
+                    kpiRow.addView(makeMiniKpi("DIST", today?.let { "${it.distanceMeters} m" } ?: "--", COLOR_ICE_BLUE), weightLp(1f))
 
-                kpiRow.addView(makeMiniKpi("MIN", minV?.let { "${fmt(it)} $unit" } ?: "--", COLOR_CYAN), weightLp(1f, right = 6))
-                kpiRow.addView(makeMiniKpi("AVG", avgV?.let { "${fmt(it)} $unit" } ?: "--", COLOR_EMERALD), weightLp(1f, right = 6))
-                kpiRow.addView(makeMiniKpi("MAX", maxV?.let { "${fmt(it)} $unit" } ?: "--", COLOR_ICE_BLUE), weightLp(1f))
-
-                // Group chronologically by hour into LoraFit-style Min/Avg/Max range bars
-                val grouped = LinkedHashMap<String, MutableList<Double>>()
-                points.forEach { (ts, v) ->
-                    val key = hourBucketFmt.format(Date(ts))
-                    grouped.getOrPut(key) { ArrayList() }.add(v)
-                }
-                val bars = grouped.entries.toList().takeLast(14).map { (k, vals) ->
-                    HealthChartView.RangeBar(
-                        label = k.takeLast(2) + "h",
-                        min = vals.min(),
-                        max = vals.max(),
-                        avg = vals.average(),
+                    chartView.setColumnData(
+                        days.map {
+                            HealthChartView.ColumnBar(
+                                label = it.date.takeLast(5),
+                                value = it.steps.toDouble(),
+                                displayValue = "${it.steps}",
+                            )
+                        },
                     )
+                    days.reversed().forEach {
+                        readingsList.addView(makeReadingRow(it.date, "${it.steps} steps · ${it.calories} kcal"))
+                    }
                 }
-                chartView.setRangeData(bars, unit, 0)
 
-                points.reversed().take(12).forEach { (ts, v) ->
-                    readingsList.addView(makeReadingRow(timeFmt.format(Date(ts)), "${fmt(v)} $unit"))
-                }
-            }
+                else -> {
+                    kpiHeader.visibility = View.GONE
+                    val sleeps = svc.getSleepHistory().takeLast(10)
+                    val latest = sleeps.lastOrNull()
+                    kpiRow.addView(makeMiniKpi("DEEP", "${latest?.deepMinutes ?: 0}m", COLOR_TEAL), weightLp(1f, right = 4))
+                    kpiRow.addView(makeMiniKpi("LIGHT", "${latest?.lightMinutes ?: 0}m", COLOR_EMERALD), weightLp(1f, right = 4))
+                    kpiRow.addView(makeMiniKpi("REM", "${latest?.remMinutes ?: 0}m", COLOR_CYAN), weightLp(1f, right = 4))
+                    kpiRow.addView(makeMiniKpi("AWAKE", "${latest?.awakeMinutes ?: 0}m", COLOR_GREY_OFF), weightLp(1f))
 
-            "steps" -> {
-                val days = svc.getStepsHistory().takeLast(10)
-                val today = days.lastOrNull()
-                kpiRow.addView(makeMiniKpi("STEPS", today?.steps?.toString() ?: "--", COLOR_EMERALD), weightLp(1f, right = 6))
-                kpiRow.addView(makeMiniKpi("KCAL", today?.let { "${it.calories}" } ?: "--", COLOR_CYAN), weightLp(1f, right = 6))
-                kpiRow.addView(makeMiniKpi("DIST", today?.let { "${it.distanceMeters} m" } ?: "--", COLOR_ICE_BLUE), weightLp(1f))
-
-                chartView.setColumnData(
-                    days.map {
-                        HealthChartView.ColumnBar(
-                            label = it.date.takeLast(5),
-                            value = it.steps.toDouble(),
-                            displayValue = "${it.steps}",
-                        )
-                    },
-                )
-                days.reversed().forEach {
-                    readingsList.addView(makeReadingRow(it.date, "${it.steps} steps · ${it.calories} kcal"))
-                }
-            }
-
-            else -> {
-                val sleeps = svc.getSleepHistory().takeLast(10)
-                val latest = sleeps.lastOrNull()
-                kpiRow.addView(makeMiniKpi("DEEP", "${latest?.deepMinutes ?: 0}m", COLOR_TEAL), weightLp(1f, right = 4))
-                kpiRow.addView(makeMiniKpi("LIGHT", "${latest?.lightMinutes ?: 0}m", COLOR_EMERALD), weightLp(1f, right = 4))
-                kpiRow.addView(makeMiniKpi("REM", "${latest?.remMinutes ?: 0}m", COLOR_CYAN), weightLp(1f, right = 4))
-                kpiRow.addView(makeMiniKpi("AWAKE", "${latest?.awakeMinutes ?: 0}m", COLOR_GREY_OFF), weightLp(1f))
-
-                chartView.setSleepData(
-                    sleeps.map {
-                        HealthChartView.SleepBar(
-                            label = it.date.takeLast(5),
-                            deepMin = it.deepMinutes,
-                            lightMin = it.lightMinutes,
-                            remMin = it.remMinutes,
-                            awakeMin = it.awakeMinutes,
-                        )
-                    },
-                )
-                sleeps.reversed().forEach {
-                    val h = it.totalMinutes / 60
-                    val m = it.totalMinutes % 60
-                    readingsList.addView(makeReadingRow(it.date, "${h}h ${m}m (D ${it.deepMinutes}m · L ${it.lightMinutes}m · R ${it.remMinutes}m)"))
+                    chartView.setSleepData(
+                        sleeps.map {
+                            HealthChartView.SleepBar(
+                                label = it.date.takeLast(5),
+                                deepMin = it.deepMinutes,
+                                lightMin = it.lightMinutes,
+                                remMin = it.remMinutes,
+                                awakeMin = it.awakeMinutes,
+                            )
+                        },
+                    )
+                    sleeps.reversed().forEach {
+                        val h = it.totalMinutes / 60
+                        val m = it.totalMinutes % 60
+                        readingsList.addView(makeReadingRow(it.date, "${h}h ${m}m (D ${it.deepMinutes}m · L ${it.lightMinutes}m · R ${it.remMinutes}m)"))
+                    }
                 }
             }
+            readingsHeader.visibility = if (readingsList.childCount > 0) View.VISIBLE else View.GONE
         }
+
+        populateHealthContent()
 
         root.addView(kpiRow)
         root.addView(chartView)
@@ -1330,6 +1360,8 @@ class MainActivity : AppCompatActivity() {
         }
         activeHealthDialogMetric = metric
         activeHealthMeasureBtn = measureBtn
+        activeHealthDialogRefresher = { populateHealthContent() }
+        lastDialogHealthRevision = latestState.healthRevision
         updateMeasureButtonVisual(measureBtn, metric, isMeasuringNow)
         root.addView(measureBtn, marginLp(top = 12))
 
@@ -1353,15 +1385,8 @@ class MainActivity : AppCompatActivity() {
         }
         intValRef = intVal
         root.addView(intRow, marginLp(top = 10))
-
-        if (readingsList.childCount > 0) {
-            root.addView(
-                makeSectionLabel("CHRONOLOGICAL MEASUREMENTS").apply {
-                    setPadding(0, dp(12), 0, dp(4))
-                },
-            )
-            root.addView(readingsList)
-        }
+        root.addView(readingsHeader)
+        root.addView(readingsList)
 
         val scroll = ScrollView(this).apply {
             addView(root)
@@ -1371,6 +1396,8 @@ class MainActivity : AppCompatActivity() {
             if (activeHealthDialogMetric == metric) {
                 activeHealthDialogMetric = null
                 activeHealthMeasureBtn = null
+                activeHealthDialogRefresher = null
+                lastDialogHealthRevision = -1L
             }
         }
         dialog.window?.setLayout(
@@ -1404,26 +1431,41 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun formatLogTimestamp(tsMs: Long): String {
+        val d = Date(tsMs)
+        val today = dayKeyFmt.format(Date())
+        return if (dayKeyFmt.format(d) == today) {
+            "Today ${timeFmt.format(d)}"
+        } else {
+            dateTimeFmt.format(d)
+        }
+    }
+
     private fun makeReadingRow(leftText: String, rightText: String): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(12), dp(8), dp(12), dp(8))
+        setPadding(dp(11), dp(8), dp(11), dp(8))
         background = makeRoundedRect(COLOR_SURFACE, COLOR_SURFACE_BORDER, 10)
         layoutParams = marginLp(top = 6)
         addView(
             TextView(this@MainActivity).apply {
                 text = leftText
-                textSize = 12.5f
+                textSize = 11.5f
                 setTextColor(COLOR_MUTED)
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
             },
         )
         addView(
             TextView(this@MainActivity).apply {
                 text = rightText
-                textSize = 13f
+                textSize = 12f
                 setTextColor(COLOR_EMERALD)
                 typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
             },
         )
     }
@@ -1584,18 +1626,20 @@ class MainActivity : AppCompatActivity() {
             tvMetricHr.setTextColor(if (st.measuringHr) COLOR_CYAN else COLOR_TEXT)
             tvMetricHr.textSize = if (st.measuringHr) 19f else 24f
             tvMetricHrSub.text = if (st.measuringHr) {
-                "Sensor active…"
+                st.latestHr?.let { "Live: ${it.bpm} bpm (Min ${it.minBpm} · Max ${it.maxBpm})" } ?: "Sensor active…"
             } else {
-                "Auto: ${formatInterval(st.settings.hrIntervalMin)} · Tap chart"
+                st.latestHr?.let { "${timeFmt.format(Date(it.timestampMs))} · Min ${it.minBpm} · Max ${it.maxBpm}" }
+                    ?: "Auto: ${formatInterval(st.settings.hrIntervalMin)} · Tap chart"
             }
 
             tvMetricSpo2.text = if (st.measuringSpo2) "Measuring..." else (st.latestSpo2?.let { "${it.percent}%" } ?: "--")
             tvMetricSpo2.setTextColor(if (st.measuringSpo2) COLOR_CYAN else COLOR_TEXT)
             tvMetricSpo2.textSize = if (st.measuringSpo2) 19f else 24f
             tvMetricSpo2Sub.text = if (st.measuringSpo2) {
-                "Sensor active…"
+                st.latestSpo2?.let { "Live: ${it.percent}% (Min ${it.minPercent} · Max ${it.maxPercent})" } ?: "Sensor active…"
             } else {
-                "Auto: ${formatInterval(st.settings.spo2IntervalMin)} · Tap chart"
+                st.latestSpo2?.let { "${timeFmt.format(Date(it.timestampMs))} · Min ${it.minPercent} · Max ${it.maxPercent}" }
+                    ?: "Auto: ${formatInterval(st.settings.spo2IntervalMin)} · Tap chart"
             }
 
             tvMetricSleep.text = if (st.syncingSleep) {
@@ -1616,6 +1660,10 @@ class MainActivity : AppCompatActivity() {
             val dlgBtn = activeHealthMeasureBtn
             if (dlgMetric != null && dlgBtn != null) {
                 updateMeasureButtonVisual(dlgBtn, dlgMetric, isMetricMeasuring(st, dlgMetric))
+                if (st.healthRevision != lastDialogHealthRevision) {
+                    lastDialogHealthRevision = st.healthRevision
+                    activeHealthDialogRefresher?.invoke()
+                }
             }
 
             swAutoHcDaily.isChecked = st.settings.autoHealthExportDaily

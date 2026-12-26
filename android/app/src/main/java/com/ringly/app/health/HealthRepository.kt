@@ -7,9 +7,31 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
-data class HeartRatePoint(val timestampMs: Long, val bpm: Int)
-data class Spo2Point(val timestampMs: Long, val percent: Int)
+data class HeartRatePoint(
+    val timestampMs: Long,
+    val bpm: Int,
+    val minBpm: Int = bpm,
+    val maxBpm: Int = bpm,
+    val manual: Boolean = false,
+)
+
+data class Spo2Point(
+    val timestampMs: Long,
+    val percent: Int,
+    val minPercent: Int = percent,
+    val maxPercent: Int = percent,
+    val manual: Boolean = false,
+)
+
+data class VitalSummaryRecord(
+    val timestampMs: Long,
+    val avg: Int,
+    val min: Int,
+    val max: Int,
+    val manual: Boolean = false,
+)
 data class StepDayRecord(val date: String, val steps: Int, val distanceMeters: Int, val calories: Int)
 data class SleepDayRecord(
     val date: String,
@@ -52,19 +74,57 @@ class HealthRepository(context: Context) {
     }
 
     @Synchronized
-    fun addHeartRate(timestampMs: Long, bpm: Int) {
+    fun addHeartRate(
+        timestampMs: Long,
+        bpm: Int,
+        minBpm: Int = bpm,
+        maxBpm: Int = bpm,
+        manual: Boolean = false,
+    ) {
         if (bpm !in 30..240) return
         val ts = if (timestampMs > 0) timestampMs else System.currentTimeMillis()
-        heartRates[ts] = HeartRatePoint(ts, bpm)
+        val lo = minBpm.coerceIn(30, 240).coerceAtMost(bpm)
+        val hi = maxBpm.coerceIn(30, 240).coerceAtLeast(bpm)
+        val prev = heartRates[ts]
+        heartRates[ts] = if (prev != null && !manual) {
+            HeartRatePoint(
+                timestampMs = ts,
+                bpm = bpm,
+                minBpm = minOf(prev.minBpm, lo),
+                maxBpm = maxOf(prev.maxBpm, hi),
+                manual = prev.manual,
+            )
+        } else {
+            HeartRatePoint(ts, bpm, lo, hi, manual)
+        }
         trimMap(heartRates, 500)
         save()
     }
 
     @Synchronized
-    fun addSpo2(timestampMs: Long, percent: Int) {
+    fun addSpo2(
+        timestampMs: Long,
+        percent: Int,
+        minPercent: Int = percent,
+        maxPercent: Int = percent,
+        manual: Boolean = false,
+    ) {
         if (percent !in 50..100) return
         val ts = if (timestampMs > 0) timestampMs else System.currentTimeMillis()
-        spo2s[ts] = Spo2Point(ts, percent)
+        val lo = minPercent.coerceIn(50, 100).coerceAtMost(percent)
+        val hi = maxPercent.coerceIn(50, 100).coerceAtLeast(percent)
+        val prev = spo2s[ts]
+        spo2s[ts] = if (prev != null && !manual) {
+            Spo2Point(
+                timestampMs = ts,
+                percent = percent,
+                minPercent = minOf(prev.minPercent, lo),
+                maxPercent = maxOf(prev.maxPercent, hi),
+                manual = prev.manual,
+            )
+        } else {
+            Spo2Point(ts, percent, lo, hi, manual)
+        }
         trimMap(spo2s, 500)
         save()
     }
@@ -130,10 +190,12 @@ class HealthRepository(context: Context) {
     }
 
     @Synchronized
-    fun latestHeartRate(): HeartRatePoint? = heartRates.values.maxByOrNull { it.timestampMs }
+    fun latestHeartRate(): HeartRatePoint? =
+        coalescedHeartRates().lastOrNull()?.let { HeartRatePoint(it.timestampMs, it.avg, it.min, it.max, it.manual) }
 
     @Synchronized
-    fun latestSpo2(): Spo2Point? = spo2s.values.maxByOrNull { it.timestampMs }
+    fun latestSpo2(): Spo2Point? =
+        coalescedSpo2s().lastOrNull()?.let { Spo2Point(it.timestampMs, it.avg, it.min, it.max, it.manual) }
 
     @Synchronized
     fun todaySteps(): StepDayRecord? {
@@ -149,6 +211,16 @@ class HealthRepository(context: Context) {
 
     @Synchronized
     fun sortedSpo2s(): List<Spo2Point> = spo2s.values.sortedBy { it.timestampMs }
+
+    @Synchronized
+    fun coalescedHeartRates(): List<VitalSummaryRecord> = coalesceVitalSeries(
+        sortedHeartRates().map { VitalSummaryRecord(it.timestampMs, it.bpm, it.minBpm, it.maxBpm, it.manual) },
+    )
+
+    @Synchronized
+    fun coalescedSpo2s(): List<VitalSummaryRecord> = coalesceVitalSeries(
+        sortedSpo2s().map { VitalSummaryRecord(it.timestampMs, it.percent, it.minPercent, it.maxPercent, it.manual) },
+    )
 
     @Synchronized
     fun sortedSteps(): List<StepDayRecord> = stepsByDate.values.sortedBy { it.date }
@@ -196,14 +268,28 @@ class HealthRepository(context: Context) {
         root.put("device", dev)
 
         val hrArr = JSONArray()
-        heartRates.values.sortedBy { it.timestampMs }.takeLast(120).forEach {
-            hrArr.put(JSONObject().put("timestamp", it.timestampMs).put("bpm", it.bpm))
+        coalescedHeartRates().takeLast(120).forEach {
+            hrArr.put(
+                JSONObject()
+                    .put("timestamp", it.timestampMs)
+                    .put("bpm", it.avg)
+                    .put("min", it.min)
+                    .put("max", it.max)
+                    .put("manual", it.manual),
+            )
         }
         if (hrArr.length() > 0) root.put("heartRate", hrArr)
 
         val spo2Arr = JSONArray()
-        spo2s.values.sortedBy { it.timestampMs }.takeLast(120).forEach {
-            spo2Arr.put(JSONObject().put("timestamp", it.timestampMs).put("percent", it.percent))
+        coalescedSpo2s().takeLast(120).forEach {
+            spo2Arr.put(
+                JSONObject()
+                    .put("timestamp", it.timestampMs)
+                    .put("percent", it.avg)
+                    .put("min", it.min)
+                    .put("max", it.max)
+                    .put("manual", it.manual),
+            )
         }
         if (spo2Arr.length() > 0) root.put("spo2", spo2Arr)
 
@@ -247,10 +333,28 @@ class HealthRepository(context: Context) {
         runCatching {
             val obj = JSONObject()
             obj.put("hr", JSONArray().apply {
-                heartRates.values.forEach { put(JSONObject().put("t", it.timestampMs).put("v", it.bpm)) }
+                heartRates.values.forEach {
+                    put(
+                        JSONObject()
+                            .put("t", it.timestampMs)
+                            .put("v", it.bpm)
+                            .put("min", it.minBpm)
+                            .put("max", it.maxBpm)
+                            .put("man", it.manual),
+                    )
+                }
             })
             obj.put("spo2", JSONArray().apply {
-                spo2s.values.forEach { put(JSONObject().put("t", it.timestampMs).put("v", it.percent)) }
+                spo2s.values.forEach {
+                    put(
+                        JSONObject()
+                            .put("t", it.timestampMs)
+                            .put("v", it.percent)
+                            .put("min", it.minPercent)
+                            .put("max", it.maxPercent)
+                            .put("man", it.manual),
+                    )
+                }
             })
             obj.put("steps", JSONArray().apply {
                 stepsByDate.values.forEach {
@@ -295,13 +399,27 @@ class HealthRepository(context: Context) {
             obj.optJSONArray("hr")?.let { arr ->
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
-                    heartRates[o.getLong("t")] = HeartRatePoint(o.getLong("t"), o.getInt("v"))
+                    val v = o.getInt("v")
+                    heartRates[o.getLong("t")] = HeartRatePoint(
+                        timestampMs = o.getLong("t"),
+                        bpm = v,
+                        minBpm = o.optInt("min", v),
+                        maxBpm = o.optInt("max", v),
+                        manual = o.optBoolean("man", false),
+                    )
                 }
             }
             obj.optJSONArray("spo2")?.let { arr ->
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
-                    spo2s[o.getLong("t")] = Spo2Point(o.getLong("t"), o.getInt("v"))
+                    val v = o.getInt("v")
+                    spo2s[o.getLong("t")] = Spo2Point(
+                        timestampMs = o.getLong("t"),
+                        percent = v,
+                        minPercent = o.optInt("min", v),
+                        maxPercent = o.optInt("max", v),
+                        manual = o.optBoolean("man", false),
+                    )
                 }
             }
             obj.optJSONArray("steps")?.let { arr ->
@@ -340,6 +458,52 @@ class HealthRepository(context: Context) {
                     )
                 }
             }
+        }
+    }
+
+    companion object {
+        /**
+         * Groups rapid per-second burst packets from a single measurement session (<= 90s apart)
+         * into one clean chronological record carrying accurate latest timestamp + Min / Avg / Max.
+         */
+        fun coalesceVitalSeries(
+            samples: List<VitalSummaryRecord>,
+            burstWindowMs: Long = 90_000L,
+        ): List<VitalSummaryRecord> {
+            if (samples.isEmpty()) return emptyList()
+            val sorted = samples.sortedBy { it.timestampMs }
+            val out = ArrayList<VitalSummaryRecord>()
+            var group = ArrayList<VitalSummaryRecord>()
+
+            fun flushGroup() {
+                if (group.isEmpty()) return
+                val latestTs = group.last().timestampMs
+                val minV = group.minOf { it.min }
+                val maxV = group.maxOf { it.max }
+                val avgV = group.map { it.avg }.average().roundToInt()
+                val isManual = group.any { it.manual } || group.size >= 2
+                out.add(VitalSummaryRecord(latestTs, avgV, minV, maxV, isManual))
+                group = ArrayList()
+            }
+
+            for (pt in sorted) {
+                if (group.isEmpty()) {
+                    group.add(pt)
+                } else {
+                    val prev = group.last()
+                    // Keep separate manual sessions or periodic readings > burstWindowMs apart distinct.
+                    val sameBurst = (pt.timestampMs - prev.timestampMs) <= burstWindowMs &&
+                        !(pt.manual && prev.manual)
+                    if (sameBurst) {
+                        group.add(pt)
+                    } else {
+                        flushGroup()
+                        group.add(pt)
+                    }
+                }
+            }
+            flushGroup()
+            return out
         }
     }
 }

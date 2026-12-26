@@ -9,6 +9,8 @@ import com.ringly.app.config.RinglySettingsStore
 import com.ringly.app.config.PlatformSettings
 import com.ringly.app.config.SpeakPolicy
 import com.ringly.app.config.VoicePlatformId
+import com.ringly.app.health.HealthRepository
+import com.ringly.app.health.VitalSummaryRecord
 import com.ringly.app.input.RingHidTapMonitor
 import com.ringly.app.input.ShizukuPermissionHelper
 import com.ringly.app.service.RingForegroundService
@@ -169,5 +171,37 @@ class Sr116ProtocolTest {
             "♥ -- bpm · -- steps · SpO2 --%",
             RingForegroundService.formatNotificationHealthLine(null, null, null),
         )
+    }
+
+    @Test
+    fun coalescesBurstVitalMeasurementsIntoMinAvgMaxLogs() {
+        val base = 1_798_236_134_000L
+        val raw = listOf(
+            // Legacy burst from one manual session (seconds apart -> coalesces into 1 record)
+            VitalSummaryRecord(base, 80, 80, 80, false),
+            VitalSummaryRecord(base + 2_000L, 76, 76, 76, false),
+            VitalSummaryRecord(base + 8_000L, 84, 84, 84, false),
+            // Separate later manual measurement (10 min later -> stays distinct with its own min/avg/max)
+            VitalSummaryRecord(base + 600_000L, 72, 68, 76, true),
+        )
+        val out = HealthRepository.coalesceVitalSeries(raw)
+        assertEquals(2, out.size)
+        assertEquals(base + 8_000L, out[0].timestampMs)
+        assertEquals(76, out[0].min)
+        assertEquals(80, out[0].avg)
+        assertEquals(84, out[0].max)
+        assertTrue(out[0].manual)
+
+        assertEquals(base + 600_000L, out[1].timestampMs)
+        assertEquals(68, out[1].min)
+        assertEquals(72, out[1].avg)
+        assertEquals(76, out[1].max)
+        assertTrue(out[1].manual)
+
+        // Short live HR / SpO2 packets without 6-byte timestamp still parse cleanly
+        val shortHr = Sr116Protocol.parsePacket(Sr116Protocol.buildPacket(Sr116Protocol.CMD_HR_DATA, 1, 1, byteArrayOf(78)))
+        assertEquals(78, (shortHr as Sr116Protocol.Packet.HeartRate).bpm)
+        val shortSpo2 = Sr116Protocol.parsePacket(Sr116Protocol.buildPacket(Sr116Protocol.CMD_SPO2_DATA, 1, 1, byteArrayOf(98)))
+        assertEquals(98, (shortSpo2 as Sr116Protocol.Packet.Spo2).percent)
     }
 }

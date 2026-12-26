@@ -14,11 +14,17 @@ import {
 interface HeartRateSample {
   timestamp: number;
   bpm: number;
+  min?: number;
+  max?: number;
+  manual?: boolean;
 }
 
 interface Spo2Sample {
   timestamp: number;
   percent: number;
+  min?: number;
+  max?: number;
+  manual?: boolean;
 }
 
 interface StepDay {
@@ -251,11 +257,77 @@ export function syncHealthBatch(input: {
   };
 }
 
+function coalesceHr(samples: HeartRateSample[], windowMs = 90_000): HeartRateSample[] {
+  if (!samples.length) return [];
+  const sorted = [...samples].sort((a, b) => a.timestamp - b.timestamp);
+  const out: HeartRateSample[] = [];
+  let grp: HeartRateSample[] = [];
+  const flush = () => {
+    if (!grp.length) return;
+    const latest = grp[grp.length - 1]!;
+    const min = Math.min(...grp.map((g) => g.min ?? g.bpm));
+    const max = Math.max(...grp.map((g) => g.max ?? g.bpm));
+    const avg = Math.round(grp.reduce((acc, g) => acc + g.bpm, 0) / grp.length);
+    const manual = grp.some((g) => Boolean(g.manual)) || grp.length >= 2;
+    out.push({ timestamp: latest.timestamp, bpm: avg, min, max, manual });
+    grp = [];
+  };
+  for (const pt of sorted) {
+    if (!grp.length) {
+      grp.push(pt);
+    } else {
+      const prev = grp[grp.length - 1]!;
+      const sameBurst = pt.timestamp - prev.timestamp <= windowMs && !(pt.manual && prev.manual);
+      if (sameBurst) grp.push(pt);
+      else {
+        flush();
+        grp.push(pt);
+      }
+    }
+  }
+  flush();
+  return out;
+}
+
+function coalesceSpo2(samples: Spo2Sample[], windowMs = 90_000): Spo2Sample[] {
+  if (!samples.length) return [];
+  const sorted = [...samples].sort((a, b) => a.timestamp - b.timestamp);
+  const out: Spo2Sample[] = [];
+  let grp: Spo2Sample[] = [];
+  const flush = () => {
+    if (!grp.length) return;
+    const latest = grp[grp.length - 1]!;
+    const min = Math.min(...grp.map((g) => g.min ?? g.percent));
+    const max = Math.max(...grp.map((g) => g.max ?? g.percent));
+    const avg = Math.round(grp.reduce((acc, g) => acc + g.percent, 0) / grp.length);
+    const manual = grp.some((g) => Boolean(g.manual)) || grp.length >= 2;
+    out.push({ timestamp: latest.timestamp, percent: avg, min, max, manual });
+    grp = [];
+  };
+  for (const pt of sorted) {
+    if (!grp.length) {
+      grp.push(pt);
+    } else {
+      const prev = grp[grp.length - 1]!;
+      const sameBurst = pt.timestamp - prev.timestamp <= windowMs && !(pt.manual && prev.manual);
+      if (sameBurst) grp.push(pt);
+      else {
+        flush();
+        grp.push(pt);
+      }
+    }
+  }
+  flush();
+  return out;
+}
+
 export function getHealthSummary(days = 7): HealthSummary {
   const state = loadState();
   const todayKey = new Date().toISOString().slice(0, 10);
-  const latestHeartRate = state.heartRate.length ? state.heartRate[state.heartRate.length - 1]! : null;
-  const latestSpo2 = state.spo2.length ? state.spo2[state.spo2.length - 1]! : null;
+  const coalescedHr = coalesceHr(state.heartRate);
+  const coalescedSp = coalesceSpo2(state.spo2);
+  const latestHeartRate = coalescedHr.length ? coalescedHr[coalescedHr.length - 1]! : null;
+  const latestSpo2 = coalescedSp.length ? coalescedSp[coalescedSp.length - 1]! : null;
   const todaySteps =
     state.steps.find((item) => item.date === todayKey) ??
     (state.steps.length ? state.steps[state.steps.length - 1]! : null);
@@ -268,8 +340,8 @@ export function getHealthSummary(days = 7): HealthSummary {
     latestSpo2,
     todaySteps,
     latestSleep,
-    recentHeartRate: state.heartRate.slice(-120),
-    recentSpo2: state.spo2.slice(-120),
+    recentHeartRate: coalescedHr.slice(-120),
+    recentSpo2: coalescedSp.slice(-120),
     dailySteps: state.steps.slice(-days),
     dailySleep: state.sleep.slice(-days),
   };

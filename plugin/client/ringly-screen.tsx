@@ -168,9 +168,19 @@ function formatInterval(mins: number): string {
   return `Every ${mins}m`;
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
 function formatTime(ts: number): string {
   const d = new Date(ts);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function formatLogTimestamp(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return sameDay ? `Today ${formatTime(ts)}` : `${MONTHS[d.getMonth()]} ${d.getDate()} ${formatTime(ts)}`;
 }
 
 function moveItem<T>(list: T[], index: number, delta: -1 | 1): T[] {
@@ -193,6 +203,14 @@ function normalizePriority<T extends string>(arr: T[] | undefined, defaults: T[]
   return out;
 }
 
+interface VitalPoint {
+  timestamp: number;
+  avg: number;
+  min: number;
+  max: number;
+  manual: boolean;
+}
+
 interface RangeBucket {
   label: string;
   min: number;
@@ -200,24 +218,24 @@ interface RangeBucket {
   avg: number;
 }
 
-function buildRangeBuckets(points: Array<{ timestamp: number; value: number }>): RangeBucket[] {
+function buildRangeBuckets(points: VitalPoint[]): RangeBucket[] {
   if (!points.length) return [];
   const sorted = [...points].sort((a, b) => a.timestamp - b.timestamp);
-  const grouped = new Map<string, number[]>();
+  const grouped = new Map<string, VitalPoint[]>();
   for (const pt of sorted) {
     const d = new Date(pt.timestamp);
     const key = `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}`;
     const list = grouped.get(key);
-    if (list) list.push(pt.value);
-    else grouped.set(key, [pt.value]);
+    if (list) list.push(pt);
+    else grouped.set(key, [pt]);
   }
   return Array.from(grouped.entries())
     .slice(-14)
     .map(([k, vals]) => ({
       label: `${k.slice(-2)}h`,
-      min: Math.min(...vals),
-      max: Math.max(...vals),
-      avg: vals.reduce((acc, v) => acc + v, 0) / vals.length,
+      min: Math.min(...vals.map((v) => v.min)),
+      max: Math.max(...vals.map((v) => v.max)),
+      avg: vals.reduce((acc, v) => acc + v.avg, 0) / vals.length,
     }));
 }
 
@@ -725,21 +743,32 @@ export function createRinglyScreen(
             : synced.stepsSyncIntervalMin;
       const activeMeasuring = isMetricMeasuring(selectedMetric);
 
-      const hrPoints = (health?.recentHeartRate ?? []).map((p) => ({ timestamp: p.timestamp, value: p.bpm }));
-      const spo2Points = (health?.recentSpo2 ?? []).map((p) => ({ timestamp: p.timestamp, value: p.percent }));
+      const hrPoints: VitalPoint[] = (health?.recentHeartRate ?? []).map((p) => ({
+        timestamp: p.timestamp,
+        avg: Math.round(p.bpm),
+        min: Math.round(p.min ?? p.bpm),
+        max: Math.round(p.max ?? p.bpm),
+        manual: Boolean(p.manual),
+      }));
+      const spo2Points: VitalPoint[] = (health?.recentSpo2 ?? []).map((p) => ({
+        timestamp: p.timestamp,
+        avg: Math.round(p.percent),
+        min: Math.round(p.min ?? p.percent),
+        max: Math.round(p.max ?? p.percent),
+        manual: Boolean(p.manual),
+      }));
       const stepDays = health?.dailySteps ?? [];
       const sleepDays = health?.dailySleep ?? [];
 
       const activeRangePoints = selectedMetric === "hr" ? hrPoints : spo2Points;
       const rangeUnit = selectedMetric === "hr" ? "bpm" : "%";
       const rangeBuckets = selectedMetric === "hr" || selectedMetric === "spo2" ? buildRangeBuckets(activeRangePoints) : [];
-      const minVal = activeRangePoints.length ? Math.min(...activeRangePoints.map((p) => p.value)) : null;
-      const maxVal = activeRangePoints.length ? Math.max(...activeRangePoints.map((p) => p.value)) : null;
-      const avgVal = activeRangePoints.length
-        ? activeRangePoints.reduce((s, p) => s + p.value, 0) / activeRangePoints.length
-        : null;
-      const chartMin = minVal !== null ? Math.floor(minVal - 6) : 0;
-      const chartMax = maxVal !== null ? Math.ceil(maxVal + 6) : 100;
+      const latestVital = activeRangePoints.length ? activeRangePoints[activeRangePoints.length - 1]! : null;
+      const minVal = latestVital ? latestVital.min : null;
+      const maxVal = latestVital ? latestVital.max : null;
+      const avgVal = latestVital ? latestVital.avg : null;
+      const chartMin = rangeBuckets.length ? Math.floor(Math.min(...rangeBuckets.map((b) => b.min)) - 6) : 0;
+      const chartMax = rangeBuckets.length ? Math.ceil(Math.max(...rangeBuckets.map((b) => b.max)) + 6) : 100;
       const chartSpan = Math.max(1, chartMax - chartMin);
 
       const latestSteps = stepDays.length ? stepDays[stepDays.length - 1] : null;
@@ -798,33 +827,49 @@ export function createRinglyScreen(
                 </Pressable>
               </View>
 
-              {/* KPI Row */}
+              {/* KPI Row — displays most recent measurement's Min / Avg / Max */}
               {(selectedMetric === "hr" || selectedMetric === "spo2") && (
-                <View style={{ flexDirection: "row", gap: 6, marginTop: 12 }}>
-                  {[
-                    { k: "MIN", v: minVal !== null ? `${Math.round(minVal)} ${rangeUnit}` : "--", c: C_CYAN },
-                    { k: "AVG", v: avgVal !== null ? `${Math.round(avgVal)} ${rangeUnit}` : "--", c: C_EMERALD },
-                    { k: "MAX", v: maxVal !== null ? `${Math.round(maxVal)} ${rangeUnit}` : "--", c: C_ICE_BLUE },
-                  ].map((item) => (
-                    <View
-                      key={item.k}
+                <View style={{ marginTop: 10 }}>
+                  {latestVital && (
+                    <Text
                       style={{
-                        flex: 1,
-                        backgroundColor: C_SURFACE,
-                        borderColor: C_SURFACE_BORDER,
-                        borderWidth: 1,
-                        borderRadius: 12,
-                        paddingVertical: 9,
-                        paddingHorizontal: 8,
-                        alignItems: "center",
+                        color: C_MUTED,
+                        fontSize: 10.5,
+                        fontWeight: "700",
+                        letterSpacing: 0.6,
+                        marginBottom: 6,
                       }}
                     >
-                      <Text style={{ color: C_MUTED, fontSize: 10.5, fontWeight: "700" }}>{item.k}</Text>
-                      <Text style={{ color: item.c, fontSize: 14.5, fontWeight: "700", marginTop: 2 }}>
-                        {item.v}
-                      </Text>
-                    </View>
-                  ))}
+                      LATEST MEASUREMENT · {formatLogTimestamp(latestVital.timestamp)}
+                      {latestVital.manual ? " · Manual" : ""}
+                    </Text>
+                  )}
+                  <View style={{ flexDirection: "row", gap: 6 }}>
+                    {[
+                      { k: "MIN", v: minVal !== null ? `${minVal} ${rangeUnit}` : "--", c: C_CYAN },
+                      { k: "AVG", v: avgVal !== null ? `${avgVal} ${rangeUnit}` : "--", c: C_EMERALD },
+                      { k: "MAX", v: maxVal !== null ? `${maxVal} ${rangeUnit}` : "--", c: C_ICE_BLUE },
+                    ].map((item) => (
+                      <View
+                        key={item.k}
+                        style={{
+                          flex: 1,
+                          backgroundColor: C_SURFACE,
+                          borderColor: C_SURFACE_BORDER,
+                          borderWidth: 1,
+                          borderRadius: 12,
+                          paddingVertical: 9,
+                          paddingHorizontal: 8,
+                          alignItems: "center",
+                        }}
+                      >
+                        <Text style={{ color: C_MUTED, fontSize: 10.5, fontWeight: "700" }}>{item.k}</Text>
+                        <Text style={{ color: item.c, fontSize: 14.5, fontWeight: "700", marginTop: 2 }}>
+                          {item.v}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
                 </View>
               )}
 
@@ -1102,25 +1147,30 @@ export function createRinglyScreen(
                 {(selectedMetric === "hr" || selectedMetric === "spo2") &&
                   [...activeRangePoints]
                     .reverse()
-                    .slice(0, 10)
+                    .slice(0, 20)
                     .map((pt, idx) => (
                       <View
                         key={`${pt.timestamp}-${idx}`}
                         style={{
                           flexDirection: "row",
                           justifyContent: "space-between",
-                          paddingHorizontal: 12,
+                          alignItems: "center",
+                          paddingHorizontal: 11,
                           paddingVertical: 8,
                           borderRadius: 10,
                           backgroundColor: C_SURFACE,
                           borderWidth: 1,
                           borderColor: C_SURFACE_BORDER,
                           marginTop: 6,
+                          gap: 8,
                         }}
                       >
-                        <Text style={{ color: C_MUTED, fontSize: 12.5 }}>{formatTime(pt.timestamp)}</Text>
-                        <Text style={{ color: C_EMERALD, fontSize: 13, fontWeight: "700" }}>
-                          {Math.round(pt.value)} {rangeUnit}
+                        <Text style={{ color: C_MUTED, fontSize: 11.5, flex: 1 }} numberOfLines={1}>
+                          {formatLogTimestamp(pt.timestamp)}
+                          {pt.manual ? " · Manual" : ""}
+                        </Text>
+                        <Text style={{ color: C_EMERALD, fontSize: 12, fontWeight: "700" }}>
+                          Min {pt.min} · Avg {pt.avg} · Max {pt.max} {rangeUnit}
                         </Text>
                       </View>
                     ))}
@@ -1922,7 +1972,9 @@ export function createRinglyScreen(
                           : "--",
                       sub: measuringHr
                         ? "Sensor active…"
-                        : `Auto: ${formatInterval(synced.hrIntervalMin)} · Tap chart`,
+                        : health?.latestHeartRate
+                          ? `${formatTime(health.latestHeartRate.timestamp)} · Min ${Math.round(health.latestHeartRate.min ?? health.latestHeartRate.bpm)} · Max ${Math.round(health.latestHeartRate.max ?? health.latestHeartRate.bpm)}`
+                          : `Auto: ${formatInterval(synced.hrIntervalMin)} · Tap chart`,
                     },
                   ].map((tile) => (
                     <Pressable
@@ -1985,7 +2037,9 @@ export function createRinglyScreen(
                           : "--",
                       sub: measuringSpo2
                         ? "Sensor active…"
-                        : `Auto: ${formatInterval(synced.spo2IntervalMin)} · Tap chart`,
+                        : health?.latestSpo2
+                          ? `${formatTime(health.latestSpo2.timestamp)} · Min ${Math.round(health.latestSpo2.min ?? health.latestSpo2.percent)} · Max ${Math.round(health.latestSpo2.max ?? health.latestSpo2.percent)}`
+                          : `Auto: ${formatInterval(synced.spo2IntervalMin)} · Tap chart`,
                     },
                     {
                       id: "sleep" as const,

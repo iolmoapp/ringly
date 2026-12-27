@@ -578,6 +578,59 @@ object GemWebClient {
         )
     }
 
+    /**
+     * Matches Antigravitly / Paseo Gemini harness display naming:
+     * "Neon" -> "Gemini Neon", "Helium" -> "Gemini Helium", "Auto" -> "Auto".
+     * Also heals legacy cached numeric titles (e.g. "140") from their description.
+     */
+    fun formatGeminiDisplayName(rawTitle: String, fallbackDesc: String = ""): String {
+        val t = rawTitle.trim()
+        val d = fallbackDesc.trim()
+        val candidate = when {
+            t.isNotEmpty() && !t.all { it.isDigit() } -> t
+            d.equals("Adapts to your needs", ignoreCase = true) || d.contains("adapts", ignoreCase = true) -> "Auto"
+            d.isNotEmpty() && d.length <= 24 && !d.contains(" ") -> d
+            else -> "Auto"
+        }
+        if (candidate.equals("auto", ignoreCase = true) || candidate.equals("gemini auto", ignoreCase = true)) {
+            return "Auto"
+        }
+        if (candidate.startsWith("gemini ", ignoreCase = true) || candidate.equals("gemini", ignoreCase = true)) {
+            return candidate
+        }
+        return "Gemini $candidate"
+    }
+
+    /**
+     * Parses Google BardChatUi `otAQ7b` payload (`data[15]`) exactly like Gem CLI / Antigravitly:
+     * each item is `[id, title, description, ..., item[17] = modeCategoryInt]`.
+     */
+    internal fun parseOtAq7bModels(payload: JSONArray): List<GemModelInfo> {
+        val list = payload.optJSONArray(15) ?: return emptyList()
+        val out = ArrayList<GemModelInfo>()
+        val seenIds = HashSet<String>()
+        for (i in 0 until list.length()) {
+            val item = list.optJSONArray(i) ?: continue
+            if (item.length() < 3) continue
+            val id = item.optString(0, "").trim()
+            if (id.isEmpty() || !seenIds.add(id)) continue
+            val rawTitle = item.optString(1, "").trim()
+            val rawDesc = item.optString(2, "").trim()
+            val catNum = if (!item.isNull(17)) item.optInt(17, -1) else -1
+            val modeCat = MODE_CATEGORY_INT_TO_ENUM[catNum].orEmpty()
+            val displayName = formatGeminiDisplayName(rawTitle, rawDesc)
+            out.add(
+                GemModelInfo(
+                    id = id,
+                    title = displayName,
+                    description = rawDesc.ifBlank { displayName },
+                    modeCategory = modeCat,
+                ),
+            )
+        }
+        return out
+    }
+
     fun fetchGemAvailableModels(
         cookie: String,
         authuser: String,
@@ -594,7 +647,7 @@ object GemWebClient {
                 "source-path" to "/app",
                 "bl" to bl,
                 "f.sid" to fSid,
-                "hl" to "en",
+                "hl" to "en-US",
                 "_reqid" to reqid,
                 "rt" to "c",
             ),
@@ -621,7 +674,6 @@ object GemWebClient {
         if (res.status != 200) return emptyList()
 
         val cleaned = res.text.replaceFirst(Regex("""^\s*\)\]\}'\s*"""), "")
-        var payload: JSONArray? = null
         for (rawLine in cleaned.lines()) {
             val line = rawLine.trim()
             if (!line.startsWith("[")) continue
@@ -631,55 +683,16 @@ object GemWebClient {
                 if (item.optString(0) == "wrb.fr" && item.optString(1) == "otAQ7b") {
                     val inner = item.optString(2, "")
                     if (inner.startsWith("[")) {
-                        payload = runCatching { JSONArray(inner) }.getOrNull()
-                        if (payload != null) break
-                    }
-                }
-            }
-            if (payload != null) break
-        }
-        if (payload == null) return emptyList()
-
-        val hex16 = Regex("^[a-f0-9]{16}$", RegexOption.IGNORE_CASE)
-        val rawEntries = ArrayList<GemModelInfo>()
-        fun walk(arr: JSONArray, depth: Int) {
-            if (depth > 10) return
-            if (arr.length() >= 2) {
-                val id = arr.optString(0, "")
-                val name = arr.optString(1, "")
-                if (hex16.matches(id) && name.isNotBlank()) {
-                    val desc = arr.optString(2, "").ifBlank { name }
-                    var modeCat = ""
-                    var title = ""
-                    for (i in 0 until arr.length()) {
-                        val el = arr.optJSONArray(i) ?: continue
-                        if (el.length() >= 2) {
-                            val num = el.optInt(0, -1)
-                            val label = el.optString(1, "").trim()
-                            if (num in 1..12 && label.isNotEmpty()) {
-                                modeCat = MODE_CATEGORY_INT_TO_ENUM[num].orEmpty()
-                                title = label
-                            }
+                        val payload = runCatching { JSONArray(inner) }.getOrNull()
+                        if (payload != null) {
+                            val models = parseOtAq7bModels(payload)
+                            if (models.isNotEmpty()) return models
                         }
                     }
-                    rawEntries.add(GemModelInfo(id = id, title = title.ifEmpty { name.trim() }, description = desc, modeCategory = modeCat))
-                    return
                 }
             }
-            for (i in 0 until arr.length()) {
-                arr.optJSONArray(i)?.let { walk(it, depth + 1) }
-            }
         }
-        walk(payload, 0)
-
-        val byId = LinkedHashMap<String, GemModelInfo>()
-        for (e in rawEntries) {
-            val prev = byId[e.id]
-            if (prev == null || (e.modeCategory.isNotEmpty() && prev.modeCategory.isEmpty())) {
-                byId[e.id] = e
-            }
-        }
-        return byId.values.toList()
+        return emptyList()
     }
 
     data class SyncResult(
@@ -768,7 +781,7 @@ object GemWebClient {
         val raw = requestedModel?.trim().orEmpty()
         val lower = raw.lowercase()
             .replace(Regex("^(?:gemini|antigravitly)[/:]"), "")
-            .replace(Regex("^gemini-(?:4-)?"), "")
+            .replace(Regex("^gemini(?:[- ]4)?[- ]"), "")
         val hex16 = Regex("^[a-f0-9]{16}$", RegexOption.IGNORE_CASE)
 
         fun pickRecord(rec: GemModelInfo): ModelRouting {
@@ -1419,10 +1432,25 @@ object GemWebClient {
 
         if (isFirstTurn && enabledSkills.isNotEmpty()) {
             val sb = StringBuilder("=== ACTIVE SKILLS ===\nFollow these user skill instructions when relevant:\n")
-            for (skill in enabledSkills.take(12)) {
-                sb.append("\n## Skill: ").append(skill.name)
-                if (skill.description.isNotBlank()) sb.append(" — ").append(skill.description)
-                sb.append('\n').append(skill.content.trim().take(4000)).append('\n')
+            if (enabledSkills.size <= 6) {
+                for (skill in enabledSkills) {
+                    sb.append("\n## Skill: ").append(skill.name)
+                    if (skill.description.isNotBlank()) sb.append(" — ").append(skill.description)
+                    sb.append('\n').append(skill.content.trim().take(4000)).append('\n')
+                }
+            } else {
+                // Compact catalog for larger synced Skillsly sets so every enabled skill fits comfortably in one turn.
+                var budget = 22_000
+                for (skill in enabledSkills) {
+                    val desc = skill.description.ifBlank {
+                        skill.content.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().take(240)
+                    }
+                    val line = "\n- ${skill.name}: ${desc.take(300)}"
+                    if (budget - line.length < 0) break
+                    sb.append(line)
+                    budget -= line.length
+                }
+                sb.append('\n')
             }
             sb.append("=== END SKILLS ===")
             sections.add(sb.toString())

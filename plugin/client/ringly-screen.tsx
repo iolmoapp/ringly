@@ -98,20 +98,37 @@ const LANG_OPTIONS: Array<{ id: SyncedSettings["voiceLanguage"]; label: string }
 ];
 
 const DEFAULT_GEM_MODELS = [
-  { id: "auto", title: "Auto", description: "Automatic Gemini Web model" },
-  { id: "fast", title: "Fast", description: "Fast everyday responses" },
-  { id: "thinking", title: "Thinking", description: "Reasoning & complex queries" },
-  { id: "pro", title: "Pro", description: "Advanced Pro model" },
-  { id: "ultra", title: "Ultra", description: "Highest capability Ultra model" },
+  { id: "auto", title: "Auto", description: "Adapts to your needs" },
 ];
 
 const GEM_THINKING_OPTIONS = [
-  { id: "auto", label: "Auto (Default)" },
-  { id: "low", label: "Low (Standard)" },
+  { id: "high", label: "High" },
   { id: "medium", label: "Medium" },
-  { id: "high", label: "High (Extended)" },
-  { id: "deep", label: "Deep Think" },
+  { id: "low", label: "Low" },
 ];
+
+function formatGeminiModelTitle(rawTitle: string, fallbackDesc?: string): string {
+  const t = rawTitle.trim();
+  const d = (fallbackDesc ?? "").trim();
+  const cand =
+    t && !/^\d+$/.test(t)
+      ? t
+      : /adapts/i.test(d)
+        ? "Auto"
+        : d && d.length <= 24 && !d.includes(" ")
+          ? d
+          : "Auto";
+  if (/^(gemini\s+)?auto$/i.test(cand)) return "Auto";
+  if (/^gemini\b/i.test(cand)) return cand;
+  return `Gemini ${cand}`;
+}
+
+function normalizeGemThinking(raw?: string): "high" | "medium" | "low" {
+  const v = (raw ?? "").trim().toLowerCase();
+  if (v === "low" || v === "standard") return "low";
+  if (v === "medium") return "medium";
+  return "high";
+}
 
 const DEFAULT_THINKING_OPTIONS = [
   { id: "auto", label: "Auto" },
@@ -684,22 +701,20 @@ export function createRinglyScreen(
 
     const allGemModels = useMemo(() => {
       const live = device?.gemAvailableModels ?? [];
-      const out: Array<{ id: string; title: string; description: string }> = [
-        { id: "auto", title: "Auto", description: "Automatic Gemini Web model" },
-      ];
-      const seenTitles = new Set<string>(["auto"]);
+      if (live.length === 0) return DEFAULT_GEM_MODELS;
+      const named: Array<{ id: string; title: string; description: string }> = [];
+      let autoEntry: { id: string; title: string; description: string } | null = null;
+      const seenTitles = new Set<string>();
       for (const m of live) {
-        const t = m.title.trim();
-        if (!t || seenTitles.has(t.toLowerCase())) continue;
-        seenTitles.add(t.toLowerCase());
-        out.push({ id: m.id, title: t, description: m.description ?? t });
+        const title = formatGeminiModelTitle(m.title, m.description);
+        const key = title.toLowerCase();
+        if (seenTitles.has(key)) continue;
+        seenTitles.add(key);
+        const rec = { id: m.id, title, description: (m.description ?? "").trim() || title };
+        if (key === "auto") autoEntry = rec;
+        else named.push(rec);
       }
-      for (const def of DEFAULT_GEM_MODELS) {
-        if (seenTitles.has(def.title.toLowerCase())) continue;
-        seenTitles.add(def.title.toLowerCase());
-        out.push(def);
-      }
-      return out;
+      return [...named, autoEntry ?? { id: "auto", title: "Auto", description: "Adapts to your needs" }];
     }, [device?.gemAvailableModels]);
 
     const filteredGemModels = useMemo(() => {
@@ -785,8 +800,9 @@ export function createRinglyScreen(
         m.title.toLowerCase() === synced.gemModel.toLowerCase(),
     );
     const gemModelLabel = gemModelObj?.title ?? device?.gemModelLabel ?? (synced.gemModel === "auto" ? "Auto" : synced.gemModel);
+    const normalizedGemThinking = normalizeGemThinking(synced.gemThinkingLevel);
     const gemThinkingLabel =
-      GEM_THINKING_OPTIONS.find((t) => t.id === synced.gemThinkingLevel)?.label ?? synced.gemThinkingLevel;
+      GEM_THINKING_OPTIONS.find((t) => t.id === normalizedGemThinking)?.label ?? "High";
     const gemIdleResetLabel =
       synced.gemIdleResetMin <= 0 ? "Never (keep same chat)" : `${formatAutoArchive(synced.gemIdleResetMin)} (auto-delete)`;
     const gemSkillsCount = device?.gemSkillsCount ?? 0;
@@ -1495,7 +1511,7 @@ export function createRinglyScreen(
         items = GEM_THINKING_OPTIONS.map((o) => ({
           id: o.id,
           label: o.label,
-          active: synced.gemThinkingLevel === o.id,
+          active: normalizedGemThinking === o.id,
           onSelect: () => patchSettings({ gemThinkingLevel: o.id }),
         }));
       } else if (picker.kind === "gemIdleReset") {

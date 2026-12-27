@@ -109,7 +109,6 @@ export function exportSkillsFromSkillsly(): { installed: boolean; skills: Import
     path.join(paseoHome(), "plugin-data", "skillsly", "state.json"),
   );
   const defaultsMap = stateDoc?.defaults ?? {};
-  const hasDefaults = Object.keys(defaultsMap).length > 0;
 
   const out: ImportedSkillItem[] = [];
   const seenNames = new Set<string>();
@@ -153,7 +152,8 @@ export function exportSkillsFromSkillsly(): { installed: boolean; skills: Import
           const name = (parsed.name || entry.name).trim();
           if (!name || seenNames.has(name.toLowerCase())) continue;
           seenNames.add(name.toLowerCase());
-          const enabled = typeof defaultsMap[name] === "boolean" ? defaultsMap[name]! : !hasDefaults;
+          // Exact Skillsly resolveDefault semantics: defaults[name] overrides skill.defaultEnabled (true).
+          const enabled = typeof defaultsMap[name] === "boolean" ? defaultsMap[name]! : true;
           out.push({
             name,
             description: (parsed.description || "").slice(0, 400),
@@ -222,7 +222,6 @@ export function exportMcpsFromMcpsly(): {
     path.join(paseoHome(), "plugin-data", "mcpsly", "state.json"),
   );
   const defaultsMap = stateDoc?.defaults ?? {};
-  const hasDefaults = Object.keys(defaultsMap).length > 0;
 
   const rawMap = doc.mcpServers ?? doc["mcp-servers"] ?? {};
   const servers: ImportedMcpItem[] = [];
@@ -247,8 +246,9 @@ export function exportMcpsFromMcpsly(): {
 
     const hasHeaders = Boolean(raw.headers && typeof raw.headers === "object" && Object.keys(raw.headers).length > 0);
     const hasOAuth = Boolean(raw.oauth || raw.auth);
+    // Exact MCPsly resolveDefault semantics: defaults[name] overrides raw.enabled !== false && raw.disabled !== true.
     const defaultEnabled = raw.enabled !== false && raw.disabled !== true;
-    const enabled = typeof defaultsMap[name] === "boolean" ? defaultsMap[name]! : hasDefaults ? false : defaultEnabled;
+    const enabled = typeof defaultsMap[name] === "boolean" ? defaultsMap[name]! : defaultEnabled;
     const description = typeof raw.description === "string" ? raw.description.trim().slice(0, 300) : "";
 
     servers.push({

@@ -134,7 +134,7 @@ class Sr116ProtocolTest {
         assertEquals(SpeakPolicy.EARBUDS_ONLY, defaults.outputPolicy)
         assertEquals("auto", defaults.gemAccountId)
         assertEquals("auto", defaults.gemModel)
-        assertEquals("auto", defaults.gemThinkingLevel)
+        assertEquals("high", defaults.gemThinkingLevel)
         assertEquals(30, defaults.gemIdleResetMin)
         assertEquals("auto", defaults.paseoThinkingLevel)
         assertEquals("auto", defaults.paseoAccountId)
@@ -472,5 +472,33 @@ class Sr116ProtocolTest {
         val sseObj = GemMcpClient.parseJsonOrSse(sseRaw, "text/event-stream")
         assertNotNull(sseObj)
         assertEquals("21C sunny", sseObj!!.getJSONObject("result").getJSONArray("content").getJSONObject(0).getString("text"))
+
+        // Exact otAQ7b data[15] model parsing + display naming matches Paseo Gemini harness (no "140" bug!)
+        val data15 = org.json.JSONArray()
+            .put(org.json.JSONArray().put("aaaa1111bbbb2222").put("Neon").put("Neon").put(org.json.JSONArray().put(1).put("140")))
+            .put(org.json.JSONArray().put("cccc3333dddd4444").put("Helium").put("Helium"))
+            .put(org.json.JSONArray().put("eeee5555ffff6666").put("Auto").put("Adapts to your needs"))
+        val otPayload = org.json.JSONArray()
+        for (i in 0 until 15) otPayload.put(org.json.JSONObject.NULL)
+        otPayload.put(data15)
+        val parsedModels = GemWebClient.parseOtAq7bModels(otPayload)
+        assertEquals(3, parsedModels.size)
+        assertEquals("Gemini Neon", parsedModels[0].title)
+        assertEquals("Neon", parsedModels[0].description)
+        assertEquals("Gemini Helium", parsedModels[1].title)
+        assertEquals("Auto", parsedModels[2].title)
+        assertEquals("Adapts to your needs", parsedModels[2].description)
+
+        // Legacy cached "140" titles heal cleanly to Paseo Gemini harness labels
+        assertEquals("Gemini Neon", GemWebClient.formatGeminiDisplayName("140", "Neon"))
+        assertEquals("Gemini Helium", GemWebClient.formatGeminiDisplayName("140", "Helium"))
+        assertEquals("Auto", GemWebClient.formatGeminiDisplayName("140", "Adapts to your needs"))
+
+        // Gemini thinking options are strictly High / Medium / Low
+        assertEquals(listOf("high", "medium", "low"), RinglySettingsStore.GEM_THINKING_OPTIONS.map { it.id })
+        assertEquals("high", RinglySettingsStore.normalizeGemThinking("auto"))
+        assertEquals("high", RinglySettingsStore.normalizeGemThinking("deep"))
+        assertEquals("medium", RinglySettingsStore.normalizeGemThinking("medium"))
+        assertEquals("low", RinglySettingsStore.normalizeGemThinking("low"))
     }
 }

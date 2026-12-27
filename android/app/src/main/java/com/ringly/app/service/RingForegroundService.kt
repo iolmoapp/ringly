@@ -616,6 +616,30 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             )
         }
 
+        // Heal legacy v1.3.1 cached accounts whose model titles were parsed as numeric "140"
+        if (cachedGemAccounts.any { acc -> acc.models.any { m -> m.title.isBlank() || m.title.all { c -> c.isDigit() } } }) {
+            scope.launch {
+                for (acc in cachedGemAccounts) {
+                    val cookie = store.getGemCookie(acc.id)
+                    if (cookie.isBlank()) continue
+                    val res = GemWebClient.syncGeminiSessionState(cookie, acc.authuser)
+                    if (res.ok && res.state != null) {
+                        if (res.updatedCookie.isNotBlank()) store.saveGemCookie(acc.id, res.updatedCookie)
+                        store.saveGemSessionState(acc.id, res.state)
+                    }
+                }
+                val refreshed = store.loadGemAccounts()
+                val cur = currentState().settings
+                updateState {
+                    copy(
+                        gemAccounts = refreshed,
+                        gemModels = buildGemModelCatalog(refreshed, cur.gemAccountId),
+                    )
+                }
+                scheduleHealthSync()
+            }
+        }
+
         runCatching {
             val filter = IntentFilter().apply {
                 addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
@@ -1145,18 +1169,18 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     fun importSkillsFromPaseo(): String {
         val st = currentState()
-        if (st.relayState != "connected") return "Connect Paseo Relay first to import Skills"
+        if (st.relayState != "connected") return "Connect Paseo Relay first to sync Skills"
         if (!st.paseoSkillslyInstalled) return "Install & enable Skillsly in Paseo first"
         relay.importSkillsFromPaseo()
-        return "Importing Skills from Paseo Skillsly…"
+        return "Syncing Skills from Paseo Skillsly…"
     }
 
     fun importMcpsFromPaseo(): String {
         val st = currentState()
-        if (st.relayState != "connected") return "Connect Paseo Relay first to import MCP servers"
+        if (st.relayState != "connected") return "Connect Paseo Relay first to sync MCP servers"
         if (!st.paseoMcpslyInstalled) return "Install & enable MCPsly in Paseo first"
         relay.importMcpsFromPaseo()
-        return "Importing remote MCP servers from Paseo MCPsly…"
+        return "Syncing MCP servers from Paseo MCPsly…"
     }
 
     // --- Gemini Assistant Idle Expiration & Server-Side Session Deletion ---
@@ -2084,6 +2108,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         return accounts.firstOrNull { it.isDefault } ?: accounts.first()
     }
 
+    /**
+     * Mirrors Paseo's Gemini harness model list strictly from the signed-in account's live
+     * accessible models (e.g. Gemini Neon, Gemini Helium, Auto) — zero synthetic aliases.
+     */
     private fun buildGemModelCatalog(
         accounts: List<GemAccountOption>,
         selectedAccountId: String,
@@ -2094,18 +2122,29 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             accounts.firstOrNull { it.isDefault } ?: accounts.firstOrNull()
         }
         val live = acc?.models.orEmpty()
-        val byKey = LinkedHashMap<String, GemWebClient.GemModelInfo>()
-        byKey["auto"] = GemWebClient.GemModelInfo("auto", "Auto", "Automatic Gemini Web model", "MODE_CATEGORY_AUTO")
-        for (m in live) {
-            if (m.title.equals("auto", ignoreCase = true)) continue
-            byKey[m.id.lowercase()] = m
+        if (live.isEmpty()) return RinglySettingsStore.DEFAULT_GEM_MODELS
+
+        val named = ArrayList<GemWebClient.GemModelInfo>()
+        var autoModel: GemWebClient.GemModelInfo? = null
+        val seenTitles = HashSet<String>()
+        for (raw in live) {
+            val cleanTitle = GemWebClient.formatGeminiDisplayName(raw.title, raw.description)
+            val key = cleanTitle.lowercase()
+            if (!seenTitles.add(key)) continue
+            val sanitized = raw.copy(
+                title = cleanTitle,
+                description = raw.description.ifBlank { cleanTitle },
+            )
+            if (cleanTitle.equals("Auto", ignoreCase = true)) {
+                autoModel = sanitized
+            } else {
+                named.add(sanitized)
+            }
         }
-        for (def in RinglySettingsStore.DEFAULT_GEM_MODELS) {
-            if (def.id == "auto") continue
-            val alreadyHasTitle = byKey.values.any { it.title.equals(def.title, ignoreCase = true) }
-            if (!alreadyHasTitle) byKey[def.id] = def
-        }
-        return byKey.values.toList()
+        val out = ArrayList<GemWebClient.GemModelInfo>(named.size + 1)
+        out.addAll(named)
+        out.add(autoModel ?: GemWebClient.GemModelInfo("auto", "Auto", "Adapts to your needs", "MODE_CATEGORY_AUTO"))
+        return out
     }
 
     private fun hasUsableGemAccount(cfg: PlatformSettings): Boolean {
@@ -3270,38 +3309,38 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     return@launch
                 }
                 val arr = root.optJSONArray("skills") ?: JSONArray()
-                val byName = LinkedHashMap<String, GemSkillRecord>()
-                for (existing in store.loadGemSkills()) {
-                    byName[existing.name.lowercase()] = existing
-                }
-                var importedCount = 0
+                // Exact mirror of Paseo Skillsly's current state (adds, updates, toggles, and removes stale skills).
+                val synced = ArrayList<GemSkillRecord>()
+                val seen = HashSet<String>()
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val name = o.optString("name", "").trim()
-                    if (name.isEmpty()) continue
+                    if (name.isEmpty() || !seen.add(name.lowercase())) continue
                     val id = "skill:${name.lowercase().replace(Regex("[^a-z0-9._-]+"), "_")}"
-                    byName[name.lowercase()] = GemSkillRecord(
-                        id = id,
-                        name = name,
-                        description = o.optString("description", "").trim(),
-                        content = o.optString("content", "").trim(),
-                        enabled = o.optBoolean("enabled", true),
-                        source = "skillsly",
+                    synced.add(
+                        GemSkillRecord(
+                            id = id,
+                            name = name,
+                            description = o.optString("description", "").trim(),
+                            content = o.optString("content", "").trim(),
+                            enabled = o.optBoolean("enabled", true),
+                            source = "skillsly",
+                        ),
                     )
-                    importedCount += 1
                 }
-                val merged = byName.values.sortedBy { it.name.lowercase() }
-                store.saveGemSkills(merged)
+                val sorted = synced.sortedBy { it.name.lowercase() }
+                store.saveGemSkills(sorted)
+                val enabledCount = sorted.count { it.enabled }
                 updateState {
                     copy(
-                        gemSkills = merged,
-                        gemStatusText = "Imported $importedCount skill(s) from Paseo Skillsly",
+                        gemSkills = sorted,
+                        gemStatusText = "Synced ${sorted.size} skill(s) from Paseo Skillsly ($enabledCount active)",
                     )
                 }
                 scheduleHealthSync()
-                appendLog("GEM", "Imported $importedCount skill(s) from Paseo Skillsly")
+                appendLog("GEM", "Synced exact Skillsly state: ${sorted.size} total, $enabledCount active")
             }.onFailure { err ->
-                updateState { copy(gemStatusText = "Skills import failed: ${err.message}") }
+                updateState { copy(gemStatusText = "Skills sync failed: ${err.message}") }
             }
         }
     }
@@ -3316,41 +3355,47 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 }
                 val arr = root.optJSONArray("servers") ?: JSONArray()
                 val skippedStdio = root.optInt("skippedStdioCount", 0)
-                val byName = LinkedHashMap<String, GemMcpServerRecord>()
-                for (existing in store.loadGemMcps()) {
-                    byName[existing.name.lowercase()] = existing
-                }
-                var importedCount = 0
+                val previousIds = store.loadGemMcps().map { it.id }.toSet()
+                // Exact mirror of Paseo MCPsly's current state while keeping local Keystore auth tokens for surviving IDs.
+                val synced = ArrayList<GemMcpServerRecord>()
+                val survivingIds = HashSet<String>()
+                val seen = HashSet<String>()
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val name = o.optString("name", "").trim()
                     val url = o.optString("url", "").trim()
-                    if (name.isEmpty() || url.isEmpty()) continue
-                    val prev = byName[name.lowercase()]
-                    val id = prev?.id ?: "mcp:${name.lowercase().replace(Regex("[^a-z0-9._-]+"), "_")}"
-                    byName[name.lowercase()] = GemMcpServerRecord(
-                        id = id,
-                        name = name,
-                        transport = if (o.optString("transport", "http").equals("sse", ignoreCase = true)) "sse" else "http",
-                        url = url,
-                        description = o.optString("description", "").trim(),
-                        enabled = o.optBoolean("enabled", true),
-                        requiresAuth = o.optBoolean("requiresAuth", false),
-                        source = "mcpsly",
+                    if (name.isEmpty() || url.isEmpty() || !seen.add(name.lowercase())) continue
+                    val id = "mcp:${name.lowercase().replace(Regex("[^a-z0-9._-]+"), "_")}"
+                    survivingIds.add(id)
+                    synced.add(
+                        GemMcpServerRecord(
+                            id = id,
+                            name = name,
+                            transport = if (o.optString("transport", "http").equals("sse", ignoreCase = true)) "sse" else "http",
+                            url = url,
+                            description = o.optString("description", "").trim(),
+                            enabled = o.optBoolean("enabled", true),
+                            requiresAuth = o.optBoolean("requiresAuth", false),
+                            source = "mcpsly",
+                        ),
                     )
-                    importedCount += 1
                 }
-                val merged = byName.values.sortedBy { it.name.lowercase() }
-                store.saveGemMcps(merged)
+                for (oldId in previousIds) {
+                    if (oldId !in survivingIds) store.saveGemMcpAuthHeader(oldId, "")
+                }
+                val sorted = synced.sortedBy { it.name.lowercase() }
+                store.saveGemMcps(sorted)
+                val enabledCount = sorted.count { it.enabled }
                 val note = buildString {
-                    append("Imported $importedCount remote MCP server(s) from MCPsly")
-                    if (skippedStdio > 0) append(" ($skippedStdio desktop stdio skipped)")
+                    append("Synced ${sorted.size} MCP server(s) from Paseo ($enabledCount active")
+                    if (skippedStdio > 0) append(", $skippedStdio desktop stdio skipped")
+                    append(")")
                 }
-                updateState { copy(gemMcps = merged, gemStatusText = note) }
+                updateState { copy(gemMcps = sorted, gemStatusText = note) }
                 scheduleHealthSync()
                 appendLog("MCP", note)
             }.onFailure { err ->
-                updateState { copy(gemStatusText = "MCP import failed: ${err.message}") }
+                updateState { copy(gemStatusText = "MCP sync failed: ${err.message}") }
             }
         }
     }
@@ -3481,7 +3526,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     // Account selection stays strictly phone-owned (read-only in Paseo); model/thinking/idle sync 2-way.
                     gemAccountId = cur.gemAccountId,
                     gemModel = o.optString("gemModel", cur.gemModel).ifBlank { "auto" },
-                    gemThinkingLevel = o.optString("gemThinkingLevel", cur.gemThinkingLevel).ifBlank { "auto" },
+                    gemThinkingLevel = RinglySettingsStore.normalizeGemThinking(o.optString("gemThinkingLevel", cur.gemThinkingLevel)),
                     gemIdleResetMin = o.optInt("gemIdleResetMin", cur.gemIdleResetMin),
                     micInputOrder = parsedMic,
                     outputPolicy = outPol,

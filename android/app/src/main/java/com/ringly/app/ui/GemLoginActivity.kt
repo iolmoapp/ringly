@@ -5,7 +5,9 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.text.TextUtils
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -17,6 +19,10 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.ringly.app.ai.GemWebClient
 import com.ringly.app.service.RingForegroundService
 
@@ -36,6 +42,15 @@ class GemLoginActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Extend Saturn header cleanly behind status bar and apply exact system/IME insets below it.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.parseColor("#050C0B")
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
         val addExtraAccount = intent.getBooleanExtra(EXTRA_ADD_ACCOUNT, false)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -46,38 +61,63 @@ class GemLoginActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#081412"))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
         }
 
         val btnCancel = Button(this).apply {
             text = "Cancel"
             isAllCaps = false
             textSize = 13f
-            setTextColor(Color.parseColor("#87A6A0"))
-            setBackgroundColor(Color.TRANSPARENT)
+            maxLines = 1
+            setTextColor(Color.parseColor("#ECFDF8"))
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#102320"))
+                setStroke(dp(1), Color.parseColor("#1F443D"))
+            }
+            minHeight = dp(38)
+            minimumHeight = dp(38)
+            minWidth = 0
+            minimumWidth = 0
+            stateListAnimator = null
+            setPadding(dp(14), dp(6), dp(14), dp(6))
             setOnClickListener { finish() }
         }
 
         tvStatus = TextView(this).apply {
             text = if (addExtraAccount) "Add Google Account" else "Sign in to Gemini"
             textSize = 14.5f
-            setTextColor(Color.parseColor("#F0FAF7"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(Color.parseColor("#ECFDF8"))
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(10)
+                marginEnd = dp(10)
+            }
         }
 
         val btnCapture = Button(this).apply {
             text = "Save Session"
             isAllCaps = false
             textSize = 13f
-            setTextColor(Color.parseColor("#04120F"))
+            maxLines = 1
+            setTextColor(Color.parseColor("#041612"))
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            background = GradientDrawable().apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.parseColor("#22D37A"), Color.parseColor("#14B8A6")),
+            ).apply {
                 cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#22D37A"))
             }
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            minHeight = dp(38)
+            minimumHeight = dp(38)
+            minWidth = 0
+            minimumWidth = 0
+            stateListAnimator = null
+            setPadding(dp(14), dp(6), dp(14), dp(6))
             setOnClickListener { tryCaptureCookies(manual = true) }
         }
 
@@ -86,11 +126,15 @@ class GemLoginActivity : AppCompatActivity() {
         topBar.addView(btnCapture)
         root.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        val divider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#17332E"))
+        }
+        root.addView(divider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
+
         webView = WebView(this).apply {
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
-                databaseEnabled = true
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 setSupportMultipleWindows(false)
@@ -111,7 +155,7 @@ class GemLoginActivity : AppCompatActivity() {
                     super.onPageFinished(view, url)
                     val cur = url.orEmpty()
                     if (cur.startsWith("https://gemini.google.com/")) {
-                        tvStatus.text = "Signed in — saving session…"
+                        tvStatus.text = "Signed in — saving…"
                         tryCaptureCookies(manual = false, currentUrl = cur)
                     } else if (cur.contains("accounts.google.com")) {
                         tvStatus.text = "Sign in with Google"
@@ -121,7 +165,24 @@ class GemLoginActivity : AppCompatActivity() {
         }
 
         root.addView(webView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val sysBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            topBar.setPadding(
+                dp(14) + sysBars.left,
+                sysBars.top + dp(10),
+                dp(14) + sysBars.right,
+                dp(10),
+            )
+            root.setPadding(0, 0, 0, maxOf(sysBars.bottom, ime.bottom))
+            insets
+        }
+
         setContentView(root)
+        ViewCompat.requestApplyInsets(root)
 
         val startUrl = if (addExtraAccount) {
             "https://accounts.google.com/AddSession?continue=https%3A%2F%2Fgemini.google.com%2Fapp"

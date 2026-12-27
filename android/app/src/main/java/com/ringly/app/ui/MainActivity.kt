@@ -912,16 +912,16 @@ class MainActivity : AppCompatActivity() {
                     val (gmRow, gmVal) = makePickerRow("Gemini Model", "Auto") {
                         showGemModelPicker()
                     }
-                    val (gtRow, gtVal) = makePickerRow("Gemini Thinking Level", "Auto") {
+                    val (gtRow, gtVal) = makePickerRow("Gemini Thinking Level", "High") {
                         showGemThinkingPicker()
                     }
                     val (giRow, giVal) = makePickerRow("Idle Chat Reset (deletes old chat)", "${formatAutoArchive(30)} (deletes chat)") {
                         showGemIdleResetPicker()
                     }
-                    val (gsRow, gsVal) = makePickerRow("Skills (Markdown instructions)", "None · tap to add or import") {
+                    val (gsRow, gsVal) = makePickerRow("Skills (Markdown instructions)", "None · tap to add or sync") {
                         showGemSkillsDialog()
                     }
-                    val (gmcpRow, gmcpVal) = makePickerRow("MCP Servers (Remote HTTP / SSE)", "None · tap to add or import") {
+                    val (gmcpRow, gmcpVal) = makePickerRow("MCP Servers (Remote HTTP / SSE)", "None · tap to add or sync") {
                         showGemMcpsDialog()
                     }
                     tvGemAccountVal = gaVal
@@ -1988,9 +1988,10 @@ class MainActivity : AppCompatActivity() {
                     it.title.equals(st.settings.gemModel, ignoreCase = true)
             }
             tvGemModelVal?.text = selGemModel?.title ?: st.settings.gemModel.replaceFirstChar { it.uppercase() }
+            val normGemThinking = RinglySettingsStore.normalizeGemThinking(st.settings.gemThinkingLevel)
             tvGemThinkingVal?.text = RinglySettingsStore.GEM_THINKING_OPTIONS
-                .firstOrNull { it.id == st.settings.gemThinkingLevel }?.label
-                ?: st.settings.gemThinkingLevel.replaceFirstChar { it.uppercase() }
+                .firstOrNull { it.id == normGemThinking }?.label
+                ?: "High"
             tvGemIdleResetVal?.text = if (st.settings.gemIdleResetMin <= 0) {
                 "Never (keep same chat)"
             } else {
@@ -1998,13 +1999,13 @@ class MainActivity : AppCompatActivity() {
             }
             val activeSkillsCount = st.gemSkills.count { it.enabled }
             tvGemSkillsVal?.text = if (st.gemSkills.isEmpty()) {
-                "None · tap to add or import"
+                "None · tap to add or sync"
             } else {
                 "$activeSkillsCount active · ${st.gemSkills.size} total"
             }
             val activeMcpsCount = st.gemMcps.count { it.enabled }
             tvGemMcpsVal?.text = if (st.gemMcps.isEmpty()) {
-                "None · tap to add or import"
+                "None · tap to add or sync"
             } else {
                 "$activeMcpsCount active · ${st.gemMcps.size} total"
             }
@@ -2697,7 +2698,7 @@ class MainActivity : AppCompatActivity() {
             showEditGemSkillDialog(null)
         }
         val btnImport = Button(this).apply {
-            text = "Import from Paseo"
+            text = "Sync from Paseo"
             isAllCaps = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -2743,16 +2744,16 @@ class MainActivity : AppCompatActivity() {
                 btnImport.alpha = 1f
                 btnImport.setTextColor(COLOR_EMERALD)
                 btnImport.background = makeRippleSurface(withAlpha(COLOR_EMERALD, 0x22), COLOR_EMERALD, 13, COLOR_RIPPLE_CYAN)
-                tvImportHint.text = "Paseo Skillsly detected — tap Import from Paseo to copy Markdown skills"
+                tvImportHint.text = "Paseo Skillsly detected — tap Sync from Paseo to mirror exact Paseo state"
                 tvImportHint.setTextColor(COLOR_EMERALD)
             } else {
                 btnImport.alpha = 0.45f
                 btnImport.setTextColor(COLOR_GREY_OFF)
                 btnImport.background = makeRoundedRect(COLOR_SURFACE, COLOR_SURFACE_BORDER, 13)
                 tvImportHint.text = if (st.relayState != "connected") {
-                    "Import disabled: connect Paseo Relay (with Skillsly installed)"
+                    "Sync disabled: connect Paseo Relay (with Skillsly installed)"
                 } else {
-                    "Import disabled: install & enable Skillsly plugin in Paseo"
+                    "Sync disabled: install & enable Skillsly plugin in Paseo"
                 }
                 tvImportHint.setTextColor(COLOR_GREY_OFF)
             }
@@ -2761,7 +2762,7 @@ class MainActivity : AppCompatActivity() {
             if (st.gemSkills.isEmpty()) {
                 listContainer.addView(
                     TextView(this).apply {
-                        text = "No skills yet.\nAdd a Markdown skill locally or import from Paseo Skillsly."
+                        text = "No skills yet.\nAdd a Markdown skill locally or tap Sync from Paseo."
                         textSize = 12.5f
                         setTextColor(COLOR_MUTED)
                         gravity = Gravity.CENTER
@@ -2979,7 +2980,7 @@ class MainActivity : AppCompatActivity() {
             showEditGemMcpDialog(null)
         }
         val btnImport = Button(this).apply {
-            text = "Import from Paseo"
+            text = "Sync from Paseo"
             isAllCaps = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -3039,16 +3040,16 @@ class MainActivity : AppCompatActivity() {
                 btnImport.alpha = 1f
                 btnImport.setTextColor(COLOR_EMERALD)
                 btnImport.background = makeRippleSurface(withAlpha(COLOR_EMERALD, 0x22), COLOR_EMERALD, 13, COLOR_RIPPLE_CYAN)
-                tvImportHint.text = "Paseo MCPsly detected — imports non-secret remote HTTP/SSE URLs only (add auth tokens locally on phone if required)"
+                tvImportHint.text = "Paseo MCPsly detected — mirrors exact remote HTTP/SSE state (local auth tokens preserved)"
                 tvImportHint.setTextColor(COLOR_EMERALD)
             } else {
                 btnImport.alpha = 0.45f
                 btnImport.setTextColor(COLOR_GREY_OFF)
                 btnImport.background = makeRoundedRect(COLOR_SURFACE, COLOR_SURFACE_BORDER, 13)
                 tvImportHint.text = if (st.relayState != "connected") {
-                    "Import disabled: connect Paseo Relay (with MCPsly installed)"
+                    "Sync disabled: connect Paseo Relay (with MCPsly installed)"
                 } else {
-                    "Import disabled: install & enable MCPsly plugin in Paseo"
+                    "Sync disabled: install & enable MCPsly plugin in Paseo"
                 }
                 tvImportHint.setTextColor(COLOR_GREY_OFF)
             }
@@ -3067,7 +3068,7 @@ class MainActivity : AppCompatActivity() {
             if (st.gemMcps.isEmpty()) {
                 listContainer.addView(
                     TextView(this).apply {
-                        text = "No remote MCP servers yet.\nAdd an HTTP/SSE MCP endpoint locally or import from Paseo MCPsly."
+                        text = "No remote MCP servers yet.\nAdd an HTTP/SSE MCP endpoint locally or tap Sync from Paseo."
                         textSize = 12.5f
                         setTextColor(COLOR_MUTED)
                         gravity = Gravity.CENTER

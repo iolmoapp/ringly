@@ -269,7 +269,7 @@ data class PlatformSettings(
     // Gemini Assistant config (native Gem CLI BG3 WebChannel protocol; cookies stay encrypted locally)
     val gemAccountId: String = "auto",
     val gemModel: String = "auto",
-    val gemThinkingLevel: String = "auto",
+    val gemThinkingLevel: String = "high",
     val gemIdleResetMin: Int = 30,
 
     // Audio I/O routing
@@ -395,7 +395,7 @@ class RinglySettingsStore(context: Context) {
             voiceLanguage = plainPrefs.getString(KEY_VOICE_LANG, "auto").orEmpty().ifBlank { "auto" },
             gemAccountId = plainPrefs.getString(KEY_GEM_ACCOUNT_ID, "auto").orEmpty().ifBlank { "auto" },
             gemModel = plainPrefs.getString(KEY_GEM_MODEL, "auto").orEmpty().ifBlank { "auto" },
-            gemThinkingLevel = plainPrefs.getString(KEY_GEM_THINKING, "auto").orEmpty().ifBlank { "auto" },
+            gemThinkingLevel = normalizeGemThinking(plainPrefs.getString(KEY_GEM_THINKING, "high")),
             gemIdleResetMin = plainPrefs.getInt(KEY_GEM_IDLE_RESET_MIN, 30),
             micInputOrder = MicSourceId.parseCsv(plainPrefs.getString(KEY_MIC_INPUT_ORDER, null)),
             outputPolicy = SpeakPolicy.fromId(
@@ -457,7 +457,7 @@ class RinglySettingsStore(context: Context) {
             .putString(KEY_VOICE_LANG, settings.voiceLanguage.trim().ifBlank { "auto" })
             .putString(KEY_GEM_ACCOUNT_ID, settings.gemAccountId.trim().ifBlank { "auto" })
             .putString(KEY_GEM_MODEL, settings.gemModel.trim().ifBlank { "auto" })
-            .putString(KEY_GEM_THINKING, settings.gemThinkingLevel.trim().ifBlank { "auto" })
+            .putString(KEY_GEM_THINKING, normalizeGemThinking(settings.gemThinkingLevel))
             .putInt(KEY_GEM_IDLE_RESET_MIN, settings.gemIdleResetMin.coerceIn(0, 10080))
             .putString(KEY_MIC_INPUT_ORDER, MicSourceId.toCsv(settings.micInputOrder))
             .putString(KEY_OUTPUT_POLICY, settings.outputPolicy.id)
@@ -730,12 +730,14 @@ class RinglySettingsStore(context: Context) {
         private const val KEY_AUTOSTART_CONFIGURED = "autostart_configured"
         private const val KEY_MIGRATED_V13 = "migrated_v13"
 
+        fun normalizeGemThinking(raw: String?): String = when (raw?.trim()?.lowercase()) {
+            "low", "standard" -> "low"
+            "medium" -> "medium"
+            else -> "high"
+        }
+
         val DEFAULT_GEM_MODELS = listOf(
-            GemWebClient.GemModelInfo("auto", "Auto", "Automatic Gemini Web model", "MODE_CATEGORY_AUTO"),
-            GemWebClient.GemModelInfo("fast", "Fast", "Fast everyday responses", "MODE_CATEGORY_FAST"),
-            GemWebClient.GemModelInfo("thinking", "Thinking", "Reasoning & complex queries", "MODE_CATEGORY_THINKING"),
-            GemWebClient.GemModelInfo("pro", "Pro", "Advanced Pro model", "MODE_CATEGORY_PRO"),
-            GemWebClient.GemModelInfo("ultra", "Ultra", "Highest capability Ultra model", "MODE_CATEGORY_ULTRA"),
+            GemWebClient.GemModelInfo("auto", "Auto", "Adapts to your needs", "MODE_CATEGORY_AUTO"),
         )
 
         val DEFAULT_THINKING_OPTIONS = listOf(
@@ -746,12 +748,11 @@ class RinglySettingsStore(context: Context) {
             ThinkingOption("xhigh", "XHigh"),
         )
 
+        // Matches Paseo Gemini harness thinking levels exactly (High default, Medium, Low).
         val GEM_THINKING_OPTIONS = listOf(
-            ThinkingOption("auto", "Auto (Default)"),
-            ThinkingOption("low", "Low (Standard)"),
+            ThinkingOption("high", "High"),
             ThinkingOption("medium", "Medium"),
-            ThinkingOption("high", "High (Extended)"),
-            ThinkingOption("deep", "Deep Think"),
+            ThinkingOption("low", "Low"),
         )
 
         val INTERVAL_OPTIONS_MIN = listOf(0, 15, 30, 60, 120, 240, 360)

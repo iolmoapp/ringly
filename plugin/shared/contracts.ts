@@ -41,7 +41,7 @@ export const syncedSettingsSchema = z.object({
   // Gemini Assistant (native Gem CLI protocol): account, model, thinking level, idle reset timer
   gemAccountId: z.string().catch("auto"),
   gemModel: z.string().catch("auto"),
-  gemThinkingLevel: z.string().catch("auto"),
+  gemThinkingLevel: z.string().catch("high"),
   gemIdleResetMin: z.number().int().min(0).max(10080).catch(30),
 
   // Audio I/O priority
@@ -89,7 +89,7 @@ export const DEFAULT_SYNCED_SETTINGS: Readonly<SyncedSettings> = {
   voiceLanguage: "auto",
   gemAccountId: "auto",
   gemModel: "auto",
-  gemThinkingLevel: "auto",
+  gemThinkingLevel: "high",
   gemIdleResetMin: 30,
   micInputOrder: ["ring", "earbuds", "phone"],
   outputPolicy: "earbuds",

@@ -1774,20 +1774,19 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     }
 
     /**
-     * Exact KeyMapper `launchDeviceAssistant()` implementation:
-     * Launches pure implicit `Intent(Intent.ACTION_ASSIST)` FIRST (no explicit component override so Android's
-     * Digital Assistant Role / VoiceInteractionService intercepts it and opens Gemini directly).
-     * Falls back to VOICE_ASSIST -> VOICE_COMMAND -> Gemini app only if ACTION_ASSIST throws ActivityNotFoundException.
+     * Launches pure implicit `Intent(Intent.ACTION_VOICE_COMMAND)` FIRST (with `FLAG_ACTIVITY_NEW_TASK` and
+     * zero manual component override, matching Tasker's Voice Command action), using direct Activity launch
+     * in foreground and Android 14/15 PendingIntent sender BAL opt-in from background.
      */
     fun launchSystemGeminiAssistant(callerActivity: Context? = null): String {
         val hasOverlay = queryOverlayPermissionGranted()
         val locked = isDeviceLocked()
-        appendLog("ASST", "Launching Assistant via ACTION_ASSIST (fromActivity=${callerActivity != null}, overlay=$hasOverlay, locked=$locked)")
+        appendLog("ASST", "Launching Assistant via ACTION_VOICE_COMMAND (fromActivity=${callerActivity != null}, overlay=$hasOverlay, locked=$locked)")
 
         val candidates = ArrayList<Pair<String, Intent>>().apply {
+            add("ACTION_VOICE_COMMAND" to Intent(Intent.ACTION_VOICE_COMMAND))
             add("ACTION_ASSIST" to Intent(Intent.ACTION_ASSIST))
             add("ACTION_VOICE_ASSIST" to Intent("android.intent.action.VOICE_ASSIST"))
-            add("ACTION_VOICE_COMMAND" to Intent(Intent.ACTION_VOICE_COMMAND))
             packageManager.getLaunchIntentForPackage("com.google.android.apps.bard")?.let {
                 add("Gemini App" to it)
             }

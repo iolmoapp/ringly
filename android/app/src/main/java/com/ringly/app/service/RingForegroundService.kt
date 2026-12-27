@@ -1,7 +1,5 @@
 package com.ringly.app.service
 
-import android.app.Activity
-import android.app.ActivityOptions
 import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.Notification
@@ -13,32 +11,30 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.companion.CompanionDeviceManager
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.input.InputManager
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.provider.Settings
-import android.speech.RecognizerIntent
 import android.util.Base64
 import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
-import android.view.WindowManager
 import androidx.core.app.NotificationCompat
-import com.ringly.app.ai.GeminiClient
+import com.ringly.app.ai.GemWebClient
 import com.ringly.app.audio.AudioController
+import com.ringly.app.audio.OnDeviceSpeechTranscriber
 import com.ringly.app.ble.Sr116BleManager
 import com.ringly.app.ble.Sr116Protocol
+import com.ringly.app.config.GemAccountOption
 import com.ringly.app.config.GestureAction
 import com.ringly.app.config.MicSourceId
 import com.ringly.app.config.RinglySettingsStore
@@ -58,9 +54,7 @@ import com.ringly.app.health.Spo2Point
 import com.ringly.app.health.StepDayRecord
 import com.ringly.app.health.VitalSummaryRecord
 import com.ringly.app.input.RingHidTapMonitor
-import com.ringly.app.input.ShizukuPermissionHelper
 import com.ringly.app.relay.PaseoRelayBridge
-import com.ringly.app.ui.AssistantTrampolineActivity
 import com.ringly.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -92,8 +86,6 @@ data class RinglyUiState(
     val batteryUnrestricted: Boolean = false,
     val autostartConfigured: Boolean = false,
     val companionBound: Boolean = false,
-    val overlayPermissionGranted: Boolean = false,
-    val shizukuReady: Boolean = false,
     val earbudsConnected: Boolean = false,
     val earbudsHasMic: Boolean = false,
     val relayState: String = "disconnected",
@@ -104,8 +96,11 @@ data class RinglyUiState(
     ),
     val paseoAccounts: List<PaseoAccountOption> = emptyList(),
     val paseoProjects: List<PaseoProjectOption> = listOf(PaseoProjectOption("root", "/", "/")),
-    val geminiModels: List<String> = RinglySettingsStore.DEFAULT_GEMINI_MODELS,
-    val geminiTestStatus: String = "",
+    val gemAccounts: List<GemAccountOption> = emptyList(),
+    val gemModels: List<GemWebClient.GemModelInfo> = RinglySettingsStore.DEFAULT_GEM_MODELS,
+    val gemStatusText: String = "",
+    val gemActiveConversationId: String = "",
+    val gemActiveAuthuser: String = "0",
     val settings: PlatformSettings = PlatformSettings(),
     val pttActive: Boolean = false,
     val pttStatusText: String = "Ready — hold ring button to speak",
@@ -126,9 +121,9 @@ data class RinglyUiState(
 
 /**
  * Persistent pocket/screen-off foreground service owning SR116 BLE GATT, prioritized 3-mic capture
- * (Ring -> Earbuds [mic verified] -> Phone), 3-platform priority routing (Paseo, Phone Assistant,
- * Gemini API), indefinite Find Ring loop, per-stat periodic vitals + daily Health Connect export,
- * physical 1x-4x SR116 tap capture, and phone-authoritative bidirectional Paseo sync.
+ * (Ring -> Earbuds [mic verified] -> Phone), 2-platform priority routing (Paseo Relay & native
+ * Gem CLI Gemini Assistant), indefinite Find Ring loop, per-stat periodic vitals + daily Health
+ * Connect export, physical 1x-4x SR116 tap capture, and phone-authoritative bidirectional Paseo sync.
  */
 class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBridge.Listener {
 
@@ -159,8 +154,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private var pttActiveMicSource: MicSourceId = MicSourceId.PHONE
     private var pttRingMicFailedToFallback = false
     private var pttStartedAtMs = 0L
-    private var assistantSessionActive = false
-    private var assistantStartedAtMs = 0L
     private var ringMicStage = 0
     private var ringAudioRejectedForConn = false
     private var loggedFirstRingOpus = false
@@ -582,15 +575,21 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val hidStarted = hidMonitor.start()
 
         val loaded = store.load()
+        val cachedGemAccounts = store.loadGemAccounts()
+        val cachedGemModels = buildGemModelCatalog(cachedGemAccounts, loaded.gemAccountId)
+        val cachedActiveConv = store.getGemActiveConversationId()
+        val selectedAcc = resolveSelectedGemAccount(loaded, cachedGemAccounts)
         updateState {
             copy(
                 settings = loaded,
+                gemAccounts = cachedGemAccounts,
+                gemModels = cachedGemModels,
+                gemActiveConversationId = cachedActiveConv,
+                gemActiveAuthuser = selectedAcc?.authuser ?: "0",
                 physicalTapCaptureActive = hidStarted,
                 batteryUnrestricted = queryBatteryUnrestricted(),
                 autostartConfigured = store.getAutostartConfigured(),
                 companionBound = queryCompanionBound(),
-                overlayPermissionGranted = queryOverlayPermissionGranted(),
-                shizukuReady = ShizukuPermissionHelper.isShizukuReady(),
                 earbudsConnected = audio.isEarbudsOrHeadsetConnected(),
                 earbudsHasMic = audio.hasEarbudsWithMic(),
                 latestHr = health.latestHeartRate(),
@@ -640,9 +639,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
         if (loaded.paseoPairingUrl.isNotBlank() && loaded.paseoEnabled) {
             relay.connect(loaded.paseoPairingUrl)
-        }
-        if (loaded.geminiApiKey.isNotBlank()) {
-            refreshGeminiModels()
         }
         ble.connectBestRing(savedAddr)
         reschedulePeriodicMonitors()
@@ -703,10 +699,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             ACTION_SET_GEMINI_CONFIG -> {
                 val cur = currentState().settings
                 val next = cur.copy(
-                    geminiApiEnabled = if (intent.hasExtra(EXTRA_ENABLED)) intent.getBooleanExtra(EXTRA_ENABLED, cur.geminiApiEnabled) else cur.geminiApiEnabled,
-                    geminiApiKey = intent.getStringExtra(EXTRA_API_KEY) ?: cur.geminiApiKey,
-                    geminiModel = intent.getStringExtra(EXTRA_MODEL) ?: cur.geminiModel,
-                    geminiThinkingLevel = intent.getStringExtra(EXTRA_THINKING) ?: cur.geminiThinkingLevel,
+                    geminiAssistantEnabled = if (intent.hasExtra(EXTRA_ENABLED)) intent.getBooleanExtra(EXTRA_ENABLED, cur.geminiAssistantEnabled) else cur.geminiAssistantEnabled,
+                    gemModel = intent.getStringExtra(EXTRA_MODEL) ?: cur.gemModel,
+                    gemThinkingLevel = intent.getStringExtra(EXTRA_THINKING) ?: cur.gemThinkingLevel,
                 )
                 updateSettings(next)
             }
@@ -902,9 +897,14 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         )
         val stamped = if (syncToPaseo) normalized.copy(syncedUpdatedAt = System.currentTimeMillis()) else normalized
         store.save(stamped)
+        val gemAccounts = currentState().gemAccounts
+        val selectedAcc = resolveSelectedGemAccount(stamped, gemAccounts)
+        val gemModels = buildGemModelCatalog(gemAccounts, stamped.gemAccountId)
         updateState {
             copy(
                 settings = stamped,
+                gemModels = gemModels,
+                gemActiveAuthuser = selectedAcc?.authuser ?: "0",
                 lastGestureText = formatGestureSummary(stamped),
                 earbudsConnected = audio.isEarbudsOrHeadsetConnected(),
                 earbudsHasMic = audio.hasEarbudsWithMic(),
@@ -921,10 +921,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         } else if (reconnectRelay || stamped.paseoPairingUrl != prev.paseoPairingUrl || !prev.paseoEnabled) {
             if (stamped.paseoPairingUrl.isBlank()) relay.disconnect()
             else relay.connect(stamped.paseoPairingUrl)
-        }
-
-        if (stamped.geminiApiKey != prev.geminiApiKey && stamped.geminiApiKey.isNotBlank()) {
-            refreshGeminiModels()
         }
 
         if (stamped.vitalsIntervalMin != prev.vitalsIntervalMin) {
@@ -944,8 +940,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private fun pushSettingsToPaseo(cfg: PlatformSettings, force: Boolean) {
         val patch = JSONObject().apply {
             put("paseoEnabled", cfg.paseoEnabled)
-            put("phoneAssistantEnabled", cfg.phoneAssistantEnabled)
-            put("geminiApiEnabled", cfg.geminiApiEnabled)
+            put("geminiAssistantEnabled", cfg.geminiAssistantEnabled)
             put("platformPriority", JSONArray(cfg.platformPriority.map { it.id }))
             put("paseoModel", cfg.paseoModel)
             put("paseoAccountId", cfg.paseoAccountId)
@@ -956,9 +951,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             put("paseoSpeakPolicy", cfg.outputPolicy.id)
             put("paseoTtsMode", cfg.paseoTtsMode.id)
             put("voiceLanguage", cfg.voiceLanguage)
-            put("geminiModel", cfg.geminiModel)
-            put("geminiThinkingLevel", cfg.geminiThinkingLevel)
-            put("geminiSpeakPolicy", cfg.outputPolicy.id)
+            put("gemAccountId", cfg.gemAccountId)
+            put("gemModel", cfg.gemModel)
+            put("gemThinkingLevel", cfg.gemThinkingLevel)
+            put("gemIdleResetMin", cfg.gemIdleResetMin)
             put("micInputOrder", JSONArray(cfg.micInputOrder.map { it.id }))
             put("outputPolicy", cfg.outputPolicy.id)
             put("holdVoiceEnabled", cfg.holdVoiceEnabled)
@@ -988,27 +984,103 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     fun refreshPaseoModels() = relay.refreshModels()
 
-    fun refreshGeminiModels() {
-        val key = currentState().settings.geminiApiKey
-        if (key.isBlank()) return
+    fun syncGemAccountsFromPaseo() {
+        if (!relay.isConnected()) {
+            updateState { copy(gemStatusText = "Paseo Relay offline — paste Cookie/cURL below to add account locally") }
+            return
+        }
+        updateState { copy(gemStatusText = "Syncing Gemini accounts from Paseo…") }
+        relay.syncGemAccounts()
+    }
+
+    fun importLocalGemCookie(rawCookieOrCurl: String) {
+        val cleanCookie = GemWebClient.extractCookieHeaderFromInput(rawCookieOrCurl)
+        if (cleanCookie.isBlank() || !GemWebClient.hasSigningCookies(cleanCookie)) {
+            updateState { copy(gemStatusText = "Invalid cookie — paste Cookie header or Copy as cURL from gemini.google.com") }
+            return
+        }
+        val slot = GemWebClient.extractAuthuserFromRawInput(rawCookieOrCurl) ?: "0"
+        updateState { copy(gemStatusText = "Verifying Google session…") }
         scope.launch {
-            val fetched = GeminiClient.fetchAvailableModels(key)
-            if (fetched.isNotEmpty()) {
-                val merged = (fetched + RinglySettingsStore.DEFAULT_GEMINI_MODELS).distinct()
-                updateState { copy(geminiModels = merged) }
-                appendLog("GEM", "Loaded ${fetched.size} live Gemini API models")
+            var res = GemWebClient.syncGeminiSessionState(cleanCookie, slot)
+            if (!res.ok) {
+                val (rotOk, rotCookie) = GemWebClient.rotateGoogleCookies(cleanCookie)
+                if (rotOk) res = GemWebClient.syncGeminiSessionState(rotCookie, slot)
+            }
+            val st = res.state
+            if (res.ok && st != null) {
+                val (savedAcc, allAccs) = store.upsertLocalGemAccount(res.updatedCookie.ifBlank { cleanCookie }, st)
+                val cfg = currentState().settings
+                val nextCfg = if (cfg.gemAccountId == "auto") cfg else cfg.copy(gemAccountId = savedAcc.id)
+                val models = buildGemModelCatalog(allAccs, nextCfg.gemAccountId)
+                updateState {
+                    copy(
+                        gemAccounts = allAccs,
+                        gemModels = models,
+                        gemActiveAuthuser = savedAcc.authuser,
+                        gemStatusText = "Connected ${st.email} (${st.availableModels.size} models)",
+                    )
+                }
+                scheduleHealthSync()
+                appendLog("GEM", "Added local Gemini account ${st.email} (${st.availableModels.size} models)")
+            } else {
+                updateState { copy(gemStatusText = res.error ?: "Session verification failed") }
             }
         }
     }
 
-    fun testGeminiConnection() {
+    fun resetGeminiAssistantChat() {
+        store.clearGemActiveSession()
+        updateState {
+            copy(
+                gemActiveConversationId = "",
+                gemStatusText = "Next message will start a fresh Gemini chat",
+            )
+        }
+        scheduleHealthSync()
+        appendLog("GEM", "Cleared active Gemini Assistant chat session")
+    }
+
+    fun testGeminiAssistant() {
         val cfg = currentState().settings
-        updateState { copy(geminiTestStatus = "Testing ${cfg.geminiModel} (${cfg.geminiThinkingLevel})…") }
+        val acc = resolveSelectedGemAccount(cfg)
+        if (acc == null) {
+            updateState { copy(gemStatusText = "No Gemini account — sync from Paseo or paste Cookie/cURL") }
+            return
+        }
+        updateState { copy(gemStatusText = "Testing ${acc.email} (${cfg.gemModel})…") }
         scope.launch {
-            val (ok, msg) = GeminiClient.testConnection(cfg.geminiApiKey, cfg.geminiModel, cfg.geminiThinkingLevel)
-            updateState { copy(geminiTestStatus = if (ok) "OK: $msg" else "Failed: $msg") }
-            if (ok) refreshGeminiModels()
-            appendLog("GEM", if (ok) "Test passed: $msg" else "Test failed: $msg")
+            val cookie = store.getGemCookie(acc.id)
+            if (cookie.isBlank()) {
+                updateState { copy(gemStatusText = "Missing encrypted cookie for ${acc.email} — sync from Paseo or re-paste") }
+                return@launch
+            }
+            var syncRes = GemWebClient.syncGeminiSessionState(cookie, acc.authuser)
+            if (!syncRes.ok) {
+                val (rotOk, rotCookie) = GemWebClient.rotateGoogleCookies(cookie)
+                if (rotOk) {
+                    store.saveGemCookie(acc.id, rotCookie)
+                    syncRes = GemWebClient.syncGeminiSessionState(rotCookie, acc.authuser)
+                }
+            }
+            val session = syncRes.state
+            if (!syncRes.ok || session == null) {
+                updateState { copy(gemStatusText = "Failed: ${syncRes.error ?: "session expired"}") }
+                return@launch
+            }
+            if (syncRes.updatedCookie.isNotBlank()) store.saveGemCookie(acc.id, syncRes.updatedCookie)
+            store.saveGemSessionState(acc.id, session)
+            val refreshedAccounts = store.loadGemAccounts()
+            val refreshedModels = buildGemModelCatalog(refreshedAccounts, cfg.gemAccountId)
+            updateState {
+                copy(
+                    gemAccounts = refreshedAccounts,
+                    gemModels = refreshedModels,
+                    gemStatusText = "OK: ${session.email} · ${session.availableModels.size} live models ready",
+                )
+            }
+            scheduleHealthSync()
+            appendLog("GEM", "Verified ${session.email} (${session.availableModels.size} models, agent=${session.agentSupported})")
         }
     }
 
@@ -1048,30 +1120,21 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val bat = queryBatteryUnrestricted()
         val auto = store.getAutostartConfigured()
         val bound = queryCompanionBound()
-        val overlay = queryOverlayPermissionGranted()
-        val shizuku = ShizukuPermissionHelper.isShizukuReady()
         val prev = currentState()
         updateState {
             copy(
                 batteryUnrestricted = bat,
                 autostartConfigured = auto,
                 companionBound = bound,
-                overlayPermissionGranted = overlay,
-                shizukuReady = shizuku,
             )
         }
         if (prev.batteryUnrestricted != bat ||
             prev.autostartConfigured != auto ||
-            prev.companionBound != bound ||
-            prev.overlayPermissionGranted != overlay ||
-            prev.shizukuReady != shizuku
+            prev.companionBound != bound
         ) {
             scheduleHealthSync()
         }
     }
-
-    private fun queryOverlayPermissionGranted(): Boolean =
-        runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
 
     private fun queryBatteryUnrestricted(): Boolean =
         runCatching { powerManager.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
@@ -1740,18 +1803,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 audio.dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
                 appendLog("MEDIA", "Dispatched KEYCODE_MEDIA_PREVIOUS (${tapCount}x tap)")
             }
-            GestureAction.SYSTEM_ASSISTANT -> {
-                audio.playToneTap()
-                launchSystemGeminiAssistant()
-            }
             GestureAction.READ_STATUS -> speakQuickRingStatus()
-            GestureAction.PASEO_PTT -> {
-                if (pttSessionActive) stopPushToTalk(fromRing = true) else startPushToTalk(fromRing = true)
-            }
-            GestureAction.GEMINI_VOICE -> {
-                if (pttSessionActive) stopPushToTalk(fromRing = true)
-                else startPushToTalk(fromRing = true, forcePlatform = VoicePlatformId.GEMINI_API)
-            }
             GestureAction.TASKER_ONLY, GestureAction.NONE -> {}
         }
     }
@@ -1786,87 +1838,49 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
-    /**
-     * "Assistant" platform:
-     * Launches Gemini's live voice-listening overlay via Android's public Activity.showAssist(voiceBundle)
-     * in foreground or translucent AssistantTrampolineActivity from background / ring / lockscreen.
-     */
-    fun launchSystemGeminiAssistant(callerActivity: Context? = null): String {
-        val hasOverlay = queryOverlayPermissionGranted()
-        val locked = isDeviceLocked()
-        audio.stopPlayback()
-        appendLog("ASST", "Launching Assistant via showAssist (fromActivity=${callerActivity != null}, overlay=$hasOverlay, locked=$locked)")
-
-        if (callerActivity is Activity) {
-            val ok = runCatching {
-                callerActivity.showAssist(AssistantTrampolineActivity.buildVoiceAssistBundle(packageName))
-            }.getOrDefault(false)
-            if (ok) {
-                val summary = "Launched Assistant"
-                appendLog("ASST", "$summary (Activity.showAssist)")
-                return summary
-            }
-        }
-
-        val trampolineIntent = Intent(this, AssistantTrampolineActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION
-        }
-
-        val launched = runCatching {
-            if (callerActivity != null) {
-                callerActivity.startActivity(trampolineIntent)
-            } else if (Build.VERSION.SDK_INT >= 34) {
-                val pi = PendingIntent.getActivity(
-                    this,
-                    4107,
-                    trampolineIntent,
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                )
-                val senderBundle = ActivityOptions.makeBasic()
-                    .setPendingIntentBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
-                    )
-                    .toBundle()
-                runCatching { pi.send(senderBundle) }.onFailure { startActivity(trampolineIntent) }
-            } else {
-                startActivity(trampolineIntent)
-            }
-            true
-        }.getOrElse { err ->
-            appendLog("ASST", "Assistant trampoline threw ${err.javaClass.simpleName}: ${err.message}")
-            false
-        }
-
-        if (callerActivity == null && (!hasOverlay || locked || !launched)) {
-            val pi = PendingIntent.getActivity(
-                this,
-                4107,
-                trampolineIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-            postAssistantFullScreenLaunch(pi)
-        }
-        return if (launched) "Launched Assistant" else "Assistant launch failed"
-    }
-
-    private fun postAssistantFullScreenLaunch(pi: PendingIntent) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val notif = NotificationCompat.Builder(this, ASSIST_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Ringly · Assistant")
-            .setContentText("Tap to open Assistant (enable Overlay & HyperOS pop-up perm)")
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setAutoCancel(true)
-            .setTimeoutAfter(4_000L)
-            .setContentIntent(pi)
-            .setFullScreenIntent(pi, true)
-            .build()
-        runCatching { nm.notify(ASSIST_NOTIFICATION_ID, notif) }
-    }
-
     // --- Priority-Ordered Platform & Microphone Selection ---
+
+    private fun resolveSelectedGemAccount(
+        cfg: PlatformSettings,
+        accounts: List<GemAccountOption> = currentState().gemAccounts,
+    ): GemAccountOption? {
+        if (accounts.isEmpty()) return null
+        if (cfg.gemAccountId != "auto") {
+            accounts.firstOrNull {
+                it.id == cfg.gemAccountId || it.email.equals(cfg.gemAccountId, ignoreCase = true)
+            }?.let { return it }
+        }
+        return accounts.firstOrNull { it.isDefault } ?: accounts.first()
+    }
+
+    private fun buildGemModelCatalog(
+        accounts: List<GemAccountOption>,
+        selectedAccountId: String,
+    ): List<GemWebClient.GemModelInfo> {
+        val acc = if (selectedAccountId != "auto") {
+            accounts.firstOrNull { it.id == selectedAccountId || it.email.equals(selectedAccountId, ignoreCase = true) }
+        } else {
+            accounts.firstOrNull { it.isDefault } ?: accounts.firstOrNull()
+        }
+        val live = acc?.models.orEmpty()
+        val byKey = LinkedHashMap<String, GemWebClient.GemModelInfo>()
+        byKey["auto"] = GemWebClient.GemModelInfo("auto", "Auto", "Automatic Gemini Web model", "MODE_CATEGORY_AUTO")
+        for (m in live) {
+            if (m.title.equals("auto", ignoreCase = true)) continue
+            byKey[m.id.lowercase()] = m
+        }
+        for (def in RinglySettingsStore.DEFAULT_GEM_MODELS) {
+            if (def.id == "auto") continue
+            val alreadyHasTitle = byKey.values.any { it.title.equals(def.title, ignoreCase = true) }
+            if (!alreadyHasTitle) byKey[def.id] = def
+        }
+        return byKey.values.toList()
+    }
+
+    private fun hasUsableGemAccount(cfg: PlatformSettings): Boolean {
+        val acc = resolveSelectedGemAccount(cfg) ?: return false
+        return store.getGemCookie(acc.id).isNotBlank()
+    }
 
     private fun resolveActivePlatform(
         cfg: PlatformSettings,
@@ -1878,9 +1892,11 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             if (plat in exclude || !cfg.isPlatformEnabled(plat)) continue
             when (plat) {
                 VoicePlatformId.PASEO -> if (relay.isConnected()) return VoicePlatformId.PASEO
-                VoicePlatformId.PHONE_ASSISTANT -> return VoicePlatformId.PHONE_ASSISTANT
-                VoicePlatformId.GEMINI_API -> if (cfg.geminiApiKey.isNotBlank()) return VoicePlatformId.GEMINI_API
+                VoicePlatformId.GEMINI_ASSISTANT -> if (hasUsableGemAccount(cfg)) return VoicePlatformId.GEMINI_ASSISTANT
             }
+        }
+        if (VoicePlatformId.GEMINI_ASSISTANT !in exclude && cfg.geminiAssistantEnabled) {
+            return VoicePlatformId.GEMINI_ASSISTANT
         }
         return null
     }
@@ -1906,40 +1922,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         audio.beginPhoneMicCapture(preferEarbudsMic = (nextMic == MicSourceId.EARBUDS))
         appendLog("MIC", "$reason -> ${nextMic.label}")
         updateState { copy(pttStatusText = "Listening (${nextMic.label})…") }
-    }
-
-    /** Safe fallback coordinates for Gemini's blue mic button when Live icon is shown (never hits Live at 0.802). */
-    private fun computeFallbackGeminiMicCoords(): Pair<Int, Int> {
-        val (w, h) = runCatching {
-            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val b = wm.maximumWindowMetrics.bounds
-                b.width() to b.height()
-            } else {
-                val dm = resources.displayMetrics
-                dm.widthPixels to dm.heightPixels
-            }
-        }.getOrElse {
-            val dm = resources.displayMetrics
-            dm.widthPixels to dm.heightPixels
-        }
-        val x = (w * GEMINI_MIC_FALLBACK_X_RATIO).roundToInt()
-        val y = (h * GEMINI_MIC_FALLBACK_Y_RATIO).roundToInt()
-        return x to y
-    }
-
-    private fun stopAssistantOnRelease() {
-        val elapsed = System.currentTimeMillis() - assistantStartedAtMs
-        val delayMs = if (elapsed < 450L) (500L - elapsed).coerceAtLeast(50L) else 0L
-        val tapBlock = {
-            val (fallbackX, fallbackY) = computeFallbackGeminiMicCoords()
-            appendLog("ASST", "Assistant release -> locating blue mic circle via Shizuku (fallback=$fallbackX,$fallbackY)")
-            ShizukuPermissionHelper.tapGeminiMicViaShizuku(fallbackX, fallbackY) { ok, msg ->
-                appendLog("ASST", msg)
-                if (ok) updateState { copy(pttStatusText = "Sent to Assistant") }
-            }
-        }
-        if (delayMs > 0L) mainHandler.postDelayed(tapBlock, delayMs) else tapBlock()
     }
 
     // --- Push-To-Talk Voice Engine ---
@@ -1972,25 +1954,11 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             }
         }
 
-        if (pttSessionActive || assistantSessionActive) return
+        if (pttSessionActive) return
         val target = resolveActivePlatform(cfg, forcePlatform)
         if (target == null) {
             audio.playToneError()
             updateState { copy(pttStatusText = "No enabled voice platform available") }
-            return
-        }
-
-        // Assistant (Activity.showAssist live Gemini voice overlay): launches listening immediately on hold,
-        // and detects & taps the blue mic circle via Shizuku on release to stop and send without hitting Live.
-        if (target == VoicePlatformId.PHONE_ASSISTANT) {
-            val sysMic = pickMicSource(cfg, allowRingMic = false)
-            audio.prepareSystemMicPreference(preferEarbuds = (sysMic == MicSourceId.EARBUDS))
-            audio.playToneTap()
-            assistantSessionActive = true
-            assistantStartedAtMs = System.currentTimeMillis()
-            updateState { copy(pttActive = true, pttStatusText = "Assistant listening…") }
-            appendLog("ASST", "Assistant start (systemMic=${sysMic.id}, fromRing=$fromRing)")
-            launchSystemGeminiAssistant()
             return
         }
 
@@ -2039,7 +2007,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val cfg = currentState().settings
         if (fromRing) {
             val endAct = cfg.holdEndAction
-            appendLog("HOLD", "Hold End -> ${endAct.label} (pttActive=$pttSessionActive, assistant=$assistantSessionActive)")
+            appendLog("HOLD", "Hold End -> ${endAct.label} (pttActive=$pttSessionActive)")
             if (cfg.taskerBroadcastsEnabled || endAct == GestureAction.TASKER_ONLY) {
                 val extras = mapOf(
                     "gesture" to "hold_end",
@@ -2057,13 +2025,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             if (endAct != GestureAction.TASKER_ONLY && endAct != GestureAction.NONE) {
                 executeTapAction(endAct, 0)
             }
-        }
-
-        if (assistantSessionActive) {
-            assistantSessionActive = false
-            updateState { copy(pttActive = false, pttStatusText = "Stopping Assistant mic…") }
-            stopAssistantOnRelease()
-            return
         }
 
         if (!pttSessionActive) {
@@ -2107,15 +2068,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         lastCapturedPcmForFallback = null
         val forced = when (forcePlatform) {
             "paseo" -> VoicePlatformId.PASEO
-            "gemini", "gemini_api" -> VoicePlatformId.GEMINI_API
-            "phone_assistant", "assistant_audio" -> VoicePlatformId.PHONE_ASSISTANT
+            "gemini", "gemini_assistant", "gem" -> VoicePlatformId.GEMINI_ASSISTANT
             else -> null
         }
         val target = resolveActivePlatform(cfg, forced)
         when (target) {
             VoicePlatformId.PASEO -> sendToPaseo(pcmBytes = null, textPrompt = prompt, sourceLabel = "phone_mic")
-            VoicePlatformId.GEMINI_API -> runGeminiApi(pcm16 = null, textPrompt = prompt)
-            VoicePlatformId.PHONE_ASSISTANT -> launchSystemGeminiAssistant()
+            VoicePlatformId.GEMINI_ASSISTANT -> runGeminiAssistant(pcm16 = null, textPrompt = prompt)
             null -> {
                 updateState { copy(pttStatusText = "No enabled voice platform available") }
                 audio.playToneError()
@@ -2137,11 +2096,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val target = resolveActivePlatform(cfg, pttForcePlatform)
         when (target) {
             VoicePlatformId.PASEO -> sendToPaseo(pcmBytes = pcmBytes, textPrompt = "", sourceLabel = sourceLabel)
-            VoicePlatformId.GEMINI_API -> runGeminiApi(pcm16 = pcmBytes, textPrompt = null)
-            VoicePlatformId.PHONE_ASSISTANT -> {
-                lastCapturedPcmForFallback = null
-                launchSystemGeminiAssistant()
-            }
+            VoicePlatformId.GEMINI_ASSISTANT -> runGeminiAssistant(pcm16 = pcmBytes, textPrompt = null)
             null -> {
                 lastCapturedPcmForFallback = null
                 audio.playToneError()
@@ -2173,45 +2128,197 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         )
     }
 
-    private fun runGeminiApi(pcm16: ByteArray?, textPrompt: String?) {
+    private fun runGeminiAssistant(pcm16: ByteArray?, textPrompt: String?) {
         val cfg = currentState().settings
+        val acc = resolveSelectedGemAccount(cfg)
+        if (acc == null) {
+            val fallbackPcm = pcm16 ?: lastCapturedPcmForFallback
+            val fallbackNext = resolveActivePlatform(cfg, exclude = setOf(VoicePlatformId.GEMINI_ASSISTANT))
+            if (fallbackNext == VoicePlatformId.PASEO && fallbackPcm != null) {
+                appendLog("GEM", "No Gemini account configured -> falling back to Paseo Relay")
+                sendToPaseo(pcmBytes = fallbackPcm, textPrompt = textPrompt.orEmpty(), sourceLabel = "phone_mic")
+                return
+            }
+            lastCapturedPcmForFallback = null
+            audio.playToneError()
+            updateState {
+                copy(
+                    pttActive = false,
+                    pttStatusText = "No Gemini account — sync from Paseo or paste Cookie",
+                    gemStatusText = "No Gemini account — sync from Paseo or paste Cookie/cURL",
+                )
+            }
+            return
+        }
+
         updateState {
             copy(
                 pttActive = false,
-                pttStatusText = "Asking ${cfg.geminiModel}…",
+                pttStatusText = if (pcm16 != null) "Transcribing speech…" else "Asking Gemini Assistant…",
                 earbudsConnected = audio.isEarbudsOrHeadsetConnected(),
             )
         }
-        appendLog("GEM", "Sending turn to ${cfg.geminiModel} (thinking=${cfg.geminiThinkingLevel})")
 
-        val ringCtx = buildRingTelemetryContext()
         scope.launch {
-            val res = GeminiClient.askWithAudio(
-                apiKey = cfg.geminiApiKey,
-                model = cfg.geminiModel,
-                pcm16 = pcm16,
-                textPrompt = textPrompt,
-                ringContext = ringCtx,
-                languageHint = cfg.voiceLanguage,
-                thinkingLevel = cfg.geminiThinkingLevel,
+            val promptText = if (!textPrompt.isNullOrBlank()) {
+                textPrompt.trim()
+            } else if (pcm16 != null) {
+                val stt = OnDeviceSpeechTranscriber.transcribePcm16(
+                    context = this@RingForegroundService,
+                    pcm16 = pcm16,
+                    languageHint = cfg.voiceLanguage,
+                )
+                if (!stt.ok || stt.transcript.isBlank()) {
+                    lastCapturedPcmForFallback = null
+                    audio.playToneError()
+                    val msg = stt.error ?: "Didn't catch speech"
+                    appendLog("STT", "Phone Neural STT failed: $msg")
+                    updateState { copy(pttStatusText = msg) }
+                    refreshNotification()
+                    return@launch
+                }
+                appendLog("STT", "Phone Neural STT -> \"${stt.transcript}\"")
+                stt.transcript
+            } else {
+                lastCapturedPcmForFallback = null
+                return@launch
+            }
+
+            updateState { copy(pttStatusText = "Heard: \"$promptText\" — asking Gemini…") }
+
+            var cookie = store.getGemCookie(acc.id)
+            if (cookie.isBlank()) {
+                lastCapturedPcmForFallback = null
+                audio.playToneError()
+                updateState { copy(pttStatusText = "Missing cookie for ${acc.email} — sync from Paseo") }
+                refreshNotification()
+                return@launch
+            }
+
+            val nowSec = System.currentTimeMillis() / 1000L
+            var session = store.getGemSessionState(acc.id)
+            if (session == null || (nowSec - session.syncedAtSec) > 4 * 3600L) {
+                val syncRes = GemWebClient.syncGeminiSessionState(cookie, acc.authuser)
+                if (syncRes.ok && syncRes.state != null) {
+                    session = syncRes.state
+                    if (syncRes.updatedCookie.isNotBlank()) {
+                        cookie = syncRes.updatedCookie
+                        store.saveGemCookie(acc.id, cookie)
+                    }
+                    store.saveGemSessionState(acc.id, session)
+                } else if (session == null) {
+                    val (rotOk, rotCookie) = GemWebClient.rotateGoogleCookies(cookie)
+                    if (rotOk) {
+                        cookie = rotCookie
+                        store.saveGemCookie(acc.id, cookie)
+                        val retrySync = GemWebClient.syncGeminiSessionState(cookie, acc.authuser)
+                        if (retrySync.ok && retrySync.state != null) {
+                            session = retrySync.state
+                            store.saveGemSessionState(acc.id, session)
+                        }
+                    }
+                }
+            }
+
+            if (session == null) {
+                lastCapturedPcmForFallback = null
+                audio.playToneError()
+                val errMsg = "Gemini session expired (${acc.email}) — refresh from Paseo"
+                appendLog("ERR", errMsg)
+                updateState { copy(pttStatusText = errMsg, gemStatusText = errMsg) }
+                refreshNotification()
+                return@launch
+            }
+
+            // Apply idle-reset timer: start a fresh Gemini chat if idle >= gemIdleResetMin or account changed.
+            val nowMs = System.currentTimeMillis()
+            val prevConv = store.getGemActiveConversationId()
+            val prevAcc = store.getGemActiveAccountId()
+            val lastTurnMs = store.getGemLastTurnAtMs()
+            val shouldStartFresh = shouldResetGemSession(
+                prevConversationId = prevConv,
+                prevAccountId = prevAcc,
+                currentAccountId = acc.id,
+                lastTurnAtMs = lastTurnMs,
+                nowMs = nowMs,
+                idleResetMin = cfg.gemIdleResetMin,
             )
+            val continueConvId = if (shouldStartFresh) null else prevConv
+
+            appendLog(
+                "GEM",
+                "Sending turn to Gemini Assistant (account=${acc.email}, model=${cfg.gemModel}, effort=${cfg.gemThinkingLevel}, continue=${!shouldStartFresh})",
+            )
+
+            var res = GemWebClient.streamGemTurn(
+                prompt = promptText,
+                state = session,
+                cookie = cookie,
+                modelId = cfg.gemModel,
+                effort = cfg.gemThinkingLevel,
+                conversationId = continueConvId,
+                languageHint = cfg.voiceLanguage,
+            )
+
+            // Automatic recovery on expired cookie/WIZ token (rotate + re-sync + single retry).
+            if (!res.ok && res.sessionExpired) {
+                appendLog("GEM", "Session expired — rotating cookies and re-syncing WIZ state")
+                val (_, rotatedCookie) = GemWebClient.rotateGoogleCookies(cookie)
+                val reSync = GemWebClient.syncGeminiSessionState(rotatedCookie, acc.authuser)
+                if (reSync.ok && reSync.state != null) {
+                    val freshCookie = reSync.updatedCookie.ifBlank { rotatedCookie }
+                    store.saveGemCookie(acc.id, freshCookie)
+                    store.saveGemSessionState(acc.id, reSync.state)
+                    res = GemWebClient.streamGemTurn(
+                        prompt = promptText,
+                        state = reSync.state,
+                        cookie = freshCookie,
+                        modelId = cfg.gemModel,
+                        effort = cfg.gemThinkingLevel,
+                        conversationId = continueConvId,
+                        languageHint = cfg.voiceLanguage,
+                    )
+                    session = reSync.state
+                }
+            }
+
             lastCapturedPcmForFallback = null
 
-            if (res.ok && res.replyText.isNotBlank()) {
-                appendLog("GEM", "Reply (${res.language}): ${res.replyText.take(120)}")
+            if (res.ok && res.text.isNotBlank()) {
+                val convId = res.conversationId.ifBlank { continueConvId.orEmpty() }
+                if (convId.isNotEmpty()) {
+                    store.saveGemActiveSession(convId, acc.id, System.currentTimeMillis())
+                }
+                val chatUrl = if (convId.isNotEmpty()) GemWebClient.chatUrl(convId, session.authuser) else ""
+                updateState {
+                    copy(
+                        gemActiveConversationId = convId,
+                        gemActiveAuthuser = session.authuser,
+                        gemStatusText = "Replied via ${res.modelDisplay} (${acc.email})",
+                    )
+                }
+                scheduleHealthSync()
+                appendLog("GEM", "Reply (${res.language}, ${res.modelDisplay}): ${res.spokenText.take(120)}")
                 deliverSpokenReply(
-                    platformLabel = "Gemini (${cfg.geminiModel})",
-                    replyText = res.replyText,
+                    platformLabel = "Gemini Assistant",
+                    replyText = res.spokenText,
                     language = res.language,
                     policy = cfg.outputPolicy,
                     serverAudioBase64 = "",
                     serverMimeType = "",
+                    openUrl = chatUrl,
                 )
             } else {
-                audio.playToneError()
-                val errMsg = res.error ?: "Gemini API failed"
-                appendLog("ERR", errMsg)
-                updateState { copy(pttStatusText = errMsg) }
+                val fallbackNext = resolveActivePlatform(cfg, exclude = setOf(VoicePlatformId.GEMINI_ASSISTANT))
+                if (fallbackNext == VoicePlatformId.PASEO) {
+                    appendLog("WARN", "Gemini Assistant error (${res.error}) -> falling back to Paseo Relay")
+                    sendToPaseo(pcmBytes = null, textPrompt = promptText, sourceLabel = "phone_mic")
+                } else {
+                    audio.playToneError()
+                    val errMsg = res.error ?: "Gemini Assistant failed"
+                    appendLog("ERR", errMsg)
+                    updateState { copy(pttStatusText = errMsg, gemStatusText = errMsg) }
+                }
             }
             refreshNotification()
         }
@@ -2224,12 +2331,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         policy: SpeakPolicy,
         serverAudioBase64: String,
         serverMimeType: String,
+        openUrl: String = "",
     ) {
         val buds = audio.isEarbudsOrHeadsetConnected()
         val speakNow = audio.shouldSpeak(policy)
         updateState { copy(earbudsConnected = buds, earbudsHasMic = audio.hasEarbudsWithMic()) }
 
-        postReplyNotification("$platformLabel · ${language.uppercase()}", replyText)
+        postReplyNotification("$platformLabel · ${language.uppercase()}", replyText, openUrl = openUrl)
 
         if (!speakNow) {
             val reason = if (policy == SpeakPolicy.EARBUDS_ONLY) "earbuds off — silent" else "muted"
@@ -2249,16 +2357,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 updateState { copy(pttStatusText = "Ready — hold ring button to speak") }
             }
         }
-    }
-
-    private fun buildRingTelemetryContext(): String {
-        val st = currentState()
-        val parts = ArrayList<String>()
-        st.battery?.let { parts.add("battery=${it}%") }
-        st.todaySteps?.let { parts.add("steps=${it.steps}, kcal=${it.calories}") }
-        st.latestHr?.let { parts.add("heartRate=${it.bpm}bpm") }
-        st.latestSpo2?.let { parts.add("spo2=${it.percent}%") }
-        return parts.joinToString(", ")
     }
 
     // --- Sr116BleManager.Listener ---
@@ -2310,8 +2408,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 batteryUnrestricted = queryBatteryUnrestricted(),
                 autostartConfigured = store.getAutostartConfigured(),
                 companionBound = queryCompanionBound(),
-                overlayPermissionGranted = queryOverlayPermissionGranted(),
-                shizukuReady = ShizukuPermissionHelper.isShizukuReady(),
                 earbudsConnected = audio.isEarbudsOrHeadsetConnected(),
                 earbudsHasMic = audio.hasEarbudsWithMic(),
                 measuringHr = if (connected) measuringHr else false,
@@ -2847,6 +2943,48 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         )
     }
 
+    override fun onGemAccountsSynced(payloadJson: String) {
+        scope.launch {
+            runCatching {
+                val root = JSONObject(payloadJson)
+                val arr = root.optJSONArray("accounts") ?: JSONArray()
+                val accounts = ArrayList<GemAccountOption>()
+                val cookiesById = LinkedHashMap<String, String>()
+                val statesById = LinkedHashMap<String, GemWebClient.GemSessionState>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val acc = GemAccountOption.fromJson(o) ?: continue
+                    val cookie = o.optString("cookie", "").trim()
+                    if (cookie.isBlank()) continue
+                    accounts.add(acc)
+                    cookiesById[acc.id] = cookie
+                    o.optJSONObject("sessionState")?.let { GemWebClient.GemSessionState.fromJson(it) }
+                        ?.let { statesById[acc.id] = it }
+                }
+                if (accounts.isEmpty()) {
+                    appendLog("GEM", "Paseo returned 0 Gemini Web accounts")
+                    return@launch
+                }
+                val merged = store.mergeRemoteGemAccounts(accounts, cookiesById, statesById)
+                val cfg = currentState().settings
+                val selectedAcc = resolveSelectedGemAccount(cfg, merged)
+                val models = buildGemModelCatalog(merged, cfg.gemAccountId)
+                updateState {
+                    copy(
+                        gemAccounts = merged,
+                        gemModels = models,
+                        gemActiveAuthuser = selectedAcc?.authuser ?: "0",
+                        gemStatusText = "Synced ${merged.size} account(s) from Paseo E2EE",
+                    )
+                }
+                scheduleHealthSync()
+                appendLog("GEM", "Synced ${merged.size} Gemini Assistant account(s) via Paseo E2EE")
+            }.onFailure { err ->
+                Log.w(TAG, "Failed parsing synced Gem accounts: ${err.message}")
+            }
+        }
+    }
+
     override fun onPttStarted(turnId: String, transcript: String, status: String, error: String) {
         when (status) {
             "pending" -> {
@@ -2862,13 +3000,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 val cfg = currentState().settings
                 val fallbackPcm = lastCapturedPcmForFallback
                 val nextPlatform = resolveActivePlatform(cfg, exclude = setOf(VoicePlatformId.PASEO))
-                if (nextPlatform == VoicePlatformId.GEMINI_API && fallbackPcm != null) {
-                    appendLog("WARN", "Paseo error ($error) -> falling back to Gemini API")
-                    runGeminiApi(pcm16 = fallbackPcm, textPrompt = null)
-                } else if (nextPlatform == VoicePlatformId.PHONE_ASSISTANT) {
-                    lastCapturedPcmForFallback = null
-                    appendLog("WARN", "Paseo error ($error) -> falling back to Assistant")
-                    launchSystemGeminiAssistant()
+                if (nextPlatform == VoicePlatformId.GEMINI_ASSISTANT && fallbackPcm != null) {
+                    appendLog("WARN", "Paseo error ($error) -> falling back to Gemini Assistant")
+                    runGeminiAssistant(pcm16 = fallbackPcm, textPrompt = null)
                 } else {
                     lastCapturedPcmForFallback = null
                     audio.playToneError()
@@ -2944,13 +3078,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     o.optString("outputPolicy", o.optString("paseoSpeakPolicy", cur.outputPolicy.id)),
                 )
 
-                val rawGemModel = o.optString("geminiModel", cur.geminiModel).ifBlank { cur.geminiModel }
-                val gemModel = if (rawGemModel == "gemini-helium") "gemini-4-helium" else rawGemModel
-
                 val next = cur.copy(
                     paseoEnabled = o.optBoolean("paseoEnabled", cur.paseoEnabled),
-                    phoneAssistantEnabled = o.optBoolean("phoneAssistantEnabled", cur.phoneAssistantEnabled),
-                    geminiApiEnabled = o.optBoolean("geminiApiEnabled", cur.geminiApiEnabled),
+                    geminiAssistantEnabled = o.optBoolean("geminiAssistantEnabled", cur.geminiAssistantEnabled),
                     platformPriority = parsedPrio,
                     paseoModel = o.optString("paseoModel", cur.paseoModel).ifBlank { cur.paseoModel },
                     paseoAccountId = o.optString("paseoAccountId", cur.paseoAccountId).ifBlank { "auto" },
@@ -2961,8 +3091,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     paseoThinkingLevel = o.optString("paseoThinkingLevel", cur.paseoThinkingLevel).ifBlank { "auto" },
                     paseoTtsMode = TtsEngineMode.fromId(o.optString("paseoTtsMode", cur.paseoTtsMode.id)),
                     voiceLanguage = o.optString("voiceLanguage", cur.voiceLanguage).ifBlank { "auto" },
-                    geminiModel = gemModel,
-                    geminiThinkingLevel = o.optString("geminiThinkingLevel", cur.geminiThinkingLevel).ifBlank { "auto" },
+                    gemAccountId = o.optString("gemAccountId", cur.gemAccountId).ifBlank { "auto" },
+                    gemModel = o.optString("gemModel", cur.gemModel).ifBlank { "auto" },
+                    gemThinkingLevel = o.optString("gemThinkingLevel", cur.gemThinkingLevel).ifBlank { "auto" },
+                    gemIdleResetMin = o.optInt("gemIdleResetMin", cur.gemIdleResetMin),
                     micInputOrder = parsedMic,
                     outputPolicy = outPol,
                     holdVoiceEnabled = o.optBoolean("holdVoiceEnabled", cur.holdVoiceEnabled),
@@ -3018,7 +3150,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 "reconnect_ring" -> connectRing()
                 "disconnect_ring" -> disconnectRing()
                 "export_health_connect" -> exportHealthConnect(manual = true)
-                "test_assistant", "test_assistant_audio" -> launchSystemGeminiAssistant()
+                "test_gemini_assistant", "test_assistant" -> testGeminiAssistant()
+                "new_gem_chat" -> resetGeminiAssistantChat()
+                "sync_gem_accounts" -> syncGemAccountsFromPaseo()
             }
         }
     }
@@ -3039,6 +3173,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val st = currentState()
         if (st.relayState != "connected") return
         val topMic = if (st.settings.micInputOrder.firstOrNull() == MicSourceId.RING) "ring_mic" else "phone_mic"
+        val activeGemEmail = resolveSelectedGemAccount(st.settings, st.gemAccounts)?.email.orEmpty()
         val payload = health.buildRinglySyncJson(
             deviceName = st.ringName,
             address = st.ringAddress,
@@ -3054,8 +3189,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             batteryUnrestricted = st.batteryUnrestricted,
             autostartConfigured = st.autostartConfigured,
             companionBound = st.companionBound,
-            overlayPermissionGranted = st.overlayPermissionGranted,
-            shizukuReady = st.shizukuReady,
+            gemAccountCount = st.gemAccounts.size,
+            gemActiveEmail = activeGemEmail,
+            gemLastChatId = st.gemActiveConversationId,
             measuringHr = st.measuringHr,
             measuringSpo2 = st.measuringSpo2,
             vitalsStatusText = st.vitalsMeasureStatus,
@@ -3076,9 +3212,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         "Hold: ${if (cfg.holdVoiceEnabled) "Platforms" else shortAction(cfg.holdStartAction)} · 1x: ${shortAction(cfg.tap1Action)} · 2x: ${shortAction(cfg.tap2Action)}"
 
     private fun shortAction(a: GestureAction): String = when (a) {
-        GestureAction.PASEO_PTT -> "Voice"
-        GestureAction.GEMINI_VOICE -> "Gemini API"
-        GestureAction.SYSTEM_ASSISTANT -> "Assistant"
         GestureAction.MEDIA_PLAY_PAUSE -> "Play/Pause"
         GestureAction.MEDIA_NEXT -> "Next"
         GestureAction.MEDIA_PREV -> "Prev"
@@ -3109,21 +3242,18 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 NotificationChannel(REPLY_CHANNEL_ID, "Ringly Voice Replies", NotificationManager.IMPORTANCE_DEFAULT),
             )
         }
-        if (nm.getNotificationChannel(ASSIST_CHANNEL_ID) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(ASSIST_CHANNEL_ID, "Ringly Assistant Launch", NotificationManager.IMPORTANCE_HIGH).apply {
-                    setSound(null, null)
-                    enableVibration(false)
-                },
-            )
-        }
     }
 
-    private fun postReplyNotification(title: String, body: String) {
+    private fun postReplyNotification(title: String, body: String, openUrl: String = "") {
+        val targetIntent = if (openUrl.startsWith("https://")) {
+            Intent(Intent.ACTION_VIEW, Uri.parse(openUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        } else {
+            Intent(this, MainActivity::class.java)
+        }
         val openIntent = PendingIntent.getActivity(
             this,
             1,
-            Intent(this, MainActivity::class.java),
+            targetIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val notif = NotificationCompat.Builder(this, REPLY_CHANNEL_ID)
@@ -3296,11 +3426,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         private const val EXTRA_PREV_VOLUME_STREAM_VALUE = "android.media.EXTRA_PREV_VOLUME_STREAM_VALUE"
         private const val CHANNEL_ID = "ringly_service"
         private const val REPLY_CHANNEL_ID = "ringly_replies"
-        private const val ASSIST_CHANNEL_ID = "ringly_assistant_launch"
         private const val NOTIFICATION_ID = 4101
         private const val REPLY_NOTIFICATION_ID = 4102
         private const val VITALS_RESULT_NOTIFICATION_ID = 4106
-        private const val ASSIST_NOTIFICATION_ID = 4107
         private const val NOTIFICATION_WATCHDOG_MS = 3_000L
         private const val SPO2_MIN_DURATION_MS = 30_000L
         private const val SPO2_PHASE_CAP_MS = 45_000L
@@ -3390,9 +3518,19 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             return "$hr · $st · $ox"
         }
 
-        // Safe fallback center of Gemini's circular mic button when Live icon is shown (623.3/924, 1847.2/2000; never hits Live at 0.802).
-        private const val GEMINI_MIC_FALLBACK_X_RATIO = 0.6746f
-        private const val GEMINI_MIC_FALLBACK_Y_RATIO = 0.9236f
+        fun shouldResetGemSession(
+            prevConversationId: String,
+            prevAccountId: String,
+            currentAccountId: String,
+            lastTurnAtMs: Long,
+            nowMs: Long,
+            idleResetMin: Int,
+        ): Boolean {
+            if (prevConversationId.isBlank()) return true
+            if (prevAccountId.isNotBlank() && prevAccountId != currentAccountId) return true
+            if (idleResetMin <= 0 || lastTurnAtMs <= 0L) return false
+            return (nowMs - lastTurnAtMs) >= idleResetMin * 60_000L
+        }
 
         // Tasker Event Intents
         const val ACTION_TASKER_GESTURE = "com.ringly.GESTURE"

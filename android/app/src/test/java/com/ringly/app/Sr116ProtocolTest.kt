@@ -1,7 +1,7 @@
 package com.ringly.app
 
 import android.view.KeyEvent
-import com.ringly.app.ai.GeminiClient
+import com.ringly.app.ai.GemWebClient
 import com.ringly.app.ble.Sr116Protocol
 import com.ringly.app.config.GestureAction
 import com.ringly.app.config.MicSourceId
@@ -64,92 +64,75 @@ class Sr116ProtocolTest {
     }
 
     @Test
-    fun detectsItalianAndEnglishAndBuildsWavHeader() {
-        assertEquals("it", GeminiClient.detectLanguage("Ciao, come stanno gli agenti oggi? Quanti passi ho fatto?"))
-        assertEquals("en", GeminiClient.detectLanguage("How are my agents doing and what is my ring battery?"))
-        assertEquals("it", GeminiClient.detectLanguage("Hello", preferred = "it"))
+    fun gemWebProtocolHelpersWorkAccurately() {
+        assertEquals("it", GemWebClient.detectLanguage("Ciao, come stanno gli agenti oggi? Quanti passi ho fatto?"))
+        assertEquals("en", GemWebClient.detectLanguage("How are my agents doing and what is my ring battery?"))
+        assertEquals("it", GemWebClient.detectLanguage("Hello", preferred = "it"))
 
-        val wav = GeminiClient.pcm16ToWav(ByteArray(3200), 16000, 1)
-        assertEquals(3244, wav.size)
-        assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
-        assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+        // Markdown cleaning for Phone Neural TTS
+        assertEquals(
+            "Hello world check link here",
+            GemWebClient.cleanForSpeech("## **Hello** `world`\n- check [link](https://example.com) here"),
+        )
+
+        // Cookie & Copy as cURL extraction + authuser detection
+        val curl = "curl 'https://gemini.google.com/u/2/app' -H 'cookie: SAPISID=abc123; __Secure-1PSID=xyz'"
+        assertEquals("SAPISID=abc123; __Secure-1PSID=xyz", GemWebClient.extractCookieHeaderFromInput(curl))
+        assertEquals("2", GemWebClient.extractAuthuserFromRawInput(curl))
+        assertTrue(GemWebClient.hasSigningCookies("SAPISID=abc123; __Secure-1PSID=xyz"))
+        assertFalse(GemWebClient.hasSigningCookies("SID=only"))
+
+        // SAPISIDHASH format check
+        val auth = GemWebClient.buildSapisidAuthorizationHeader("SAPISID=secret1; __Secure-1PAPISID=secret2", nowSec = 1700000000L)
+        assertTrue(auth.contains("SAPISIDHASH 1700000000_"))
+        assertTrue(auth.contains("SAPISID1PHASH 1700000000_"))
+
+        // Cookie merge preserves existing keys & updates rotated __Secure-1PSIDTS
+        val (merged, changed) = GemWebClient.mergeCookieHeader(
+            "SAPISID=a; __Secure-1PSIDTS=old_ts",
+            listOf("__Secure-1PSIDTS=new_ts; Path=/; Secure; HttpOnly"),
+        )
+        assertTrue(changed)
+        assertTrue(merged.contains("SAPISID=a"))
+        assertTrue(merged.contains("__Secure-1PSIDTS=new_ts"))
+
+        // WebChannel frame parser splits length-prefixed JSON arrays & keeps partial remainder
+        val (frames, rem) = GemWebClient.parseWebChannelFrames("18\n[[1,[\"hello\"]]]\n[[2,")
+        assertEquals(1, frames.size)
+        assertEquals("[[2,", rem)
+
+        // Chat URL formatting strips c_ prefix & respects authuser slot
+        assertEquals("https://gemini.google.com/app/1234abcd", GemWebClient.chatUrl("c_1234abcd", "0"))
+        assertEquals("https://gemini.google.com/u/1/app/1234abcd", GemWebClient.chatUrl("c_1234abcd", "1"))
+
+        // Idle chat reset logic
+        val now = 1_800_000_000_000L
+        assertTrue(RingForegroundService.shouldResetGemSession("", "acc1", "acc1", now - 60_000L, now, 30))
+        assertTrue(RingForegroundService.shouldResetGemSession("c_1", "acc1", "acc2", now - 60_000L, now, 30))
+        assertFalse(RingForegroundService.shouldResetGemSession("c_1", "acc1", "acc1", now - 10 * 60_000L, now, 30))
+        assertTrue(RingForegroundService.shouldResetGemSession("c_1", "acc1", "acc1", now - 31 * 60_000L, now, 30))
+        assertFalse(RingForegroundService.shouldResetGemSession("c_1", "acc1", "acc1", now - 999 * 60_000L, now, 0))
     }
 
     @Test
     fun defaultsMatchUserPriorityAndRoutingSpec() {
         val defaults = PlatformSettings()
         assertEquals(
-            listOf(VoicePlatformId.PASEO, VoicePlatformId.PHONE_ASSISTANT, VoicePlatformId.GEMINI_API),
+            listOf(VoicePlatformId.PASEO, VoicePlatformId.GEMINI_ASSISTANT),
             defaults.platformPriority,
         )
-
-        // Verify Gemini active blue-slate mic circle detection on BOTH overlay layouts (with & without Live icon)
-        // and verify zero false positive on Ringly's dark emerald UI, across 12-byte & 16-byte raw screencap headers.
-        fun makeRawFrame(w: Int, h: Int, headerLen: Int, draw: (Int, Int) -> Triple<Int, Int, Int>): ByteArray {
-            val buf = ByteArray(headerLen + w * h * 4)
-            fun putInt(off: Int, v: Int) {
-                buf[off] = (v and 0xFF).toByte()
-                buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
-                buf[off + 2] = ((v ushr 16) and 0xFF).toByte()
-                buf[off + 3] = ((v ushr 24) and 0xFF).toByte()
-            }
-            putInt(0, w)
-            putInt(4, h)
-            putInt(8, 1) // RGBA_8888
-            for (y in 0 until h) {
-                for (x in 0 until w) {
-                    val (r, g, b) = draw(x, y)
-                    val off = headerLen + (y * w + x) * 4
-                    buf[off] = r.toByte()
-                    buf[off + 1] = g.toByte()
-                    buf[off + 2] = b.toByte()
-                    buf[off + 3] = 0xFF.toByte()
-                }
-            }
-            return buf
-        }
-
-        // Layout 1: Blue mic circle at 0.675, White Live icon at 0.802 (12-byte header)
-        val frameWithLive = makeRawFrame(400, 800, 12) { x, y ->
-            val dxMic = x - 270; val dyMic = y - 738
-            val dxLive = x - 321; val dyLive = y - 738
-            when {
-                dxMic * dxMic + dyMic * dyMic <= 20 * 20 -> Triple(67, 82, 115) // Gemini blue-slate mic circle
-                dxLive * dxLive + dyLive * dyLive <= 15 * 15 -> Triple(210, 210, 218) // White Live icon
-                else -> Triple(10, 20, 19)
-            }
-        }
-        val hit1 = com.ringly.app.input.ShizukuGrantUserService.findGeminiMicCircle(frameWithLive)
-        assertNotNull(hit1)
-        assertTrue(kotlin.math.abs(hit1!!.first - 270) <= 2)
-        assertTrue(kotlin.math.abs(hit1.second - 738) <= 2)
-
-        // Layout 2: Dots-only overlay, blue mic circle at 0.796 (16-byte header)
-        val frameDotsOnly = makeRawFrame(400, 800, 16) { x, y ->
-            val dxMic = x - 318; val dyMic = y - 736
-            if (dxMic * dxMic + dyMic * dyMic <= 20 * 20) Triple(68, 83, 116) else Triple(10, 20, 19)
-        }
-        val hit2 = com.ringly.app.input.ShizukuGrantUserService.findGeminiMicCircle(frameDotsOnly)
-        assertNotNull(hit2)
-        assertTrue(kotlin.math.abs(hit2!!.first - 318) <= 2)
-        assertTrue(kotlin.math.abs(hit2.second - 736) <= 2)
-
-        // No Gemini overlay (Ringly dark emerald background only) -> null
-        val frameNoOverlay = makeRawFrame(400, 800, 12) { _, _ -> Triple(10, 20, 19) }
-        assertEquals(null, com.ringly.app.input.ShizukuGrantUserService.findGeminiMicCircle(frameNoOverlay))
+        assertEquals("Gemini Assistant", VoicePlatformId.GEMINI_ASSISTANT.label)
+        assertEquals(VoicePlatformId.GEMINI_ASSISTANT, VoicePlatformId.fromId("phone_assistant"))
+        assertEquals(VoicePlatformId.GEMINI_ASSISTANT, VoicePlatformId.fromId("gemini_api"))
         assertEquals(
             listOf(MicSourceId.RING, MicSourceId.EARBUDS, MicSourceId.PHONE),
             defaults.micInputOrder,
         )
         assertEquals(SpeakPolicy.EARBUDS_ONLY, defaults.outputPolicy)
-        assertEquals("gemini-4-neon", defaults.geminiModel)
-        assertTrue(RinglySettingsStore.DEFAULT_GEMINI_MODELS.containsAll(listOf(
-            "gemini-4-neon",
-            "gemini-4-carbon",
-            "gemini-4-hydrogen",
-            "gemini-4-helium",
-        )))
-        assertEquals("auto", defaults.geminiThinkingLevel)
+        assertEquals("auto", defaults.gemAccountId)
+        assertEquals("auto", defaults.gemModel)
+        assertEquals("auto", defaults.gemThinkingLevel)
+        assertEquals(30, defaults.gemIdleResetMin)
         assertEquals("auto", defaults.paseoThinkingLevel)
         assertEquals("auto", defaults.paseoAccountId)
         assertEquals("/", defaults.paseoProjectPath)
@@ -163,9 +146,6 @@ class Sr116ProtocolTest {
         assertEquals(GestureAction.TASKER_ONLY, defaults.tap2Action)
         assertEquals(GestureAction.TASKER_ONLY, defaults.tap3Action)
         assertEquals(GestureAction.TASKER_ONLY, defaults.tap4Action)
-        assertFalse(GestureAction.TAP_ACTIONS.contains(GestureAction.PASEO_PTT))
-        assertFalse(GestureAction.TAP_ACTIONS.contains(GestureAction.GEMINI_VOICE))
-        assertFalse(GestureAction.TAP_ACTIONS.contains(GestureAction.SYSTEM_ASSISTANT))
         assertTrue(defaults.autoHealthExportDaily)
         assertTrue(defaults.taskerBroadcastsEnabled)
         assertEquals(60, defaults.vitalsIntervalMin)
@@ -426,9 +406,5 @@ class Sr116ProtocolTest {
         assertEquals(listOf(76, 78, 74, 80, 77), filtered)
         assertEquals(74, filtered.min())
         assertEquals(80, filtered.max())
-
-        // Assistant rename verified in both Platforms and Settings gesture actions.
-        assertEquals("Assistant", VoicePlatformId.PHONE_ASSISTANT.label)
-        assertEquals("Assistant", GestureAction.SYSTEM_ASSISTANT.label)
     }
 }

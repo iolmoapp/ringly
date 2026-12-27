@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import type { PaseoApi, PaseoAgentHandle, PaseoWorkspace } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
-import type { PaseoAccountOption, PaseoProjectOption, RinglyConfig } from "../shared/contracts";
+import type { GemAccountCatalog, PaseoAccountOption, PaseoProjectOption, RinglyConfig } from "../shared/contracts";
+import { listGemAccountCatalog } from "./gem-accounts";
 import { createLocalDaemonPool, type LocalDaemonClient } from "./local-daemon";
 import { readDaemonConfig } from "./speech";
 import {
@@ -284,6 +285,7 @@ export async function listAvailableModels(
   models: ProviderModelEntry[];
   accounts: PaseoAccountOption[];
   projects: PaseoProjectOption[];
+  gemAccounts: GemAccountCatalog[];
 }> {
   const defaultProvider = await resolveOrchestratorProvider(paseo, config);
   const seen = new Set<string>();
@@ -368,7 +370,8 @@ export async function listAvailableModels(
   }
 
   const [accounts, projects] = await Promise.all([listPaseoAccounts(), listAvailableProjects(paseo)]);
-  return { defaultProvider, models, accounts, projects };
+  const gemAccounts: GemAccountCatalog[] = listGemAccountCatalog();
+  return { defaultProvider, models, accounts, projects, gemAccounts };
 }
 
 function matchesProviderSpec(agent: { provider?: string; model?: string | null }, spec: string): boolean {

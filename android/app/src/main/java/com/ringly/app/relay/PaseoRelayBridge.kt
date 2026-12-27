@@ -48,6 +48,7 @@ class PaseoRelayBridge(
             accounts: List<PaseoAccountOption>,
             projects: List<PaseoProjectOption>,
         )
+        fun onGemAccountsSynced(payloadJson: String)
         fun onRemoteSettingsSynced(settingsJson: String, source: String)
         fun onRingCommand(command: String)
         fun onBridgeLog(level: String, message: String)
@@ -125,6 +126,12 @@ class PaseoRelayBridge(
     fun refreshModels() {
         mainHandler.post {
             webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.listModels();", null)
+        }
+    }
+
+    fun syncGemAccounts() {
+        mainHandler.post {
+            webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.syncGemAccounts();", null)
         }
     }
 
@@ -343,6 +350,11 @@ class PaseoRelayBridge(
             }.onFailure { err ->
                 Log.w(TAG, "Failed parsing Paseo models JSON: ${err.message}")
             }
+        }
+
+        @JavascriptInterface
+        fun onGemAccountsSynced(payloadJson: String) {
+            listener.onGemAccountsSynced(payloadJson)
         }
 
         @JavascriptInterface

@@ -6,13 +6,10 @@ export const RINGLY_SETTINGS_ID = "ringly";
 export const speakPolicySchema = z.enum(["always", "earbuds", "never"]);
 export const ttsModeSchema = z.enum(["phone_neural", "paseo_server"]);
 export const voiceLanguageSchema = z.enum(["auto", "it", "en"]);
-export const voicePlatformIdSchema = z.enum(["paseo", "phone_assistant", "gemini_api"]);
+export const voicePlatformIdSchema = z.enum(["paseo", "gemini_assistant"]);
 export const micSourceIdSchema = z.enum(["ring", "earbuds", "phone"]);
 export const idleChatActionSchema = z.enum(["archive", "delete"]);
 export const gestureActionSchema = z.enum([
-  "paseo_ptt",
-  "gemini_voice",
-  "system_assistant",
   "media_play_pause",
   "media_next",
   "media_prev",
@@ -22,14 +19,13 @@ export const gestureActionSchema = z.enum([
 ]);
 
 export const syncedSettingsSchema = z.object({
-  // 3 Voice Platforms: individual enable toggles + priority order
+  // 2 Voice Platforms: individual enable toggles + priority order
   paseoEnabled: z.boolean().catch(true),
-  phoneAssistantEnabled: z.boolean().catch(true),
-  geminiApiEnabled: z.boolean().catch(true),
+  geminiAssistantEnabled: z.boolean().catch(true),
   platformPriority: z
     .array(voicePlatformIdSchema)
     .min(1)
-    .catch(["paseo", "phone_assistant", "gemini_api"]),
+    .catch(["paseo", "gemini_assistant"]),
 
   // Paseo model, account, project, idle chat timeout/action, thinking, TTS & output
   paseoModel: z.string().catch("auto"),
@@ -42,10 +38,11 @@ export const syncedSettingsSchema = z.object({
   paseoTtsMode: ttsModeSchema.catch("phone_neural"),
   voiceLanguage: voiceLanguageSchema.catch("auto"),
 
-  // Gemini API updated models (incl. Gemini 4) + thinking + output
-  geminiModel: z.string().catch("gemini-4-neon"),
-  geminiThinkingLevel: z.string().catch("auto"),
-  geminiSpeakPolicy: speakPolicySchema.catch("earbuds"),
+  // Gemini Assistant (native Gem CLI protocol): account, model, thinking level, idle reset timer
+  gemAccountId: z.string().catch("auto"),
+  gemModel: z.string().catch("auto"),
+  gemThinkingLevel: z.string().catch("auto"),
+  gemIdleResetMin: z.number().int().min(0).max(10080).catch(30),
 
   // Audio I/O priority
   micInputOrder: z
@@ -79,9 +76,8 @@ export type SyncedSettings = z.output<typeof syncedSettingsSchema>;
 
 export const DEFAULT_SYNCED_SETTINGS: Readonly<SyncedSettings> = {
   paseoEnabled: true,
-  phoneAssistantEnabled: true,
-  geminiApiEnabled: true,
-  platformPriority: ["paseo", "phone_assistant", "gemini_api"],
+  geminiAssistantEnabled: true,
+  platformPriority: ["paseo", "gemini_assistant"],
   paseoModel: "auto",
   paseoAccountId: "auto",
   paseoProjectPath: "/",
@@ -91,9 +87,10 @@ export const DEFAULT_SYNCED_SETTINGS: Readonly<SyncedSettings> = {
   paseoSpeakPolicy: "earbuds",
   paseoTtsMode: "phone_neural",
   voiceLanguage: "auto",
-  geminiModel: "gemini-4-neon",
-  geminiThinkingLevel: "auto",
-  geminiSpeakPolicy: "earbuds",
+  gemAccountId: "auto",
+  gemModel: "auto",
+  gemThinkingLevel: "auto",
+  gemIdleResetMin: 30,
   micInputOrder: ["ring", "earbuds", "phone"],
   outputPolicy: "earbuds",
   holdVoiceEnabled: true,
@@ -169,8 +166,9 @@ export const ringDeviceSchema = z.object({
   batteryUnrestricted: z.boolean().optional(),
   autostartConfigured: z.boolean().optional(),
   companionBound: z.boolean().optional(),
-  overlayPermissionGranted: z.boolean().optional(),
-  shizukuReady: z.boolean().optional(),
+  gemAccountCount: z.number().int().min(0).optional(),
+  gemActiveEmail: z.string().optional(),
+  gemLastChatId: z.string().optional(),
   measuringHr: z.boolean().optional(),
   measuringSpo2: z.boolean().optional(),
   vitalsStatusText: z.string().optional(),
@@ -410,7 +408,9 @@ export const ringCommandTypeSchema = z.enum([
   "reconnect_ring",
   "disconnect_ring",
   "export_health_connect",
-  "test_assistant",
+  "test_gemini_assistant",
+  "new_gem_chat",
+  "sync_gem_accounts",
 ]);
 
 export const ringlyCommandRpc = defineRpc({
@@ -459,6 +459,42 @@ export const paseoProjectSchema = z.object({
 
 export type PaseoProjectOption = z.output<typeof paseoProjectSchema>;
 
+export const gemModelEntrySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  description: z.string().optional(),
+  mode_category: z.string().optional(),
+});
+
+export type GemModelEntry = z.output<typeof gemModelEntrySchema>;
+
+export const gemAccountCatalogSchema = z.object({
+  id: z.string(),
+  email: z.string(),
+  authuser: z.string(),
+  isDefault: z.boolean(),
+  source: z.enum(["antigravitly", "gem", "local"]),
+  models: z.array(gemModelEntrySchema),
+});
+
+export type GemAccountCatalog = z.output<typeof gemAccountCatalogSchema>;
+
+export const gemAccountSyncBundleSchema = gemAccountCatalogSchema.extend({
+  cookie: z.string().optional(),
+  sessionState: z.record(z.string(), z.unknown()).optional(),
+});
+
+export type GemAccountSyncBundle = z.output<typeof gemAccountSyncBundleSchema>;
+
+/** Transfers connected Antigravitly / Gem accounts to the paired Ringly Android app over Paseo E2EE. */
+export const ringlyGemSyncAccountsRpc = defineRpc({
+  name: "ringly.gem.sync_accounts",
+  input: z.object({}),
+  output: z.object({
+    accounts: z.array(gemAccountSyncBundleSchema),
+  }),
+});
+
 export const ringlyProvidersListRpc = defineRpc({
   name: "ringly.providers.list",
   input: z.object({}),
@@ -475,6 +511,7 @@ export const ringlyProvidersListRpc = defineRpc({
     ),
     accounts: z.array(paseoAccountSchema).optional(),
     projects: z.array(paseoProjectSchema).optional(),
+    gemAccounts: z.array(gemAccountCatalogSchema).optional(),
   }),
 });
 

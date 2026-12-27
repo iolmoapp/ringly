@@ -24,9 +24,7 @@ enum class ShizukuGrantState {
 }
 
 /**
- * Shizuku helper for:
- * 1. One-tap READ_LOGS grant on-device (persists across reboots & in-place updates).
- * 2. Detecting and tapping Gemini's active circular mic stop button on ring-button release.
+ * Shizuku helper for one-tap READ_LOGS grant on-device (persists across reboots & in-place updates).
  */
 object ShizukuPermissionHelper {
 
@@ -159,78 +157,6 @@ object ShizukuPermissionHelper {
         }.onFailure { err ->
             mainHandler.removeCallbacks(timeoutRunnable)
             finish(false, "Failed to bind Shizuku: ${err.message ?: err.javaClass.simpleName}")
-        }
-    }
-
-    /**
-     * Locates Gemini's active circular blue mic button via Shizuku raw screencap and taps its exact
-     * center so listening stops and submits immediately without ever hitting the white Live icon.
-     */
-    fun tapGeminiMicViaShizuku(
-        fallbackX: Int,
-        fallbackY: Int,
-        onComplete: (ok: Boolean, message: String) -> Unit,
-    ) {
-        if (!isShizukuReady()) {
-            mainHandler.post { onComplete(false, "Shizuku not ready (Gemini VAD will submit on pause)") }
-            return
-        }
-        val args = Shizuku.UserServiceArgs(
-            ComponentName(BuildConfig.APPLICATION_ID, ShizukuGrantUserService::class.java.name),
-        )
-            .daemon(false)
-            .processNameSuffix("shizuku_grant")
-            .debuggable(BuildConfig.DEBUG)
-            .version(BuildConfig.VERSION_CODE)
-
-        val finished = AtomicBoolean(false)
-        lateinit var connection: ServiceConnection
-
-        fun finish(ok: Boolean, message: String) {
-            if (!finished.compareAndSet(false, true)) return
-            mainHandler.post { onComplete(ok, message) }
-        }
-
-        val timeoutRunnable = Runnable {
-            runCatching { Shizuku.unbindUserService(args, connection, true) }
-            finish(false, "Shizuku mic stop tap timed out")
-        }
-
-        connection = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-                if (binder == null || !binder.pingBinder()) {
-                    mainHandler.removeCallbacks(timeoutRunnable)
-                    runCatching { Shizuku.unbindUserService(args, this, true) }
-                    finish(false, "Shizuku binder unavailable")
-                    return
-                }
-                Thread({
-                    val raw = try {
-                        val svc = IShizukuGrantService.Stub.asInterface(binder)
-                        svc.tapGeminiMicButton(fallbackX, fallbackY) ?: "ERR: empty response"
-                    } catch (err: Throwable) {
-                        "ERR: ${err.message ?: err.javaClass.simpleName}"
-                    } finally {
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        runCatching { Shizuku.unbindUserService(args, this, true) }
-                    }
-                    when {
-                        raw.startsWith("OK") -> finish(true, raw)
-                        raw == "NO_MIC" -> finish(false, "Gemini mic already stopped")
-                        else -> finish(false, raw)
-                    }
-                }, "Ringly-ShizukuMicTap").start()
-            }
-
-            override fun onServiceDisconnected(name: ComponentName?) {}
-        }
-
-        mainHandler.postDelayed(timeoutRunnable, 5_000L)
-        runCatching {
-            Shizuku.bindUserService(args, connection)
-        }.onFailure { err ->
-            mainHandler.removeCallbacks(timeoutRunnable)
-            finish(false, "Shizuku bind failed: ${err.message ?: err.javaClass.simpleName}")
         }
     }
 }

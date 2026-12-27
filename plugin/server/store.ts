@@ -114,15 +114,43 @@ function loadState(): PersistedState {
         : typeof (rawSettings as Partial<SyncedSettings>).hrIntervalMin === "number"
           ? (rawSettings as Partial<SyncedSettings>).hrIntervalMin!
           : DEFAULT_SYNCED_SETTINGS.vitalsIntervalMin;
+    const rawObj = rawSettings as Record<string, unknown>;
+    const rawPrio = Array.isArray(rawObj.platformPriority) ? rawObj.platformPriority : null;
+    const migratedPrio = rawPrio
+      ? Array.from(
+          new Set(
+            rawPrio
+              .map((p) => {
+                const s = String(p ?? "").trim();
+                if (s === "paseo") return "paseo";
+                if (
+                  s === "gemini_assistant" ||
+                  s === "phone_assistant" ||
+                  s === "assistant_audio" ||
+                  s === "gemini_api"
+                ) {
+                  return "gemini_assistant";
+                }
+                return "";
+              })
+              .filter(Boolean),
+          ),
+        )
+      : undefined;
+    const migratedGemEnabled =
+      typeof rawObj.geminiAssistantEnabled === "boolean"
+        ? rawObj.geminiAssistantEnabled
+        : typeof rawObj.phoneAssistantEnabled === "boolean" || typeof rawObj.geminiApiEnabled === "boolean"
+          ? Boolean(rawObj.phoneAssistantEnabled || rawObj.geminiApiEnabled)
+          : DEFAULT_SYNCED_SETTINGS.geminiAssistantEnabled;
     const normalizedSettings = syncedSettingsSchema.parse({
       ...rawSettings,
+      geminiAssistantEnabled: migratedGemEnabled,
+      ...(migratedPrio && migratedPrio.length ? { platformPriority: migratedPrio } : {}),
       vitalsIntervalMin: unifiedVitalsInterval,
       hrIntervalMin: unifiedVitalsInterval,
       spo2IntervalMin: unifiedVitalsInterval,
     });
-    if (normalizedSettings.geminiModel === "gemini-helium") {
-      normalizedSettings.geminiModel = "gemini-4-helium";
-    }
     cached = {
       ...emptyState(),
       ...parsed,
@@ -218,9 +246,6 @@ export function updateSyncedSettings(
   const state = loadState();
   const current = state.syncedSettings;
   const normalizedPatch = { ...patch };
-  if (normalizedPatch.geminiModel === "gemini-helium") {
-    normalizedPatch.geminiModel = "gemini-4-helium";
-  }
   const patchedVitalsInterval =
     normalizedPatch.vitalsIntervalMin ??
     normalizedPatch.hrIntervalMin ??

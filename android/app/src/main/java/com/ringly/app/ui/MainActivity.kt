@@ -53,6 +53,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.health.connect.client.PermissionController
 import androidx.lifecycle.lifecycleScope
+import com.ringly.app.ai.GemWebClient
 import com.ringly.app.config.GestureAction
 import com.ringly.app.config.MicSourceId
 import com.ringly.app.config.RinglySettingsStore
@@ -112,11 +113,13 @@ class MainActivity : AppCompatActivity() {
     private var tvPaseoAutoArchiveVal: TextView? = null
     private var rowPaseoIdleAction: View? = null
     private var tvPaseoIdleActionVal: TextView? = null
-    private var etGeminiKey: EditText? = null
-    private var tvGeminiModelVal: TextView? = null
-    private var tvGeminiThinkingVal: TextView? = null
-    private var tvGeminiTestStatus: TextView? = null
-    private var btnAssistantOverlayPerm: Button? = null
+    private var tvGemStatus: TextView? = null
+    private var btnGemSync: Button? = null
+    private var tvGemAccountVal: TextView? = null
+    private var tvGemModelVal: TextView? = null
+    private var tvGemThinkingVal: TextView? = null
+    private var tvGemIdleResetVal: TextView? = null
+    private var btnGemOpenChat: Button? = null
     private val platformSwitches = HashMap<VoicePlatformId, Switch>()
 
     // Tab 1: Orbit
@@ -341,41 +344,6 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             toast("Battery optimization already unrestricted")
-        }
-    }
-
-    private fun openOverlayPermissionSettings() {
-        if (!Settings.canDrawOverlays(this)) {
-            runCatching {
-                startActivity(
-                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
-                        data = Uri.parse("package:$packageName")
-                    },
-                )
-                toast("Enable Display over other apps for Ringly")
-            }.onFailure {
-                openAppDetailsSettings()
-            }
-            return
-        }
-        // On Xiaomi HyperOS, background Assistant launch also needs "Display pop-up windows while running in the background"
-        // under Other permissions (miui.intent.action.APP_PERM_EDITOR).
-        val openedHyperOsPerms = runCatching {
-            startActivity(
-                Intent("miui.intent.action.APP_PERM_EDITOR").apply {
-                    setClassName(
-                        "com.miui.securitycenter",
-                        "com.miui.permcenter.permissions.PermissionsEditorActivity",
-                    )
-                    putExtra("extra_pkgname", packageName)
-                },
-            )
-            true
-        }.getOrDefault(false)
-        if (openedHyperOsPerms) {
-            toast("Enable 'Display pop-up windows while running in the background'")
-        } else {
-            toast("Overlay permission already granted — background Assistant launch enabled")
         }
     }
 
@@ -702,7 +670,6 @@ class MainActivity : AppCompatActivity() {
         lastPlatformOrderSig = sig
 
         val savedUrl = etPaseoUrl?.text?.toString()
-        val savedKey = etGeminiKey?.text?.toString()
 
         platformListContainer.removeAllViews()
         platformSwitches.clear()
@@ -718,11 +685,13 @@ class MainActivity : AppCompatActivity() {
         tvPaseoAutoArchiveVal = null
         rowPaseoIdleAction = null
         tvPaseoIdleActionVal = null
-        etGeminiKey = null
-        tvGeminiModelVal = null
-        tvGeminiThinkingVal = null
-        tvGeminiTestStatus = null
-        btnAssistantOverlayPerm = null
+        tvGemStatus = null
+        btnGemSync = null
+        tvGemAccountVal = null
+        tvGemModelVal = null
+        tvGemThinkingVal = null
+        tvGemIdleResetVal = null
+        btnGemOpenChat = null
 
         normalized.forEachIndexed { idx, plat ->
             val card = makeCard(topMarginDp = 10)
@@ -776,8 +745,7 @@ class MainActivity : AppCompatActivity() {
                     val cur = latestState.settings
                     val updated = when (plat) {
                         VoicePlatformId.PASEO -> cur.copy(paseoEnabled = checked)
-                        VoicePlatformId.PHONE_ASSISTANT -> cur.copy(phoneAssistantEnabled = checked)
-                        VoicePlatformId.GEMINI_API -> cur.copy(geminiApiEnabled = checked)
+                        VoicePlatformId.GEMINI_ASSISTANT -> cur.copy(geminiAssistantEnabled = checked)
                     }
                     RingForegroundService.instance?.updateSettings(updated)
                 }
@@ -897,96 +865,90 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
 
-                VoicePlatformId.PHONE_ASSISTANT -> {
-                    card.addView(
-                        TextView(this).apply {
-                            text = "Opens Gemini's live voice overlay on hold via Activity.showAssist(), and detects & taps the blue mic button via Shizuku when you release to stop and send (never hits Live). Audio input uses Android's active earbuds or phone mic."
-                            textSize = 12f
-                            setTextColor(COLOR_MUTED)
-                            setPadding(0, dp(8), 0, dp(10))
-                        },
-                    )
-                    val asstBtns = LinearLayout(this).apply {
+                VoicePlatformId.GEMINI_ASSISTANT -> {
+                    val statusTv = TextView(this).apply {
+                        text = "Sync accounts from Paseo or paste Cookie / cURL"
+                        textSize = 12.5f
+                        setTextColor(COLOR_GREY_OFF)
+                        setPadding(0, dp(8), 0, dp(8))
+                    }
+                    tvGemStatus = statusTv
+                    card.addView(statusTv)
+
+                    val authBtns = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                     }
-                    val overlayBtn = makeGradientButton("Overlay Perm", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
-                        openOverlayPermissionSettings()
+                    val syncBtn = makeGradientButton("Sync Accounts", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+                        RingForegroundService.instance?.syncGemAccountsFromPaseo()
                     }
-                    btnAssistantOverlayPerm = overlayBtn
-                    asstBtns.addView(overlayBtn, weightLp(1f, right = 6))
-                    asstBtns.addView(
-                        makeSecondaryButton("Test Assistant") {
-                            val summary = RingForegroundService.instance?.launchSystemGeminiAssistant(callerActivity = this)
-                                ?: "Service not ready"
-                            toast(summary)
+                    btnGemSync = syncBtn
+                    authBtns.addView(syncBtn, weightLp(1.1f, right = 6))
+                    authBtns.addView(
+                        makeSecondaryButton("Paste Cookie") {
+                            showGemCookieImportDialog()
                         },
                         weightLp(1f),
                     )
-                    card.addView(asstBtns)
-                }
+                    card.addView(authBtns)
 
-                VoicePlatformId.GEMINI_API -> {
-                    val keyEt = makeEditText("Gemini API key (stored encrypted locally)", password = true).apply {
-                        if (!savedKey.isNullOrBlank()) setText(savedKey)
+                    val (gaRow, gaVal) = makePickerRow("Gemini Account", "Auto") {
+                        showGemAccountPicker()
                     }
-                    etGeminiKey = keyEt
-                    card.addView(keyEt, marginLp(top = 10))
+                    val (gmRow, gmVal) = makePickerRow("Gemini Model", "Auto") {
+                        showGemModelPicker()
+                    }
+                    val (gtRow, gtVal) = makePickerRow("Gemini Thinking Level", "Auto") {
+                        showGemThinkingPicker()
+                    }
+                    val (giRow, giVal) = makePickerRow("Idle Chat Reset", formatAutoArchive(30)) {
+                        showGemIdleResetPicker()
+                    }
+                    tvGemAccountVal = gaVal
+                    tvGemModelVal = gmVal
+                    tvGemThinkingVal = gtVal
+                    tvGemIdleResetVal = giVal
 
-                    val gemBtns = LinearLayout(this).apply {
+                    card.addView(gaRow, marginLp(top = 10))
+                    card.addView(gmRow, marginLp(top = 8))
+                    card.addView(gtRow, marginLp(top = 8))
+                    card.addView(giRow, marginLp(top = 8))
+
+                    val actionBtns = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             topMargin = dp(10)
                         }
                     }
-                    gemBtns.addView(
-                        makeGradientButton("Save Key", COLOR_TEAL, COLOR_CYAN, COLOR_DARK_INK) {
-                            val key = etGeminiKey?.text?.toString()?.trim().orEmpty()
-                            RingForegroundService.instance?.updateSettings(
-                                latestState.settings.copy(geminiApiKey = key),
-                                syncToPaseo = false,
-                            )
-                            toast(if (key.isNotEmpty()) "API key saved in Android Keystore" else "API key cleared")
+                    actionBtns.addView(
+                        makeSecondaryButton("Test Session") {
+                            RingForegroundService.instance?.testGeminiAssistant()
                         },
                         weightLp(1f, right = 6),
                     )
-                    gemBtns.addView(
-                        makeSecondaryButton("Test & Sync") {
-                            val key = etGeminiKey?.text?.toString()?.trim().orEmpty()
-                            if (key != latestState.settings.geminiApiKey) {
-                                RingForegroundService.instance?.updateSettings(
-                                    latestState.settings.copy(geminiApiKey = key),
-                                    syncToPaseo = false,
-                                )
-                            }
-                            RingForegroundService.instance?.testGeminiConnection()
+                    actionBtns.addView(
+                        makeSecondaryButton("New Chat") {
+                            RingForegroundService.instance?.resetGeminiAssistantChat()
+                            toast("Next prompt starts a clean Gemini chat")
                         },
-                        weightLp(1f, left = 6),
+                        weightLp(1f, right = 6),
                     )
-                    card.addView(gemBtns)
+                    val openBtn = makeSecondaryButton("Open Chat") {
+                        val convId = latestState.gemActiveConversationId
+                        val url = GemWebClient.chatUrl(convId, latestState.gemActiveAuthuser)
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }.onFailure {
+                            toast("Could not open Gemini chat URL")
+                        }
+                    }
+                    btnGemOpenChat = openBtn
+                    actionBtns.addView(openBtn, weightLp(1f))
+                    card.addView(actionBtns)
 
-                    val testTv = TextView(this).apply {
-                        text = ""
-                        textSize = 12f
-                        setTextColor(COLOR_MUTED)
-                        setPadding(0, dp(6), 0, dp(4))
-                    }
-                    tvGeminiTestStatus = testTv
-                    card.addView(testTv)
-
-                    val (gmRow, gmVal) = makePickerRow("Gemini API Model", "gemini-4-neon") {
-                        showGeminiModelPicker()
-                    }
-                    val (gtRow, gtVal) = makePickerRow("Gemini Thinking Level", "Auto") {
-                        showGeminiThinkingPicker()
-                    }
-                    tvGeminiModelVal = gmVal
-                    tvGeminiThinkingVal = gtVal
-                    card.addView(gmRow, marginLp(top = 4))
-                    card.addView(gtRow, marginLp(top = 8))
                     card.addView(
                         TextView(this).apply {
-                            text = "Voice Synthesis: Phone Neural TTS (IT / EN, Google Speech Services)"
+                            text = "Voice I/O: Ringly Mic Priority + Phone Neural STT & TTS (IT / EN). Chats stay in your Gemini app history."
                             textSize = 11.5f
                             setTextColor(COLOR_MUTED)
                             setPadding(dp(2), dp(8), dp(2), 0)
@@ -1898,14 +1860,7 @@ class MainActivity : AppCompatActivity() {
             rebuildPlatformCards(st.settings.platformPriority)
 
             platformSwitches[VoicePlatformId.PASEO]?.isChecked = st.settings.paseoEnabled
-            platformSwitches[VoicePlatformId.PHONE_ASSISTANT]?.isChecked = st.settings.phoneAssistantEnabled
-            platformSwitches[VoicePlatformId.GEMINI_API]?.isChecked = st.settings.geminiApiEnabled
-
-            btnAssistantOverlayPerm?.let { btn ->
-                val overlayOk = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(st.overlayPermissionGranted)
-                btn.text = if (overlayOk) "Overlay OK" else "Overlay Perm"
-                styleConnectButton(btn, connected = overlayOk)
-            }
+            platformSwitches[VoicePlatformId.GEMINI_ASSISTANT]?.isChecked = st.settings.geminiAssistantEnabled
 
             tvPaseoStatus?.apply {
                 text = when (st.relayState) {
@@ -1975,18 +1930,45 @@ class MainActivity : AppCompatActivity() {
             tvPaseoIdleActionVal?.text =
                 if (st.settings.paseoAutoArchiveAction == "delete") "Delete chat permanently" else "Archive chat"
 
-            etGeminiKey?.let { et ->
-                if (!et.hasFocus() && et.text.toString() != st.settings.geminiApiKey) {
-                    et.setText(st.settings.geminiApiKey)
+            val gemAccounts = st.gemAccounts
+            val hasGemAcc = gemAccounts.isNotEmpty()
+            val defGemAcc = gemAccounts.firstOrNull { it.isDefault } ?: gemAccounts.firstOrNull()
+            val selGemAcc = if (st.settings.gemAccountId == "auto") {
+                defGemAcc
+            } else {
+                gemAccounts.firstOrNull {
+                    it.id == st.settings.gemAccountId || it.email.equals(st.settings.gemAccountId, ignoreCase = true)
+                } ?: defGemAcc
+            }
+            tvGemStatus?.apply {
+                text = st.gemStatusText.ifBlank {
+                    if (hasGemAcc) {
+                        "Ready · ${gemAccounts.size} account(s) synced (${selGemAcc?.email.orEmpty()})"
+                    } else {
+                        "No account synced — connect Paseo or tap Paste Cookie"
+                    }
                 }
+                setTextColor(if (hasGemAcc) COLOR_EMERALD else COLOR_GREY_OFF)
             }
-            tvGeminiModelVal?.text = st.settings.geminiModel
-            tvGeminiThinkingVal?.text = RinglySettingsStore.GEMINI_THINKING_OPTIONS
-                .firstOrNull { it.id == st.settings.geminiThinkingLevel }?.label
-                ?: st.settings.geminiThinkingLevel
-            tvGeminiTestStatus?.text = st.geminiTestStatus.ifBlank {
-                if (st.settings.geminiApiKey.isNotBlank()) "API key saved in Android Keystore" else "No API key saved yet"
+            btnGemSync?.let { btn ->
+                btn.text = if (hasGemAcc) "Accounts (${gemAccounts.size})" else "Sync Accounts"
+                styleConnectButton(btn, connected = hasGemAcc)
             }
+            tvGemAccountVal?.text = when {
+                st.settings.gemAccountId == "auto" && defGemAcc != null -> "Auto (${defGemAcc.email})"
+                selGemAcc != null -> selGemAcc.email
+                else -> "Auto (not signed in)"
+            }
+            val selGemModel = st.gemModels.firstOrNull {
+                it.id.equals(st.settings.gemModel, ignoreCase = true) ||
+                    it.title.equals(st.settings.gemModel, ignoreCase = true)
+            }
+            tvGemModelVal?.text = selGemModel?.title ?: st.settings.gemModel.replaceFirstChar { it.uppercase() }
+            tvGemThinkingVal?.text = RinglySettingsStore.GEM_THINKING_OPTIONS
+                .firstOrNull { it.id == st.settings.gemThinkingLevel }?.label
+                ?: st.settings.gemThinkingLevel.replaceFirstChar { it.uppercase() }
+            tvGemIdleResetVal?.text = formatAutoArchive(st.settings.gemIdleResetMin)
+            btnGemOpenChat?.alpha = if (st.gemActiveConversationId.isNotBlank()) 1f else 0.55f
 
             // Tab 1: Orbit
             saturnRingView.connected = st.ringConnected
@@ -2548,23 +2530,104 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showGeminiModelPicker() {
-        val items = latestState.geminiModels
-        showSearchableModelDialog(
-            title = "Gemini API Model (${items.size})",
-            items = items.map { Triple(it, it, "gemini") },
-            selectedId = latestState.settings.geminiModel,
-            providers = emptyList(),
-        ) { chosen ->
-            RingForegroundService.instance?.updateSettings(latestState.settings.copy(geminiModel = chosen))
+    private fun showGemCookieImportDialog() {
+        val input = makeEditText("Paste Cookie header or Copy as cURL from gemini.google.com", password = false).apply {
+            minLines = 3
+            maxLines = 6
+            isSingleLine = false
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(4))
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = "Cookies are stored encrypted locally in Android Keystore (AES256-GCM) and auto-rotate."
+                    textSize = 12f
+                    setTextColor(COLOR_MUTED)
+                    setPadding(0, 0, 0, dp(10))
+                },
+            )
+            addView(input)
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Import Gemini Cookie / cURL")
+            .setView(box)
+            .setNeutralButton("Paste Clipboard") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+                if (clip.isNotEmpty()) {
+                    RingForegroundService.instance?.importLocalGemCookie(clip)
+                    toast("Verifying pasted cookie…")
+                } else {
+                    toast("Clipboard is empty")
+                }
+            }
+            .setPositiveButton("Save & Verify") { _, _ ->
+                val raw = input.text?.toString()?.trim().orEmpty()
+                if (raw.isNotEmpty()) {
+                    RingForegroundService.instance?.importLocalGemCookie(raw)
+                } else {
+                    toast("Paste a Cookie header or cURL first")
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showGemAccountPicker() {
+        val accounts = latestState.gemAccounts
+        val def = accounts.firstOrNull { it.isDefault } ?: accounts.firstOrNull()
+        val ids = ArrayList<String>().apply { add("auto") }
+        val labels = ArrayList<String>().apply {
+            add(if (def != null) "Auto (${def.email})" else "Auto (Default)")
+        }
+        accounts.forEach { acc ->
+            ids.add(acc.id)
+            labels.add(acc.email)
+        }
+        showDarkPicker("Gemini Account") {
+            setItems(labels.toTypedArray()) { _, which ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(gemAccountId = ids[which]))
+            }
         }
     }
 
-    private fun showGeminiThinkingPicker() {
-        val opts = RinglySettingsStore.GEMINI_THINKING_OPTIONS
+    private fun showGemModelPicker() {
+        val items = latestState.gemModels
+        showSearchableModelDialog(
+            title = "Gemini Model (${items.size})",
+            items = items.map { m ->
+                val lbl = if (m.description.isNotBlank() && !m.description.equals(m.title, ignoreCase = true)) {
+                    "${m.title} · ${m.description}"
+                } else {
+                    m.title
+                }
+                Triple(m.id, lbl, "gemini")
+            },
+            selectedId = latestState.settings.gemModel,
+            providers = emptyList(),
+        ) { chosen ->
+            RingForegroundService.instance?.updateSettings(latestState.settings.copy(gemModel = chosen))
+        }
+    }
+
+    private fun showGemThinkingPicker() {
+        val opts = RinglySettingsStore.GEM_THINKING_OPTIONS
         showDarkPicker("Gemini Thinking Level") {
             setItems(opts.map { it.label }.toTypedArray()) { _, which ->
-                RingForegroundService.instance?.updateSettings(latestState.settings.copy(geminiThinkingLevel = opts[which].id))
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(gemThinkingLevel = opts[which].id))
+            }
+        }
+    }
+
+    private fun showGemIdleResetPicker() {
+        val opts = RinglySettingsStore.AUTO_ARCHIVE_OPTIONS_MIN
+        val labels = opts.map {
+            if (it <= 0) "Never (keep same chat)" else formatAutoArchive(it)
+        }.toTypedArray()
+        showDarkPicker("Idle Chat Reset Timeout") {
+            setItems(labels) { _, which ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(gemIdleResetMin = opts[which]))
             }
         }
     }

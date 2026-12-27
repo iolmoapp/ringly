@@ -10,6 +10,7 @@ declare global {
       onPttCompleted(payloadJson: string): void;
       onHealthSynced(payloadJson: string): void;
       onPaseoModels(payloadJson: string): void;
+      onGemAccountsSynced(payloadJson: string): void;
       onRemoteSettingsSynced(payloadJson: string, source: string): void;
       onRingCommand(command: string): void;
       onLog(level: string, message: string): void;
@@ -218,6 +219,7 @@ const bridgeApi = {
       if (state.status === "connected") {
         attachEvents(c);
         void this.listModels();
+        void this.syncGemAccounts();
       }
     });
 
@@ -227,6 +229,7 @@ const bridgeApi = {
       emitState("connected", parsed.label);
       attachEvents(c);
       void this.listModels();
+      void this.syncGemAccounts();
       emitLog("info", `Connected (${parsed.label})`);
       return true;
     } catch (err) {
@@ -316,6 +319,16 @@ const bridgeApi = {
       window.AndroidBridge?.onPaseoModels(JSON.stringify(res));
     } catch (err) {
       emitLog("warn", `listModels failed: ${String(err)}`);
+    }
+  },
+
+  async syncGemAccounts() {
+    if (!client) return;
+    try {
+      const res = await client.invokePluginRpc("ringly", "ringly.gem.sync_accounts", {});
+      window.AndroidBridge?.onGemAccountsSynced(JSON.stringify(res));
+    } catch (err) {
+      emitLog("warn", `syncGemAccounts failed: ${String(err)}`);
     }
   },
 

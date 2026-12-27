@@ -7,6 +7,7 @@ import {
   pttTurnRpc,
   ringlyCommandRpc,
   ringlyEventsSub,
+  ringlyGemSyncAccountsRpc,
   ringlyHealthSummaryRpc,
   ringlyHealthSyncRpc,
   ringlyProvidersListRpc,
@@ -26,6 +27,7 @@ import {
   listAvailableModels,
   resolveOrchestratorProvider,
 } from "./server/orchestrator";
+import { exportGemAccountsForPairedPhone } from "./server/gem-accounts";
 import { getCachedTurn, handlePttTurn, startAsyncPttTurn } from "./server/ptt";
 import {
   checkSpeechStatus,
@@ -208,6 +210,10 @@ export default function contribute(server: PluginServerContext) {
     cachedPaseo = paseo;
     const config = await readConfig();
     return listAvailableModels(paseo, config);
+  });
+
+  server.handle(ringlyGemSyncAccountsRpc, async () => {
+    return { accounts: exportGemAccountsForPairedPhone() };
   });
 
   server.handle(ringlySynthesizeRpc, async ({ text, speed }) => {

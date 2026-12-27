@@ -49,14 +49,6 @@ class AudioController(private val context: Context) {
     private var pendingSpeech: Pair<String, String>? = null
     private var onTtsComplete: (() -> Unit)? = null
 
-    /** Stops active playback and clears any stale Ringly BT SCO lock before handing off to Android's Assistant. */
-    fun prepareSystemMicPreference(preferEarbuds: Boolean) {
-        stopPlayback()
-        if (!preferEarbuds) {
-            clearBluetoothScoMic()
-        }
-    }
-
     init {
         initTextToSpeech()
     }

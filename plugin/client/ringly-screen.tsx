@@ -18,7 +18,7 @@ import {
 
 type TabId = "platforms" | "orbit" | "settings";
 type HealthMetricId = "vitals" | "steps" | "sleep";
-type VoicePlatformId = "paseo" | "phone_assistant" | "gemini_api";
+type VoicePlatformId = "paseo" | "gemini_assistant";
 type MicSourceId = "ring" | "earbuds" | "phone";
 type GestureSlotId = "holdStartAction" | "holdEndAction" | "tap1Action" | "tap2Action" | "tap3Action" | "tap4Action";
 
@@ -33,8 +33,10 @@ type PickerModalState =
   | { kind: "paseoAutoArchiveAction" }
   | { kind: "paseoThinking" }
   | { kind: "ttsMode" }
-  | { kind: "geminiModel" }
-  | { kind: "geminiThinking" }
+  | { kind: "gemAccount" }
+  | { kind: "gemModel" }
+  | { kind: "gemThinking" }
+  | { kind: "gemIdleReset" }
   | { kind: "gesture"; slot: GestureSlotId; title: string }
   | { kind: "interval"; metric: HealthMetricId; title: string };
 
@@ -70,10 +72,7 @@ const C_GREY_SOFT = "rgba(125, 138, 144, 0.15)";
 const C_GREY_STROKE = "rgba(125, 138, 144, 0.44)";
 const C_DANGER_SOFT = "rgba(248, 113, 113, 0.16)";
 
-const GESTURE_OPTIONS: Array<{ id: SyncedSettings["tap1Action"]; label: string }> = [
-  { id: "paseo_ptt", label: "Voice Assistant (Priority Order)" },
-  { id: "gemini_voice", label: "Direct Gemini API" },
-  { id: "system_assistant", label: "Assistant" },
+const TAP_GESTURE_OPTIONS: Array<{ id: SyncedSettings["tap1Action"]; label: string }> = [
   { id: "media_play_pause", label: "Media Play / Pause" },
   { id: "media_next", label: "Media Next Track" },
   { id: "media_prev", label: "Media Previous Track" },
@@ -81,10 +80,6 @@ const GESTURE_OPTIONS: Array<{ id: SyncedSettings["tap1Action"]; label: string }
   { id: "tasker_only", label: "Tasker Intent Only" },
   { id: "none", label: "Disabled" },
 ];
-
-const TAP_GESTURE_OPTIONS = GESTURE_OPTIONS.filter(
-  (g) => g.id !== "paseo_ptt" && g.id !== "gemini_voice" && g.id !== "system_assistant",
-);
 
 const OUTPUT_OPTIONS: Array<{ id: SyncedSettings["outputPolicy"]; label: string }> = [
   { id: "earbuds", label: "Earbuds Only" },
@@ -103,29 +98,20 @@ const LANG_OPTIONS: Array<{ id: SyncedSettings["voiceLanguage"]; label: string }
   { id: "en", label: "English" },
 ];
 
-const GEMINI_MODELS = [
-  { id: "gemini-4-neon", label: "gemini-4-neon" },
-  { id: "gemini-4-carbon", label: "gemini-4-carbon" },
-  { id: "gemini-4-hydrogen", label: "gemini-4-hydrogen" },
-  { id: "gemini-4-helium", label: "gemini-4-helium" },
-  { id: "gemini-3.8-flash", label: "gemini-3.8-flash" },
-  { id: "gemini-3.6-flash", label: "gemini-3.6-flash" },
-  { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite" },
-  { id: "gemini-3.1-pro-preview", label: "gemini-3.1-pro-preview" },
-  { id: "gemini-3.1-flash-lite", label: "gemini-3.1-flash-lite" },
-  { id: "gemini-3-flash-preview", label: "gemini-3-flash-preview" },
-  { id: "gemini-flash-latest", label: "gemini-flash-latest" },
-  { id: "gemini-2.5-flash", label: "gemini-2.5-flash" },
-  { id: "gemini-2.5-flash-lite", label: "gemini-2.5-flash-lite" },
+const DEFAULT_GEM_MODELS = [
+  { id: "auto", title: "Auto", description: "Automatic Gemini Web model" },
+  { id: "fast", title: "Fast", description: "Fast everyday responses" },
+  { id: "thinking", title: "Thinking", description: "Reasoning & complex queries" },
+  { id: "pro", title: "Pro", description: "Advanced Pro model" },
+  { id: "ultra", title: "Ultra", description: "Highest capability Ultra model" },
 ];
 
-const GEMINI_THINKING_OPTIONS = [
-  { id: "auto", label: "Auto" },
-  { id: "minimal", label: "Off / Minimal" },
-  { id: "low", label: "Low" },
+const GEM_THINKING_OPTIONS = [
+  { id: "auto", label: "Auto (Default)" },
+  { id: "low", label: "Low (Standard)" },
   { id: "medium", label: "Medium" },
-  { id: "high", label: "High" },
-  { id: "xhigh", label: "Extra High" },
+  { id: "high", label: "High (Extended)" },
+  { id: "deep", label: "Deep Think" },
 ];
 
 const DEFAULT_THINKING_OPTIONS = [
@@ -155,8 +141,7 @@ function formatAutoArchive(mins: number): string {
 
 const PLATFORM_META: Record<VoicePlatformId, { label: string; subtitle: string }> = {
   paseo: { label: "Paseo Relay", subtitle: "Mac agents + native tools via E2EE" },
-  phone_assistant: { label: "Assistant", subtitle: "Live Gemini voice overlay (Activity.showAssist)" },
-  gemini_api: { label: "Gemini API", subtitle: "Direct multimodal API + Phone Neural TTS" },
+  gemini_assistant: { label: "Gemini Assistant", subtitle: "Native Gem CLI protocol + Phone Neural STT & TTS" },
 };
 
 const MIC_META: Record<MicSourceId, { label: string; detail: string }> = {
@@ -593,7 +578,9 @@ export function createRinglyScreen(
           | "reconnect_ring"
           | "disconnect_ring"
           | "export_health_connect"
-          | "test_assistant",
+          | "test_gemini_assistant"
+          | "new_gem_chat"
+          | "sync_gem_accounts",
       ) => {
         await sendCommandRpc({ command });
         return command;
@@ -620,7 +607,9 @@ export function createRinglyScreen(
           reconnect_ring: "Connecting to SR116…",
           disconnect_ring: "Disconnected ring",
           export_health_connect: "Exporting vitals to Health Connect…",
-          test_assistant: "Launching Assistant on phone…",
+          test_gemini_assistant: "Verifying Gemini Assistant session on phone…",
+          new_gem_chat: "Reset Gemini Assistant chat — next prompt starts fresh",
+          sync_gem_accounts: "Syncing Gemini accounts to Ringly Android…",
         };
         showToast(labels[cmd] ?? "Sent to Ringly Android");
       },
@@ -638,7 +627,6 @@ export function createRinglyScreen(
     const isBatteryUnrestricted = Boolean(device?.batteryUnrestricted);
     const isAutostartConfigured = Boolean(device?.autostartConfigured);
     const isCompanionBound = Boolean(device?.companionBound);
-    const isOverlayGranted = Boolean(device?.overlayPermissionGranted);
     const isFinding = findingLocal ?? Boolean(device?.findingRing);
 
     const measuringVitals = Boolean(device?.measuringHr || device?.measuringSpo2) || optimisticMeasuring.vitals;
@@ -649,6 +637,7 @@ export function createRinglyScreen(
 
     const allModels = providersQuery.data?.models ?? [];
     const allAccounts = providersQuery.data?.accounts ?? [];
+    const gemAccounts = providersQuery.data?.gemAccounts ?? [];
     const allProjects = useMemo(() => {
       const list = providersQuery.data?.projects ?? [];
       return list.length ? list : [{ id: "root", name: "/", path: "/" }];
@@ -666,8 +655,7 @@ export function createRinglyScreen(
       () =>
         normalizePriority<VoicePlatformId>(synced.platformPriority as VoicePlatformId[], [
           "paseo",
-          "phone_assistant",
-          "gemini_api",
+          "gemini_assistant",
         ]),
       [synced.platformPriority],
     );
@@ -698,11 +686,50 @@ export function createRinglyScreen(
       });
     }, [allModels, providerFilter, modelSearch]);
 
-    const filteredGeminiModels = useMemo(() => {
+    const defaultGemAccountObj = useMemo(
+      () => gemAccounts.find((a) => a.isDefault) ?? gemAccounts[0],
+      [gemAccounts],
+    );
+    const selectedGemAccountObj = useMemo(
+      () =>
+        synced.gemAccountId === "auto"
+          ? defaultGemAccountObj
+          : gemAccounts.find(
+              (a) => a.id === synced.gemAccountId || a.email.toLowerCase() === synced.gemAccountId.toLowerCase(),
+            ) ?? defaultGemAccountObj,
+      [gemAccounts, defaultGemAccountObj, synced.gemAccountId],
+    );
+
+    const allGemModels = useMemo(() => {
+      const live = selectedGemAccountObj?.models ?? [];
+      const out: Array<{ id: string; title: string; description: string }> = [
+        { id: "auto", title: "Auto", description: "Automatic Gemini Web model" },
+      ];
+      const seenTitles = new Set<string>(["auto"]);
+      for (const m of live) {
+        const t = m.title.trim();
+        if (!t || seenTitles.has(t.toLowerCase())) continue;
+        seenTitles.add(t.toLowerCase());
+        out.push({ id: m.id, title: t, description: m.description ?? t });
+      }
+      for (const def of DEFAULT_GEM_MODELS) {
+        if (seenTitles.has(def.title.toLowerCase())) continue;
+        seenTitles.add(def.title.toLowerCase());
+        out.push(def);
+      }
+      return out;
+    }, [selectedGemAccountObj]);
+
+    const filteredGemModels = useMemo(() => {
       const q = modelSearch.trim().toLowerCase();
-      if (!q) return GEMINI_MODELS;
-      return GEMINI_MODELS.filter((m) => m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q));
-    }, [modelSearch]);
+      if (!q) return allGemModels;
+      return allGemModels.filter(
+        (m) =>
+          m.title.toLowerCase().includes(q) ||
+          m.id.toLowerCase().includes(q) ||
+          m.description.toLowerCase().includes(q),
+      );
+    }, [allGemModels, modelSearch]);
 
     const selectedModelEntry = useMemo(
       () => allModels.find((m) => m.id === synced.paseoModel) ?? allModels[0],
@@ -764,8 +791,24 @@ export function createRinglyScreen(
       IDLE_ACTION_OPTIONS.find((o) => o.id === synced.paseoAutoArchiveAction)?.label ?? "Archive chat";
     const paseoThinkingLabel =
       thinkingOptions.find((t) => t.id === synced.paseoThinkingLevel)?.label ?? synced.paseoThinkingLevel;
-    const geminiThinkingLabel =
-      GEMINI_THINKING_OPTIONS.find((t) => t.id === synced.geminiThinkingLevel)?.label ?? synced.geminiThinkingLevel;
+    const gemAccountLabel =
+      synced.gemAccountId === "auto" && defaultGemAccountObj
+        ? `Auto (${defaultGemAccountObj.email})`
+        : selectedGemAccountObj
+          ? selectedGemAccountObj.email
+          : "Auto (not signed in)";
+    const gemModelObj = allGemModels.find(
+      (m) =>
+        m.id.toLowerCase() === synced.gemModel.toLowerCase() ||
+        m.title.toLowerCase() === synced.gemModel.toLowerCase(),
+    );
+    const gemModelLabel = gemModelObj?.title ?? synced.gemModel;
+    const gemThinkingLabel =
+      GEM_THINKING_OPTIONS.find((t) => t.id === synced.gemThinkingLevel)?.label ?? synced.gemThinkingLevel;
+    const gemIdleResetLabel =
+      synced.gemIdleResetMin <= 0 ? "Never (keep same chat)" : formatAutoArchive(synced.gemIdleResetMin);
+    const gemAccountCount = Math.max(gemAccounts.length, device?.gemAccountCount ?? 0);
+    const hasGemAccounts = gemAccountCount > 0;
 
     const dayHrSummary = useMemo(() => {
       const pts: VitalPoint[] = (health?.recentHeartRate ?? []).map((p) => ({
@@ -779,7 +822,7 @@ export function createRinglyScreen(
     }, [health?.recentHeartRate]);
 
     const gestureLabel = (id: SyncedSettings["tap1Action"]) =>
-      GESTURE_OPTIONS.find((g) => g.id === id)?.label ?? id;
+      TAP_GESTURE_OPTIONS.find((g) => g.id === id)?.label ?? id;
 
     // --- Health Detail Overlay (1-to-1 with MainActivity.showHealthDetailDialog) ---
     const renderHealthDetailOverlay = () => {
@@ -1385,7 +1428,7 @@ export function createRinglyScreen(
           id: o.id,
           label: o.label,
           active: synced.outputPolicy === o.id,
-          onSelect: () => patchSettings({ outputPolicy: o.id, paseoSpeakPolicy: o.id, geminiSpeakPolicy: o.id }),
+          onSelect: () => patchSettings({ outputPolicy: o.id, paseoSpeakPolicy: o.id }),
         }));
       } else if (picker.kind === "ttsMode") {
         title = "Voice Synthesis Engine";
@@ -1451,21 +1494,50 @@ export function createRinglyScreen(
           active: synced.paseoThinkingLevel === o.id,
           onSelect: () => patchSettings({ paseoThinkingLevel: o.id }),
         }));
-      } else if (picker.kind === "geminiModel") {
-        title = `Gemini API Model (${GEMINI_MODELS.length})`;
-        items = filteredGeminiModels.map((m) => ({
+      } else if (picker.kind === "gemAccount") {
+        title = "Gemini Account";
+        items = [
+          {
+            id: "auto",
+            label: defaultGemAccountObj ? `Auto (${defaultGemAccountObj.email})` : "Auto (Default)",
+            active: synced.gemAccountId === "auto",
+            onSelect: () => patchSettings({ gemAccountId: "auto" }),
+          },
+          ...gemAccounts.map((acc) => ({
+            id: acc.id,
+            label: acc.email,
+            active: synced.gemAccountId === acc.id,
+            onSelect: () => patchSettings({ gemAccountId: acc.id }),
+          })),
+        ];
+      } else if (picker.kind === "gemModel") {
+        title = `Gemini Model (${allGemModels.length})`;
+        items = filteredGemModels.map((m) => ({
           id: m.id,
-          label: m.label,
-          active: synced.geminiModel === m.id,
-          onSelect: () => patchSettings({ geminiModel: m.id }),
+          label:
+            m.description && m.description.toLowerCase() !== m.title.toLowerCase()
+              ? `${m.title} · ${m.description}`
+              : m.title,
+          active:
+            synced.gemModel.toLowerCase() === m.id.toLowerCase() ||
+            synced.gemModel.toLowerCase() === m.title.toLowerCase(),
+          onSelect: () => patchSettings({ gemModel: m.id }),
         }));
-      } else if (picker.kind === "geminiThinking") {
+      } else if (picker.kind === "gemThinking") {
         title = "Gemini Thinking Level";
-        items = GEMINI_THINKING_OPTIONS.map((o) => ({
+        items = GEM_THINKING_OPTIONS.map((o) => ({
           id: o.id,
           label: o.label,
-          active: synced.geminiThinkingLevel === o.id,
-          onSelect: () => patchSettings({ geminiThinkingLevel: o.id }),
+          active: synced.gemThinkingLevel === o.id,
+          onSelect: () => patchSettings({ gemThinkingLevel: o.id }),
+        }));
+      } else if (picker.kind === "gemIdleReset") {
+        title = "Idle Chat Reset Timeout";
+        items = AUTO_ARCHIVE_OPTIONS.map((mins) => ({
+          id: String(mins),
+          label: mins <= 0 ? "Never (keep same chat)" : formatAutoArchive(mins),
+          active: synced.gemIdleResetMin === mins,
+          onSelect: () => patchSettings({ gemIdleResetMin: mins }),
         }));
       } else if (picker.kind === "gesture") {
         title = picker.title;
@@ -1544,7 +1616,7 @@ export function createRinglyScreen(
               </Pressable>
             </View>
 
-            {(picker.kind === "paseoModel" || picker.kind === "geminiModel") && (
+            {(picker.kind === "paseoModel" || picker.kind === "gemModel") && (
               <TextInput
                 value={modelSearch}
                 onChangeText={setModelSearch}
@@ -1832,12 +1904,7 @@ export function createRinglyScreen(
 
                 {platformOrder.map((plat, idx) => {
                   const meta = PLATFORM_META[plat];
-                  const enabled =
-                    plat === "paseo"
-                      ? synced.paseoEnabled
-                      : plat === "phone_assistant"
-                        ? synced.phoneAssistantEnabled
-                        : synced.geminiApiEnabled;
+                  const enabled = plat === "paseo" ? synced.paseoEnabled : synced.geminiAssistantEnabled;
                   return (
                     <View key={plat} style={cardStyle}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1877,8 +1944,7 @@ export function createRinglyScreen(
                           thumbColor={enabled ? C_EMERALD : C_GREY_OFF}
                           onValueChange={(v) => {
                             if (plat === "paseo") patchSettings({ paseoEnabled: v });
-                            else if (plat === "phone_assistant") patchSettings({ phoneAssistantEnabled: v });
-                            else patchSettings({ geminiApiEnabled: v });
+                            else patchSettings({ geminiAssistantEnabled: v });
                           }}
                         />
                       </View>
@@ -1980,46 +2046,44 @@ export function createRinglyScreen(
                         </View>
                       )}
 
-                      {plat === "phone_assistant" && (
-                        <View style={{ marginTop: 8, gap: 10 }}>
-                          <Text style={{ color: C_MUTED, fontSize: 12 }}>
-                            Opens Gemini's live voice overlay on hold via Activity.showAssist(), and detects &amp; taps
-                            the blue mic button via Shizuku when you release to stop and send (never hits Live). Audio
-                            input uses Android's active earbuds or phone mic.
+                      {plat === "gemini_assistant" && (
+                        <View style={{ marginTop: 10, gap: 8 }}>
+                          <Text style={{ color: hasGemAccounts ? C_EMERALD : C_GREY_OFF, fontSize: 12.5 }}>
+                            {hasGemAccounts
+                              ? `Ready · ${gemAccountCount} account(s) synced (${device?.gemActiveEmail || selectedGemAccountObj?.email || "active"})`
+                              : "No Gemini account found — sign in via Antigravitly / Gem CLI or paste Cookie on phone"}
                           </Text>
+
                           <View style={{ flexDirection: "row", gap: 8 }}>
                             <Pressable
-                              onPress={() =>
-                                showToast(
-                                  isOverlayGranted
-                                    ? "Overlay permission granted on phone"
-                                    : "Open Ringly on phone → Platforms → Overlay Perm to allow background Assistant launch",
-                                )
-                              }
+                              onPress={() => {
+                                void providersQuery.refetch();
+                                commandMutation.mutate("sync_gem_accounts");
+                              }}
                               style={({ pressed }) => ({
-                                flex: 1,
+                                flex: 1.1,
                                 paddingVertical: 11,
                                 borderRadius: 13,
                                 alignItems: "center",
-                                backgroundColor: isOverlayGranted ? C_EMERALD_SOFT : C_EMERALD,
-                                borderWidth: isOverlayGranted ? 1 : 0,
+                                backgroundColor: hasGemAccounts ? C_EMERALD_SOFT : C_EMERALD,
+                                borderWidth: hasGemAccounts ? 1 : 0,
                                 borderColor: C_EMERALD,
                                 opacity: pressed ? 0.82 : 1,
                               })}
                             >
                               <Text
                                 style={{
-                                  color: isOverlayGranted ? C_EMERALD : C_DARK_INK,
-                                  fontSize: 13,
+                                  color: hasGemAccounts ? C_EMERALD : C_DARK_INK,
+                                  fontSize: 13.5,
                                   fontWeight: "700",
                                 }}
                                 numberOfLines={1}
                               >
-                                {isOverlayGranted ? "Overlay OK" : "Overlay Perm"}
+                                {hasGemAccounts ? `Accounts (${gemAccountCount})` : "Sync Accounts"}
                               </Text>
                             </Pressable>
                             <Pressable
-                              onPress={() => commandMutation.mutate("test_assistant")}
+                              onPress={() => commandMutation.mutate("test_gemini_assistant")}
                               style={({ pressed }) => ({
                                 flex: 1,
                                 paddingVertical: 11,
@@ -2032,33 +2096,54 @@ export function createRinglyScreen(
                               })}
                             >
                               <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
-                                Test Assistant
+                                Test Session
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              onPress={() => commandMutation.mutate("new_gem_chat")}
+                              style={({ pressed }) => ({
+                                flex: 0.9,
+                                paddingVertical: 11,
+                                borderRadius: 13,
+                                alignItems: "center",
+                                backgroundColor: C_SURFACE,
+                                borderWidth: 1,
+                                borderColor: C_SURFACE_BORDER,
+                                opacity: pressed ? 0.82 : 1,
+                              })}
+                            >
+                              <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
+                                New Chat
                               </Text>
                             </Pressable>
                           </View>
-                        </View>
-                      )}
 
-                      {plat === "gemini_api" && (
-                        <View style={{ marginTop: 10, gap: 8 }}>
-                          <Text style={{ color: C_MUTED, fontSize: 12 }}>
-                            API key stays encrypted locally in Android Keystore on your phone (never synced to Paseo).
-                          </Text>
                           <PickerRow
-                            label="Gemini API Model"
-                            value={synced.geminiModel}
+                            label="Gemini Account"
+                            value={gemAccountLabel}
+                            onPress={() => setPicker({ kind: "gemAccount" })}
+                          />
+                          <PickerRow
+                            label="Gemini Model"
+                            value={gemModelLabel}
                             onPress={() => {
                               setModelSearch("");
-                              setPicker({ kind: "geminiModel" });
+                              setPicker({ kind: "gemModel" });
                             }}
                           />
                           <PickerRow
                             label="Gemini Thinking Level"
-                            value={geminiThinkingLabel}
-                            onPress={() => setPicker({ kind: "geminiThinking" })}
+                            value={gemThinkingLabel}
+                            onPress={() => setPicker({ kind: "gemThinking" })}
+                          />
+                          <PickerRow
+                            label="Idle Chat Reset"
+                            value={gemIdleResetLabel}
+                            onPress={() => setPicker({ kind: "gemIdleReset" })}
                           />
                           <Text style={{ color: C_MUTED, fontSize: 11.5 }}>
-                            Voice Synthesis: Phone Neural TTS (IT / EN, Google Speech Services)
+                            Voice I/O: Ringly Mic Priority + Phone Neural STT &amp; TTS (IT / EN). Chats stay in your
+                            Gemini app history.
                           </Text>
                         </View>
                       )}

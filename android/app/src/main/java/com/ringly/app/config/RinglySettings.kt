@@ -5,9 +5,12 @@ import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.ringly.app.ai.GemWebClient
+import org.json.JSONArray
+import org.json.JSONObject
 
 enum class SpeakPolicy(val id: String, val label: String) {
-    ALWAYS("always", "Always (Earbuds, Speaker fallback)"),
+    ALWAYS("always", "Always (Earbuds, speaker fallback)"),
     EARBUDS_ONLY("earbuds", "Earbuds Only"),
     NEVER("never", "Never (Silent)");
 
@@ -17,8 +20,8 @@ enum class SpeakPolicy(val id: String, val label: String) {
 }
 
 enum class TtsEngineMode(val id: String, val label: String) {
-    PHONE_NEURAL("phone_neural", "Phone Neural TTS (IT / EN, fast)"),
-    PASEO_SERVER("paseo_server", "Paseo Mac TTS (Kokoro)");
+    PHONE_NEURAL("phone_neural", "Phone Neural TTS (IT / EN · Fast)"),
+    PASEO_SERVER("paseo_server", "Paseo Server TTS (Kokoro)");
 
     companion object {
         fun fromId(id: String?): TtsEngineMode = entries.firstOrNull { it.id == id } ?: PHONE_NEURAL
@@ -27,15 +30,17 @@ enum class TtsEngineMode(val id: String, val label: String) {
 
 enum class VoicePlatformId(val id: String, val label: String, val subtitle: String) {
     PASEO("paseo", "Paseo Relay", "Mac agents + native tools via E2EE"),
-    PHONE_ASSISTANT("phone_assistant", "Assistant", "Live Gemini voice overlay (Activity.showAssist)"),
-    GEMINI_API("gemini_api", "Gemini API", "Direct multimodal API + Phone Neural TTS");
+    GEMINI_ASSISTANT("gemini_assistant", "Gemini Assistant", "Native Gem CLI protocol + Phone Neural STT & TTS");
 
     companion object {
-        val DEFAULT_ORDER = listOf(PASEO, PHONE_ASSISTANT, GEMINI_API)
-        fun fromId(id: String?): VoicePlatformId? = when (id) {
-            "assistant_audio" -> PHONE_ASSISTANT
-            else -> entries.firstOrNull { it.id == id }
+        val DEFAULT_ORDER = listOf(PASEO, GEMINI_ASSISTANT)
+
+        fun fromId(id: String?): VoicePlatformId? = when (id?.trim()) {
+            "paseo" -> PASEO
+            "gemini_assistant", "phone_assistant", "assistant_audio", "gemini_api", "gem" -> GEMINI_ASSISTANT
+            else -> null
         }
+
         fun normalize(list: List<VoicePlatformId>): List<VoicePlatformId> {
             val out = ArrayList<VoicePlatformId>()
             list.forEach { if (it !in out) out.add(it) }
@@ -45,7 +50,7 @@ enum class VoicePlatformId(val id: String, val label: String, val subtitle: Stri
 
         fun parseCsv(csv: String?): List<VoicePlatformId> {
             if (csv.isNullOrBlank()) return DEFAULT_ORDER
-            return normalize(csv.split(",").mapNotNull { fromId(it.trim()) })
+            return normalize(csv.split(",").mapNotNull { fromId(it) })
         }
 
         fun toCsv(list: List<VoicePlatformId>): String = normalize(list).joinToString(",") { it.id }
@@ -77,9 +82,6 @@ enum class MicSourceId(val id: String, val label: String, val detail: String) {
 }
 
 enum class GestureAction(val id: String, val label: String) {
-    PASEO_PTT("paseo_ptt", "Voice Assistant (Priority Order)"),
-    GEMINI_VOICE("gemini_voice", "Direct Gemini API"),
-    SYSTEM_ASSISTANT("system_assistant", "Assistant"),
     MEDIA_PLAY_PAUSE("media_play_pause", "Media Play / Pause"),
     MEDIA_NEXT("media_next", "Media Next Track"),
     MEDIA_PREV("media_prev", "Media Previous Track"),
@@ -88,19 +90,12 @@ enum class GestureAction(val id: String, val label: String) {
     NONE("none", "Disabled");
 
     companion object {
-        val TAP_ACTIONS: List<GestureAction> = listOf(
-            MEDIA_PLAY_PAUSE,
-            MEDIA_NEXT,
-            MEDIA_PREV,
-            READ_STATUS,
-            TASKER_ONLY,
-            NONE,
-        )
+        val TAP_ACTIONS: List<GestureAction> = entries.toList()
 
         fun fromId(id: String?, fallback: GestureAction): GestureAction =
             entries.firstOrNull { it.id == id } ?: fallback
 
-        fun sanitizeTapAction(action: GestureAction, fallback: GestureAction): GestureAction =
+        fun sanitizeTapAction(action: GestureAction, fallback: GestureAction = TASKER_ONLY): GestureAction =
             if (action in TAP_ACTIONS) action else fallback
     }
 }
@@ -132,14 +127,57 @@ data class PaseoModelOption(
     val defaultThinkingOptionId: String = "",
 )
 
+data class GemAccountOption(
+    val id: String,
+    val email: String,
+    val authuser: String = "0",
+    val isDefault: Boolean = false,
+    val source: String = "local", // "antigravitly", "gem", or "local"
+    val models: List<GemWebClient.GemModelInfo> = emptyList(),
+) {
+    fun toJson(): JSONObject {
+        val mArr = JSONArray()
+        models.forEach { mArr.put(it.toJson()) }
+        return JSONObject()
+            .put("id", id)
+            .put("email", email)
+            .put("authuser", authuser)
+            .put("isDefault", isDefault)
+            .put("source", source)
+            .put("models", mArr)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): GemAccountOption? {
+            val id = o.optString("id", "").trim()
+            val email = o.optString("email", "").trim().lowercase()
+            if (id.isEmpty() || email.isEmpty()) return null
+            val mArr = o.optJSONArray("models")
+            val mList = ArrayList<GemWebClient.GemModelInfo>()
+            if (mArr != null) {
+                for (i in 0 until mArr.length()) {
+                    mArr.optJSONObject(i)?.let { GemWebClient.GemModelInfo.fromJson(it) }?.let { mList.add(it) }
+                }
+            }
+            return GemAccountOption(
+                id = id,
+                email = email,
+                authuser = o.optString("authuser", "0").trim().ifBlank { "0" },
+                isDefault = o.optBoolean("isDefault", false),
+                source = o.optString("source", "local").ifBlank { "local" },
+                models = mList,
+            )
+        }
+    }
+}
+
 data class PlatformSettings(
-    // 3 Voice Platforms: independent switches + priority order
+    // 2 Voice Platforms: independent switches + priority order
     val paseoEnabled: Boolean = true,
-    val phoneAssistantEnabled: Boolean = true,
-    val geminiApiEnabled: Boolean = true,
+    val geminiAssistantEnabled: Boolean = true,
     val platformPriority: List<VoicePlatformId> = VoicePlatformId.DEFAULT_ORDER,
 
-    // Paseo config (pairingUrl encrypted locally only)
+    // Paseo Relay config (pairingUrl encrypted locally only)
     val paseoPairingUrl: String = "",
     val paseoModel: String = "auto",
     val paseoAccountId: String = "auto",
@@ -148,12 +186,13 @@ data class PlatformSettings(
     val paseoAutoArchiveAction: String = "archive", // "archive" or "delete"
     val paseoThinkingLevel: String = "auto",
     val paseoTtsMode: TtsEngineMode = TtsEngineMode.PHONE_NEURAL,
-    val voiceLanguage: String = "auto", // auto, it, en
+    val voiceLanguage: String = "auto",
 
-    // Gemini API config (apiKey encrypted locally only)
-    val geminiApiKey: String = "",
-    val geminiModel: String = "gemini-4-neon",
-    val geminiThinkingLevel: String = "auto",
+    // Gemini Assistant config (native Gem CLI BG3 WebChannel protocol; cookies stay encrypted locally)
+    val gemAccountId: String = "auto",
+    val gemModel: String = "auto",
+    val gemThinkingLevel: String = "auto",
+    val gemIdleResetMin: Int = 30,
 
     // Audio I/O routing
     val micInputOrder: List<MicSourceId> = MicSourceId.DEFAULT_ORDER,
@@ -171,7 +210,6 @@ data class PlatformSettings(
     val taskerBroadcastsEnabled: Boolean = true,
 
     // Periodic health monitoring intervals (minutes; 0 = manual only) + daily Health Connect export
-    // Single unified vitals interval covers both Heart Rate & Blood Oxygen (mirrored to hr/spo2 for sync compat).
     val vitalsIntervalMin: Int = 60,
     val hrIntervalMin: Int = vitalsIntervalMin,
     val spo2IntervalMin: Int = vitalsIntervalMin,
@@ -183,14 +221,13 @@ data class PlatformSettings(
 ) {
     fun isPlatformEnabled(id: VoicePlatformId): Boolean = when (id) {
         VoicePlatformId.PASEO -> paseoEnabled
-        VoicePlatformId.PHONE_ASSISTANT -> phoneAssistantEnabled
-        VoicePlatformId.GEMINI_API -> geminiApiEnabled
+        VoicePlatformId.GEMINI_ASSISTANT -> geminiAssistantEnabled
     }
 }
 
 /**
  * Local encrypted preferences store (Android Keystore AES256-GCM).
- * Zero credentials are ever bundled in source code or sent to Paseo.
+ * Zero credentials are ever bundled in source code or logged.
  */
 class RinglySettingsStore(context: Context) {
     private val appContext = context.applicationContext
@@ -201,7 +238,7 @@ class RinglySettingsStore(context: Context) {
 
     init {
         migrateLegacyPairingUrl()
-        migrateLegacyAssistantAudio()
+        migrateLegacyToV13()
     }
 
     private fun createEncryptedPrefs(): SharedPreferences {
@@ -233,35 +270,32 @@ class RinglySettingsStore(context: Context) {
         }
     }
 
-    private fun migrateLegacyAssistantAudio() {
-        if (!plainPrefs.contains("assistant_audio_enabled")) return
-        // Promote v1.2.21-22 Assistant Audio state and rank into the unified Assistant slot once.
-        val audioEnabled = plainPrefs.getBoolean("assistant_audio_enabled", false)
-        val prevAsstEnabled = plainPrefs.getBoolean(KEY_PHONE_ASST_ENABLED, true)
-        val oldCsv = plainPrefs.getString(KEY_PLATFORM_PRIORITY, null).orEmpty()
-        val migratedPriority = if (oldCsv.contains("assistant_audio")) {
-            val tokens = oldCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() && it != "phone_assistant" }
-                .map { if (it == "assistant_audio") "phone_assistant" else it }
-            VoicePlatformId.toCsv(tokens.mapNotNull { VoicePlatformId.fromId(it) })
-        } else {
-            null
+    private fun migrateLegacyToV13() {
+        if (plainPrefs.getBoolean(KEY_MIGRATED_V13, false)) return
+        val hasOldKeys = plainPrefs.contains("phone_assistant_enabled") ||
+            plainPrefs.contains("assistant_audio_enabled") ||
+            plainPrefs.contains("gemini_api_enabled")
+        val edit = plainPrefs.edit().putBoolean(KEY_MIGRATED_V13, true)
+        if (hasOldKeys && !plainPrefs.contains(KEY_GEM_ASSISTANT_ENABLED)) {
+            val anyOldEnabled = plainPrefs.getBoolean("phone_assistant_enabled", true) ||
+                plainPrefs.getBoolean("assistant_audio_enabled", false) ||
+                plainPrefs.getBoolean("gemini_api_enabled", false)
+            edit.putBoolean(KEY_GEM_ASSISTANT_ENABLED, anyOldEnabled)
         }
-        plainPrefs.edit().apply {
-            putBoolean(KEY_PHONE_ASST_ENABLED, audioEnabled || prevAsstEnabled)
-            if (migratedPriority != null) putString(KEY_PLATFORM_PRIORITY, migratedPriority)
-            remove("assistant_audio_enabled")
-        }.apply()
+        val oldPrio = plainPrefs.getString(KEY_PLATFORM_PRIORITY, null)
+        if (!oldPrio.isNullOrBlank()) {
+            edit.putString(KEY_PLATFORM_PRIORITY, VoicePlatformId.toCsv(VoicePlatformId.parseCsv(oldPrio)))
+        }
+        edit.remove("phone_assistant_enabled")
+            .remove("assistant_audio_enabled")
+            .remove("gemini_api_enabled")
+            .remove("gemini_model")
+            .remove("gemini_thinking")
+            .apply()
+        securePrefs.edit().remove("gemini_api_key").apply()
     }
 
     fun load(): PlatformSettings {
-        val savedGemModel = plainPrefs.getString(KEY_GEMINI_MODEL, "gemini-4-neon").orEmpty()
-            .let {
-                when {
-                    it.isBlank() || it == "gemini-2.0-flash" || it == "gemini-2.5-pro" -> "gemini-4-neon"
-                    it == "gemini-helium" -> "gemini-4-helium"
-                    else -> it
-                }
-            }
         val unifiedVitalsInterval = if (plainPrefs.contains(KEY_VITALS_INTERVAL)) {
             plainPrefs.getInt(KEY_VITALS_INTERVAL, 60)
         } else {
@@ -269,8 +303,7 @@ class RinglySettingsStore(context: Context) {
         }
         return PlatformSettings(
             paseoEnabled = plainPrefs.getBoolean(KEY_PASEO_ENABLED, true),
-            phoneAssistantEnabled = plainPrefs.getBoolean(KEY_PHONE_ASST_ENABLED, true),
-            geminiApiEnabled = plainPrefs.getBoolean(KEY_GEMINI_API_ENABLED, true),
+            geminiAssistantEnabled = plainPrefs.getBoolean(KEY_GEM_ASSISTANT_ENABLED, true),
             platformPriority = VoicePlatformId.parseCsv(plainPrefs.getString(KEY_PLATFORM_PRIORITY, null)),
             paseoPairingUrl = securePrefs.getString(KEY_PASEO_URL, "").orEmpty(),
             paseoModel = plainPrefs.getString(KEY_PASEO_MODEL, "auto").orEmpty().ifBlank { "auto" },
@@ -282,9 +315,10 @@ class RinglySettingsStore(context: Context) {
             paseoThinkingLevel = plainPrefs.getString(KEY_PASEO_THINKING, "auto").orEmpty().ifBlank { "auto" },
             paseoTtsMode = TtsEngineMode.fromId(plainPrefs.getString(KEY_PASEO_TTS_MODE, TtsEngineMode.PHONE_NEURAL.id)),
             voiceLanguage = plainPrefs.getString(KEY_VOICE_LANG, "auto").orEmpty().ifBlank { "auto" },
-            geminiApiKey = securePrefs.getString(KEY_GEMINI_API_KEY, "").orEmpty(),
-            geminiModel = savedGemModel,
-            geminiThinkingLevel = plainPrefs.getString(KEY_GEMINI_THINKING, "auto").orEmpty().ifBlank { "auto" },
+            gemAccountId = plainPrefs.getString(KEY_GEM_ACCOUNT_ID, "auto").orEmpty().ifBlank { "auto" },
+            gemModel = plainPrefs.getString(KEY_GEM_MODEL, "auto").orEmpty().ifBlank { "auto" },
+            gemThinkingLevel = plainPrefs.getString(KEY_GEM_THINKING, "auto").orEmpty().ifBlank { "auto" },
+            gemIdleResetMin = plainPrefs.getInt(KEY_GEM_IDLE_RESET_MIN, 30),
             micInputOrder = MicSourceId.parseCsv(plainPrefs.getString(KEY_MIC_INPUT_ORDER, null)),
             outputPolicy = SpeakPolicy.fromId(
                 plainPrefs.getString(KEY_OUTPUT_POLICY, plainPrefs.getString(KEY_PASEO_SPEAK, SpeakPolicy.EARBUDS_ONLY.id)),
@@ -329,13 +363,11 @@ class RinglySettingsStore(context: Context) {
     fun save(settings: PlatformSettings) {
         securePrefs.edit()
             .putString(KEY_PASEO_URL, settings.paseoPairingUrl.trim())
-            .putString(KEY_GEMINI_API_KEY, settings.geminiApiKey.trim())
             .apply()
 
         plainPrefs.edit()
             .putBoolean(KEY_PASEO_ENABLED, settings.paseoEnabled)
-            .putBoolean(KEY_PHONE_ASST_ENABLED, settings.phoneAssistantEnabled)
-            .putBoolean(KEY_GEMINI_API_ENABLED, settings.geminiApiEnabled)
+            .putBoolean(KEY_GEM_ASSISTANT_ENABLED, settings.geminiAssistantEnabled)
             .putString(KEY_PLATFORM_PRIORITY, VoicePlatformId.toCsv(settings.platformPriority))
             .putString(KEY_PASEO_MODEL, settings.paseoModel.trim().ifBlank { "auto" })
             .putString(KEY_PASEO_ACCOUNT, settings.paseoAccountId.trim().ifBlank { "auto" })
@@ -344,12 +376,13 @@ class RinglySettingsStore(context: Context) {
             .putString(KEY_PASEO_AUTO_ARCHIVE_ACTION, if (settings.paseoAutoArchiveAction == "delete") "delete" else "archive")
             .putString(KEY_PASEO_THINKING, settings.paseoThinkingLevel.trim().ifBlank { "auto" })
             .putString(KEY_PASEO_TTS_MODE, settings.paseoTtsMode.id)
-            .putString(KEY_VOICE_LANG, settings.voiceLanguage)
-            .putString(KEY_GEMINI_MODEL, settings.geminiModel.trim().ifBlank { "gemini-4-neon" })
-            .putString(KEY_GEMINI_THINKING, settings.geminiThinkingLevel.trim().ifBlank { "auto" })
+            .putString(KEY_VOICE_LANG, settings.voiceLanguage.trim().ifBlank { "auto" })
+            .putString(KEY_GEM_ACCOUNT_ID, settings.gemAccountId.trim().ifBlank { "auto" })
+            .putString(KEY_GEM_MODEL, settings.gemModel.trim().ifBlank { "auto" })
+            .putString(KEY_GEM_THINKING, settings.gemThinkingLevel.trim().ifBlank { "auto" })
+            .putInt(KEY_GEM_IDLE_RESET_MIN, settings.gemIdleResetMin.coerceIn(0, 10080))
             .putString(KEY_MIC_INPUT_ORDER, MicSourceId.toCsv(settings.micInputOrder))
             .putString(KEY_OUTPUT_POLICY, settings.outputPolicy.id)
-            .putString(KEY_PASEO_SPEAK, settings.outputPolicy.id)
             .putBoolean(KEY_HOLD_VOICE_ENABLED, settings.holdVoiceEnabled)
             .putString(KEY_GESTURE_HOLD_START, settings.holdStartAction.id)
             .putString(KEY_GESTURE_HOLD_END, settings.holdEndAction.id)
@@ -359,19 +392,135 @@ class RinglySettingsStore(context: Context) {
             .putString(KEY_GESTURE_TAP4, settings.tap4Action.id)
             .putBoolean(KEY_TAPS_ONLY_LOCKED, settings.tapsOnlyWhenLocked)
             .putBoolean(KEY_TASKER_ENABLED, settings.taskerBroadcastsEnabled)
-            .putInt(KEY_VITALS_INTERVAL, settings.vitalsIntervalMin)
-            .putInt(KEY_HR_INTERVAL, settings.vitalsIntervalMin)
-            .putInt(KEY_SPO2_INTERVAL, settings.vitalsIntervalMin)
-            .putInt(KEY_STEPS_INTERVAL, settings.stepsSyncIntervalMin)
+            .putInt(KEY_VITALS_INTERVAL, settings.vitalsIntervalMin.coerceIn(0, 1440))
+            .putInt(KEY_HR_INTERVAL, settings.vitalsIntervalMin.coerceIn(0, 1440))
+            .putInt(KEY_SPO2_INTERVAL, settings.vitalsIntervalMin.coerceIn(0, 1440))
+            .putInt(KEY_STEPS_INTERVAL, settings.stepsSyncIntervalMin.coerceIn(0, 1440))
             .putBoolean(KEY_AUTO_HC_DAILY, settings.autoHealthExportDaily)
             .putString(KEY_LAST_AUTO_HC_DATE, settings.lastAutoHealthExportDate)
             .putLong(KEY_SYNCED_UPDATED_AT, settings.syncedUpdatedAt)
             .apply()
     }
 
-    fun getRingAddress(): String? = plainPrefs.getString(KEY_RING_ADDRESS, null)
+    // --- Encrypted Gemini Assistant Accounts & Session Cursor ---
+
+    fun loadGemAccounts(): List<GemAccountOption> {
+        val raw = plainPrefs.getString(KEY_GEM_ACCOUNTS_META, null) ?: return emptyList()
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<GemAccountOption>()
+        for (i in 0 until arr.length()) {
+            arr.optJSONObject(i)?.let { GemAccountOption.fromJson(it) }?.let { out.add(it) }
+        }
+        return out
+    }
+
+    fun saveGemAccountsMeta(accounts: List<GemAccountOption>) {
+        val arr = JSONArray()
+        accounts.forEach { arr.put(it.toJson()) }
+        plainPrefs.edit().putString(KEY_GEM_ACCOUNTS_META, arr.toString()).apply()
+    }
+
+    fun mergeRemoteGemAccounts(
+        incoming: List<GemAccountOption>,
+        cookiesById: Map<String, String>,
+        statesById: Map<String, GemWebClient.GemSessionState>,
+    ): List<GemAccountOption> {
+        // Preserve any locally pasted accounts not overwritten by remote emails, and update matching accounts.
+        val byEmail = LinkedHashMap<String, GemAccountOption>()
+        for (existing in loadGemAccounts()) {
+            if (existing.source == "local") {
+                byEmail[existing.email.lowercase()] = existing
+            }
+        }
+        val secEdit = securePrefs.edit()
+        for (acc in incoming) {
+            val key = acc.email.lowercase()
+            byEmail[key] = acc
+            cookiesById[acc.id]?.takeIf { it.isNotBlank() }?.let { secEdit.putString(cookieKey(acc.id), it) }
+            statesById[acc.id]?.let { secEdit.putString(stateKey(acc.id), it.toJson().toString()) }
+        }
+        secEdit.apply()
+        val merged = byEmail.values.toList()
+        saveGemAccountsMeta(merged)
+        return merged
+    }
+
+    fun upsertLocalGemAccount(cookie: String, state: GemWebClient.GemSessionState): Pair<GemAccountOption, List<GemAccountOption>> {
+        val cleanEmail = state.email.trim().lowercase()
+        val id = "local:${cleanEmail.replace(Regex("[^a-z0-9._-]+"), "_")}"
+        val existing = loadGemAccounts().toMutableList()
+        val idx = existing.indexOfFirst { it.email.equals(cleanEmail, ignoreCase = true) }
+        val finalId = if (idx >= 0) existing[idx].id else id
+        val record = GemAccountOption(
+            id = finalId,
+            email = cleanEmail,
+            authuser = state.authuser,
+            isDefault = existing.isEmpty() || (idx >= 0 && existing[idx].isDefault),
+            source = if (idx >= 0) existing[idx].source else "local",
+            models = state.availableModels,
+        )
+        if (idx >= 0) existing[idx] = record else existing.add(record)
+        securePrefs.edit()
+            .putString(cookieKey(finalId), cookie.trim())
+            .putString(stateKey(finalId), state.toJson().toString())
+            .apply()
+        saveGemAccountsMeta(existing)
+        return record to existing
+    }
+
+    fun getGemCookie(accountId: String): String =
+        securePrefs.getString(cookieKey(accountId), "").orEmpty()
+
+    fun saveGemCookie(accountId: String, cookie: String) {
+        if (cookie.isBlank()) return
+        securePrefs.edit().putString(cookieKey(accountId), cookie.trim()).apply()
+    }
+
+    fun getGemSessionState(accountId: String): GemWebClient.GemSessionState? {
+        val raw = securePrefs.getString(stateKey(accountId), null) ?: return null
+        return runCatching { GemWebClient.GemSessionState.fromJson(JSONObject(raw)) }.getOrNull()
+    }
+
+    fun saveGemSessionState(accountId: String, state: GemWebClient.GemSessionState) {
+        securePrefs.edit().putString(stateKey(accountId), state.toJson().toString()).apply()
+        val list = loadGemAccounts().map { acc ->
+            if (acc.id == accountId) acc.copy(
+                email = state.email.ifBlank { acc.email },
+                authuser = state.authuser,
+                models = if (state.availableModels.isNotEmpty()) state.availableModels else acc.models,
+            ) else acc
+        }
+        saveGemAccountsMeta(list)
+    }
+
+    fun getGemActiveConversationId(): String = plainPrefs.getString(KEY_GEM_ACTIVE_CONV_ID, "").orEmpty()
+    fun getGemActiveAccountId(): String = plainPrefs.getString(KEY_GEM_ACTIVE_ACC_ID, "").orEmpty()
+    fun getGemLastTurnAtMs(): Long = plainPrefs.getLong(KEY_GEM_LAST_TURN_AT, 0L)
+
+    fun saveGemActiveSession(conversationId: String, accountId: String, lastTurnAtMs: Long) {
+        plainPrefs.edit()
+            .putString(KEY_GEM_ACTIVE_CONV_ID, conversationId)
+            .putString(KEY_GEM_ACTIVE_ACC_ID, accountId)
+            .putLong(KEY_GEM_LAST_TURN_AT, lastTurnAtMs)
+            .apply()
+    }
+
+    fun clearGemActiveSession() {
+        plainPrefs.edit()
+            .remove(KEY_GEM_ACTIVE_CONV_ID)
+            .remove(KEY_GEM_ACTIVE_ACC_ID)
+            .putLong(KEY_GEM_LAST_TURN_AT, 0L)
+            .apply()
+    }
+
+    private fun cookieKey(accountId: String): String = "gem_cookie_$accountId"
+    private fun stateKey(accountId: String): String = "gem_state_$accountId"
+
+    // --- Ring & Keep-Alive Metadata ---
+
+    fun getRingAddress(): String? = plainPrefs.getString(KEY_RING_ADDR, null)
     fun setRingAddress(address: String) {
-        plainPrefs.edit().putString(KEY_RING_ADDRESS, address).apply()
+        plainPrefs.edit().putString(KEY_RING_ADDR, address).apply()
     }
 
     fun getLastVitalsMeasureAtMs(): Long = plainPrefs.getLong(KEY_LAST_VITALS_MEASURE_AT, 0L)
@@ -386,26 +535,30 @@ class RinglySettingsStore(context: Context) {
 
     companion object {
         private const val TAG = "RinglySettingsStore"
-        private const val SECURE_PREFS_NAME = "ringly_secure_creds"
+        private const val SECURE_PREFS_NAME = "ringly_secure_prefs"
         private const val PLAIN_PREFS_NAME = "ringly_prefs"
 
         private const val KEY_PASEO_URL = "paseo_pairing_url"
-        private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val KEY_PASEO_ENABLED = "paseo_enabled"
-        private const val KEY_PHONE_ASST_ENABLED = "phone_assistant_enabled"
-        private const val KEY_GEMINI_API_ENABLED = "gemini_api_enabled"
+        private const val KEY_GEM_ASSISTANT_ENABLED = "gemini_assistant_enabled"
         private const val KEY_PLATFORM_PRIORITY = "platform_priority"
         private const val KEY_PASEO_MODEL = "paseo_model"
         private const val KEY_PASEO_ACCOUNT = "paseo_account_id"
         private const val KEY_PASEO_PROJECT_PATH = "paseo_project_path"
         private const val KEY_PASEO_AUTO_ARCHIVE_MIN = "paseo_auto_archive_min"
         private const val KEY_PASEO_AUTO_ARCHIVE_ACTION = "paseo_auto_archive_action"
-        private const val KEY_PASEO_THINKING = "paseo_thinking_level"
-        private const val KEY_PASEO_SPEAK = "paseo_speak_policy"
+        private const val KEY_PASEO_THINKING = "paseo_thinking"
+        private const val KEY_PASEO_SPEAK = "paseo_speak"
         private const val KEY_PASEO_TTS_MODE = "paseo_tts_mode"
         private const val KEY_VOICE_LANG = "voice_language"
-        private const val KEY_GEMINI_MODEL = "gemini_model"
-        private const val KEY_GEMINI_THINKING = "gemini_thinking_level"
+        private const val KEY_GEM_ACCOUNT_ID = "gem_account_id"
+        private const val KEY_GEM_MODEL = "gem_model"
+        private const val KEY_GEM_THINKING = "gem_thinking"
+        private const val KEY_GEM_IDLE_RESET_MIN = "gem_idle_reset_min"
+        private const val KEY_GEM_ACCOUNTS_META = "gem_accounts_meta"
+        private const val KEY_GEM_ACTIVE_CONV_ID = "gem_active_conv_id"
+        private const val KEY_GEM_ACTIVE_ACC_ID = "gem_active_acc_id"
+        private const val KEY_GEM_LAST_TURN_AT = "gem_last_turn_at"
         private const val KEY_MIC_INPUT_ORDER = "mic_input_order"
         private const val KEY_OUTPUT_POLICY = "output_policy"
         private const val KEY_HOLD_VOICE_ENABLED = "hold_voice_enabled"
@@ -416,52 +569,44 @@ class RinglySettingsStore(context: Context) {
         private const val KEY_GESTURE_TAP3 = "gesture_tap3"
         private const val KEY_GESTURE_TAP4 = "gesture_tap4"
         private const val KEY_TAPS_ONLY_LOCKED = "taps_only_when_locked"
-        private const val KEY_TASKER_ENABLED = "tasker_broadcasts_enabled"
+        private const val KEY_TASKER_ENABLED = "tasker_enabled"
         private const val KEY_VITALS_INTERVAL = "vitals_interval_min"
         private const val KEY_HR_INTERVAL = "hr_interval_min"
         private const val KEY_SPO2_INTERVAL = "spo2_interval_min"
-        private const val KEY_STEPS_INTERVAL = "steps_sync_interval_min"
+        private const val KEY_STEPS_INTERVAL = "steps_interval_min"
         private const val KEY_AUTO_HC_DAILY = "auto_hc_daily"
         private const val KEY_LAST_AUTO_HC_DATE = "last_auto_hc_date"
-        private const val KEY_LAST_VITALS_MEASURE_AT = "last_vitals_measure_at_ms"
         private const val KEY_SYNCED_UPDATED_AT = "synced_updated_at"
-        private const val KEY_RING_ADDRESS = "ring_address"
+        private const val KEY_RING_ADDR = "ring_address"
+        private const val KEY_LAST_VITALS_MEASURE_AT = "last_vitals_measure_at"
         private const val KEY_AUTOSTART_CONFIGURED = "autostart_configured"
+        private const val KEY_MIGRATED_V13 = "migrated_v13"
+
+        val DEFAULT_GEM_MODELS = listOf(
+            GemWebClient.GemModelInfo("auto", "Auto", "Automatic Gemini Web model", "MODE_CATEGORY_AUTO"),
+            GemWebClient.GemModelInfo("fast", "Fast", "Fast everyday responses", "MODE_CATEGORY_FAST"),
+            GemWebClient.GemModelInfo("thinking", "Thinking", "Reasoning & complex queries", "MODE_CATEGORY_THINKING"),
+            GemWebClient.GemModelInfo("pro", "Pro", "Advanced Pro model", "MODE_CATEGORY_PRO"),
+            GemWebClient.GemModelInfo("ultra", "Ultra", "Highest capability Ultra model", "MODE_CATEGORY_ULTRA"),
+        )
 
         val DEFAULT_THINKING_OPTIONS = listOf(
             ThinkingOption("auto", "Auto"),
             ThinkingOption("low", "Low"),
             ThinkingOption("medium", "Medium"),
             ThinkingOption("high", "High"),
-            ThinkingOption("xhigh", "Extra High"),
+            ThinkingOption("xhigh", "XHigh"),
         )
 
-        val GEMINI_THINKING_OPTIONS = listOf(
-            ThinkingOption("auto", "Auto"),
-            ThinkingOption("minimal", "Off / Minimal"),
-            ThinkingOption("low", "Low"),
+        val GEM_THINKING_OPTIONS = listOf(
+            ThinkingOption("auto", "Auto (Default)"),
+            ThinkingOption("low", "Low (Standard)"),
             ThinkingOption("medium", "Medium"),
-            ThinkingOption("high", "High"),
-            ThinkingOption("xhigh", "Extra High"),
+            ThinkingOption("high", "High (Extended)"),
+            ThinkingOption("deep", "Deep Think"),
         )
 
-        val DEFAULT_GEMINI_MODELS = listOf(
-            "gemini-4-neon",
-            "gemini-4-carbon",
-            "gemini-4-hydrogen",
-            "gemini-4-helium",
-            "gemini-3.8-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-pro-preview",
-            "gemini-3.1-flash-lite",
-            "gemini-3-flash-preview",
-            "gemini-flash-latest",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-        )
-
-        val INTERVAL_OPTIONS_MIN = listOf(0, 15, 30, 60, 120, 240)
-        val AUTO_ARCHIVE_OPTIONS_MIN = listOf(0, 5, 15, 30, 60, 120, 360, 720, 1440)
+        val INTERVAL_OPTIONS_MIN = listOf(0, 15, 30, 60, 120, 240, 360)
+        val AUTO_ARCHIVE_OPTIONS_MIN = listOf(0, 5, 15, 30, 60, 180, 720, 1440)
     }
 }

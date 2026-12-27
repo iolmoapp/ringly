@@ -53,9 +53,9 @@ class AudioController(private val context: Context) {
         initTextToSpeech()
     }
 
-    private fun initTextToSpeech() {
+    private fun initTextToSpeech(preferGoogle: Boolean = true) {
         runCatching {
-            tts = TextToSpeech(context.applicationContext) { status ->
+            val listener = TextToSpeech.OnInitListener { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     ttsReady = true
                     tts?.setAudioAttributes(speechAudioAttributes())
@@ -78,9 +78,22 @@ class AudioController(private val context: Context) {
                         pendingSpeech = null
                         speakText(text, lang)
                     }
+                } else if (preferGoogle) {
+                    Log.w(TAG, "Google Neural TTS init failed ($status), falling back to default engine")
+                    tts = null
+                    initTextToSpeech(preferGoogle = false)
                 } else {
                     Log.w(TAG, "TextToSpeech init failed: status=$status")
                 }
+            }
+            val googleInstalled = preferGoogle && runCatching {
+                context.packageManager.getPackageInfo(GOOGLE_TTS_PACKAGE, 0)
+                true
+            }.getOrDefault(false)
+            tts = if (googleInstalled) {
+                TextToSpeech(context.applicationContext, listener, GOOGLE_TTS_PACKAGE)
+            } else {
+                TextToSpeech(context.applicationContext, listener)
             }
         }.onFailure {
             Log.w(TAG, "TextToSpeech unavailable: ${it.message}")
@@ -334,6 +347,14 @@ class AudioController(private val context: Context) {
         if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
             Log.w(TAG, "Locale $locale missing/unsupported (code=$langResult), falling back to default")
             engine.setLanguage(Locale.getDefault())
+        } else {
+            // Prefer the highest-quality local neural voice for IT/EN when Google Neural TTS exposes voices.
+            runCatching {
+                val bestVoice = engine.voices
+                    ?.filter { !it.isNetworkConnectionRequired && it.locale?.language.equals(locale.language, ignoreCase = true) }
+                    ?.maxByOrNull { it.quality }
+                if (bestVoice != null) engine.voice = bestVoice
+            }
         }
         engine.setSpeechRate(1.05f)
         requestSpeechFocus()
@@ -407,5 +428,6 @@ class AudioController(private val context: Context) {
 
     companion object {
         private const val TAG = "AudioController"
+        private const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
     }
 }

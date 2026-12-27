@@ -79,11 +79,16 @@ class Sr116ProtocolTest {
     fun defaultsMatchUserPriorityAndRoutingSpec() {
         val defaults = PlatformSettings()
         assertEquals(
-            listOf(VoicePlatformId.PASEO, VoicePlatformId.PHONE_ASSISTANT, VoicePlatformId.GEMINI_API, VoicePlatformId.TASKER_INTENT),
+            listOf(VoicePlatformId.PASEO, VoicePlatformId.PHONE_ASSISTANT, VoicePlatformId.ASSISTANT_AUDIO, VoicePlatformId.GEMINI_API),
             defaults.platformPriority,
         )
-        assertFalse(defaults.taskerInputEnabled)
-        assertEquals("com.ringly.VOICE_INPUT", RingForegroundService.ACTION_TASKER_VOICE_INPUT)
+        assertFalse(defaults.assistantAudioEnabled)
+        assertEquals(
+            "perche'%scosi'%se'%spiu'%sveloce",
+            com.ringly.app.input.ShizukuGrantUserService.encodeForInputText("perché così è più veloce"),
+        )
+        assertEquals("it-IT", com.ringly.app.audio.PhoneSpeechTranscriber.resolveLanguageTag("it"))
+        assertEquals("en-US", com.ringly.app.audio.PhoneSpeechTranscriber.resolveLanguageTag("en"))
         assertEquals(
             listOf(MicSourceId.RING, MicSourceId.EARBUDS, MicSourceId.PHONE),
             defaults.micInputOrder,

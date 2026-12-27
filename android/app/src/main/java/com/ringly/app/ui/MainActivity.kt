@@ -117,6 +117,7 @@ class MainActivity : AppCompatActivity() {
     private var tvGeminiThinkingVal: TextView? = null
     private var tvGeminiTestStatus: TextView? = null
     private var btnAssistantShizuku: Button? = null
+    private var btnAssistantAudioOverlay: Button? = null
     private val platformSwitches = HashMap<VoicePlatformId, Switch>()
 
     // Tab 1: Orbit
@@ -752,6 +753,7 @@ class MainActivity : AppCompatActivity() {
         tvGeminiThinkingVal = null
         tvGeminiTestStatus = null
         btnAssistantShizuku = null
+        btnAssistantAudioOverlay = null
 
         normalized.forEachIndexed { idx, plat ->
             val card = makeCard(topMarginDp = 10)
@@ -806,8 +808,8 @@ class MainActivity : AppCompatActivity() {
                     val updated = when (plat) {
                         VoicePlatformId.PASEO -> cur.copy(paseoEnabled = checked)
                         VoicePlatformId.PHONE_ASSISTANT -> cur.copy(phoneAssistantEnabled = checked)
+                        VoicePlatformId.ASSISTANT_AUDIO -> cur.copy(assistantAudioEnabled = checked)
                         VoicePlatformId.GEMINI_API -> cur.copy(geminiApiEnabled = checked)
-                        VoicePlatformId.TASKER_INTENT -> cur.copy(taskerInputEnabled = checked)
                     }
                     RingForegroundService.instance?.updateSettings(updated)
                 }
@@ -930,7 +932,7 @@ class MainActivity : AppCompatActivity() {
                 VoicePlatformId.PHONE_ASSISTANT -> {
                     card.addView(
                         TextView(this).apply {
-                            text = "Triggers your phone's Assistant (Gemini overlay) via Shizuku hardware KEYCODE_ASSIST (219) — works from any app or lock screen with zero overlay flash."
+                            text = "Records from your ring/earbuds/phone mic while holding, stops on release, transcribes with Phone Neural STT (IT / EN), opens Gemini via Shizuku KEYCODE_ASSIST (219), and submits directly into the focused textbar."
                             textSize = 12f
                             setTextColor(COLOR_MUTED)
                             setPadding(0, dp(8), 0, dp(10))
@@ -957,48 +959,33 @@ class MainActivity : AppCompatActivity() {
                     card.addView(asstBtns)
                 }
 
-                VoicePlatformId.TASKER_INTENT -> {
+                VoicePlatformId.ASSISTANT_AUDIO -> {
                     card.addView(
                         TextView(this).apply {
-                            text = "Fires com.ringly.VOICE_INPUT when your ring triggers voice input (or as fallback). Pair with Tasker's Voice Command action to launch Assistant or custom flows."
+                            text = "Opens Gemini's live voice-listening overlay via Activity.showAssist() (v1.2.18 method). Android routes live mic audio from earbuds or phone mic and submits when you pause speaking (for Smart Ring mic + release-to-send, use Assistant above)."
                             textSize = 12f
                             setTextColor(COLOR_MUTED)
                             setPadding(0, dp(8), 0, dp(10))
                         },
                     )
-                    card.addView(
-                        makeSecondaryButton("Test Tasker Input") {
-                            RingForegroundService.instance?.triggerTaskerVoiceInput(source = "ui_test")
-                            toast("Broadcasted com.ringly.VOICE_INPUT")
-                        },
-                    )
-                    val taskerVoiceGuide = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(dp(12), dp(10), dp(12), dp(10))
-                        background = makeRoundedRect(COLOR_INPUT, COLOR_CARD_BORDER, 12)
-                        addView(
-                            TextView(this@MainActivity).apply {
-                                text = "TASKER VOICE COMMAND SETUP"
-                                textSize = 10.5f
-                                setTextColor(COLOR_CYAN)
-                                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                                letterSpacing = 0.08f
-                            },
-                        )
-                        addView(
-                            TextView(this@MainActivity).apply {
-                                text = "1. Open Tasker → Profiles → + → Event → System → Intent Received\n" +
-                                    "2. Set Action to com.ringly.VOICE_INPUT (leave other fields blank)\n" +
-                                    "3. Link a Task → + → App → Voice Command (opens Assistant)\n" +
-                                    "4. Ensure Tasker has Display over other apps enabled for background launch"
-                                textSize = 11.5f
-                                setTextColor(COLOR_MUTED)
-                                setLineSpacing(dp(2).toFloat(), 1.15f)
-                                setPadding(0, dp(4), 0, 0)
-                            },
-                        )
+                    val audioAsstBtns = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                     }
-                    card.addView(taskerVoiceGuide, marginLp(top = 8))
+                    val overlayBtn = makeGradientButton("Overlay Perm", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+                        openOverlayPermissionSettings()
+                    }
+                    btnAssistantAudioOverlay = overlayBtn
+                    audioAsstBtns.addView(overlayBtn, weightLp(1f, right = 6))
+                    audioAsstBtns.addView(
+                        makeSecondaryButton("Test Assistant Audio") {
+                            val summary = RingForegroundService.instance?.launchAssistantAudioOverlay(callerActivity = this)
+                                ?: "Service not ready"
+                            toast(summary)
+                        },
+                        weightLp(1f),
+                    )
+                    card.addView(audioAsstBtns)
                 }
 
                 VoicePlatformId.GEMINI_API -> {
@@ -1059,6 +1046,14 @@ class MainActivity : AppCompatActivity() {
                     tvGeminiThinkingVal = gtVal
                     card.addView(gmRow, marginLp(top = 4))
                     card.addView(gtRow, marginLp(top = 8))
+                    card.addView(
+                        TextView(this).apply {
+                            text = "Voice Synthesis: Phone Neural TTS (IT / EN, Google Speech Services)"
+                            textSize = 11.5f
+                            setTextColor(COLOR_MUTED)
+                            setPadding(dp(2), dp(8), dp(2), 0)
+                        },
+                    )
                 }
             }
 
@@ -1966,8 +1961,8 @@ class MainActivity : AppCompatActivity() {
 
             platformSwitches[VoicePlatformId.PASEO]?.isChecked = st.settings.paseoEnabled
             platformSwitches[VoicePlatformId.PHONE_ASSISTANT]?.isChecked = st.settings.phoneAssistantEnabled
+            platformSwitches[VoicePlatformId.ASSISTANT_AUDIO]?.isChecked = st.settings.assistantAudioEnabled
             platformSwitches[VoicePlatformId.GEMINI_API]?.isChecked = st.settings.geminiApiEnabled
-            platformSwitches[VoicePlatformId.TASKER_INTENT]?.isChecked = st.settings.taskerInputEnabled
 
             btnAssistantShizuku?.let { btn ->
                 val shizukuOk = ShizukuPermissionHelper.isShizukuReady()
@@ -1980,6 +1975,11 @@ class MainActivity : AppCompatActivity() {
                     else -> "Install Shizuku"
                 }
                 styleConnectButton(btn, connected = shizukuOk)
+            }
+            btnAssistantAudioOverlay?.let { btn ->
+                val overlayOk = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(st.overlayPermissionGranted)
+                btn.text = if (overlayOk) "Overlay OK" else "Overlay Perm"
+                styleConnectButton(btn, connected = overlayOk)
             }
 
             tvPaseoStatus?.apply {

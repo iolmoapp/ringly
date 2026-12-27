@@ -6,4 +6,5 @@ interface IShizukuGrantService {
     void exit() = 1;
     String grantReadLogs() = 2;
     String sendAssistKeyEvent(int keyCode) = 3;
+    String submitAssistText(String text) = 4;
 }

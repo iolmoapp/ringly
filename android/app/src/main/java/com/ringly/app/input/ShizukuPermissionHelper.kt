@@ -248,4 +248,90 @@ object ShizukuPermissionHelper {
             finish(false, "Shizuku bind failed: ${err.message ?: err.javaClass.simpleName}")
         }
     }
+
+    /**
+     * Opens Gemini overlay via KEYCODE_ASSIST (219), types the transcribed text into the
+     * already-focused textbar, and presses KEYCODE_ENTER (66) via Shizuku.
+     */
+    fun submitAssistTextViaShizuku(
+        text: String,
+        onComplete: (ok: Boolean, message: String) -> Unit,
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) {
+            mainHandler.post { onComplete(false, "Empty transcript") }
+            return
+        }
+        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (!binderAlive) {
+            mainHandler.post { onComplete(false, "Shizuku not running") }
+            return
+        }
+        val permGranted = runCatching {
+            !Shizuku.isPreV11() && Shizuku.getVersion() >= 11 &&
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (!permGranted) {
+            mainHandler.post { onComplete(false, "Shizuku permission not granted") }
+            return
+        }
+
+        val args = Shizuku.UserServiceArgs(
+            ComponentName(BuildConfig.APPLICATION_ID, ShizukuGrantUserService::class.java.name),
+        )
+            .daemon(false)
+            .processNameSuffix("shizuku_grant")
+            .debuggable(BuildConfig.DEBUG)
+            .version(BuildConfig.VERSION_CODE)
+
+        val finished = AtomicBoolean(false)
+        lateinit var connection: ServiceConnection
+
+        fun finish(ok: Boolean, message: String) {
+            if (!finished.compareAndSet(false, true)) return
+            mainHandler.post { onComplete(ok, message) }
+        }
+
+        val timeoutRunnable = Runnable {
+            runCatching { Shizuku.unbindUserService(args, connection, true) }
+            finish(false, "Shizuku Assistant submit timed out")
+        }
+
+        connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                if (binder == null || !binder.pingBinder()) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    runCatching { Shizuku.unbindUserService(args, this, true) }
+                    finish(false, "Shizuku binder unavailable")
+                    return
+                }
+                Thread({
+                    val raw = try {
+                        val svc = IShizukuGrantService.Stub.asInterface(binder)
+                        svc.submitAssistText(clean) ?: "ERR: empty response"
+                    } catch (err: Throwable) {
+                        "ERR: ${err.message ?: err.javaClass.simpleName}"
+                    } finally {
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        runCatching { Shizuku.unbindUserService(args, this, true) }
+                    }
+                    if (raw == "OK") {
+                        finish(true, "Sent to Assistant: \"$clean\"")
+                    } else {
+                        finish(false, raw)
+                    }
+                }, "Ringly-ShizukuAssistText").start()
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {}
+        }
+
+        mainHandler.postDelayed(timeoutRunnable, 8_000L)
+        runCatching {
+            Shizuku.bindUserService(args, connection)
+        }.onFailure { err ->
+            mainHandler.removeCallbacks(timeoutRunnable)
+            finish(false, "Shizuku bind failed: ${err.message ?: err.javaClass.simpleName}")
+        }
+    }
 }

@@ -39,9 +39,14 @@
         <package android:name="com.google.android.googlequicksearchbox" />
         <package android:name="com.google.android.apps.bard" />
         <package android:name="com.google.android.apps.googleassistant" />
+        <package android:name="com.google.android.tts" />
+        <package android:name="com.google.android.as" />
         <package android:name="net.dinglisch.android.taskerm" />
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
         </intent>
         <intent>
             <action android:name="android.speech.action.WEB_SEARCH" />
@@ -87,6 +92,14 @@
                 <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".ui.AssistantTrampolineActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Ringly.Translucent" />
 
         <activity-alias
             android:name="ViewPermissionUsageActivity"

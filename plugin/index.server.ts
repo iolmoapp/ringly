@@ -7,13 +7,14 @@ import {
   pttTurnRpc,
   ringlyCommandRpc,
   ringlyEventsSub,
-  ringlyGemSyncAccountsRpc,
   ringlyHealthSummaryRpc,
   ringlyHealthSyncRpc,
+  ringlyMcpslyExportRpc,
   ringlyProvidersListRpc,
   ringlySettings,
   ringlySettingsGetRpc,
   ringlySettingsUpdateRpc,
+  ringlySkillslyExportRpc,
   ringlyStatusRpc,
   ringlySynthesizeRpc,
   type RinglyConfig,
@@ -27,7 +28,7 @@ import {
   listAvailableModels,
   resolveOrchestratorProvider,
 } from "./server/orchestrator";
-import { exportGemAccountsForPairedPhone } from "./server/gem-accounts";
+import { exportMcpsFromMcpsly, exportSkillsFromSkillsly } from "./server/paseo-imports";
 import { getCachedTurn, handlePttTurn, startAsyncPttTurn } from "./server/ptt";
 import {
   checkSpeechStatus,
@@ -40,8 +41,9 @@ import {
   getRecentTurns,
   getSavedOrchestratorAgentId,
   getSyncedSettings,
+  markOrchestratorTurnFinished,
+  markOrchestratorTurnStarted,
   syncHealthBatch,
-  touchOrchestratorActivity,
   updateSyncedSettings,
 } from "./server/store";
 
@@ -102,17 +104,17 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
-  // Reset the auto-archive countdown whenever the user interacts with the Ringly session directly in Paseo too.
+  // Pause idle countdown while a turn is running; start the countdown strictly after the agent finishes its last message.
   server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
     cachedPaseo = paseo;
     if (agent.id === getSavedOrchestratorAgentId()) {
-      touchOrchestratorActivity(agent.id);
+      markOrchestratorTurnStarted(agent.id);
     }
   });
   server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
     cachedPaseo = paseo;
     if (agent.id === getSavedOrchestratorAgentId()) {
-      touchOrchestratorActivity(agent.id);
+      markOrchestratorTurnFinished(agent.id);
     }
   });
 
@@ -212,8 +214,12 @@ export default function contribute(server: PluginServerContext) {
     return listAvailableModels(paseo, config);
   });
 
-  server.handle(ringlyGemSyncAccountsRpc, async () => {
-    return { accounts: exportGemAccountsForPairedPhone() };
+  server.handle(ringlySkillslyExportRpc, async () => {
+    return exportSkillsFromSkillsly();
+  });
+
+  server.handle(ringlyMcpslyExportRpc, async () => {
+    return exportMcpsFromMcpsly();
   });
 
   server.handle(ringlySynthesizeRpc, async ({ text, speed }) => {

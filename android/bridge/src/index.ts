@@ -10,7 +10,8 @@ declare global {
       onPttCompleted(payloadJson: string): void;
       onHealthSynced(payloadJson: string): void;
       onPaseoModels(payloadJson: string): void;
-      onGemAccountsSynced(payloadJson: string): void;
+      onSkillsImportedFromPaseo(payloadJson: string): void;
+      onMcpsImportedFromPaseo(payloadJson: string): void;
       onRemoteSettingsSynced(payloadJson: string, source: string): void;
       onRingCommand(command: string): void;
       onLog(level: string, message: string): void;
@@ -219,7 +220,6 @@ const bridgeApi = {
       if (state.status === "connected") {
         attachEvents(c);
         void this.listModels();
-        void this.syncGemAccounts();
       }
     });
 
@@ -229,7 +229,6 @@ const bridgeApi = {
       emitState("connected", parsed.label);
       attachEvents(c);
       void this.listModels();
-      void this.syncGemAccounts();
       emitLog("info", `Connected (${parsed.label})`);
       return true;
     } catch (err) {
@@ -322,13 +321,23 @@ const bridgeApi = {
     }
   },
 
-  async syncGemAccounts() {
+  async importSkillsFromPaseo() {
     if (!client) return;
     try {
-      const res = await client.invokePluginRpc("ringly", "ringly.gem.sync_accounts", {});
-      window.AndroidBridge?.onGemAccountsSynced(JSON.stringify(res));
+      const res = await client.invokePluginRpc("ringly", "ringly.skillsly.export", {});
+      window.AndroidBridge?.onSkillsImportedFromPaseo(JSON.stringify(res));
     } catch (err) {
-      emitLog("warn", `syncGemAccounts failed: ${String(err)}`);
+      emitLog("warn", `importSkillsFromPaseo failed: ${String(err)}`);
+    }
+  },
+
+  async importMcpsFromPaseo() {
+    if (!client) return;
+    try {
+      const res = await client.invokePluginRpc("ringly", "ringly.mcpsly.export", {});
+      window.AndroidBridge?.onMcpsImportedFromPaseo(JSON.stringify(res));
+    } catch (err) {
+      emitLog("warn", `importMcpsFromPaseo failed: ${String(err)}`);
     }
   },
 

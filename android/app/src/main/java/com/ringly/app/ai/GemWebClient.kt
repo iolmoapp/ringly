@@ -265,6 +265,7 @@ object GemWebClient {
     fun cleanForSpeech(markdown: String, maxChars: Int = 900): String {
         var s = markdown.trim()
         if (s.isEmpty()) return ""
+        s = s.replace(Regex("<gem_tool_call_[a-f0-9]+>[\\s\\S]*?</gem_tool_call_[a-f0-9]+>", RegexOption.IGNORE_CASE), " ")
         s = s.replace(Regex("```[\\s\\S]*?```"), " ")
         s = s.replace(Regex("!\\[[^\\]]*]\\([^)]*\\)"), "")
         s = s.replace(Regex("\\[([^\\]]+)]\\([^)]*\\)"), "$1")
@@ -1334,5 +1335,140 @@ object GemWebClient {
         val cleanId = conversationId.trim().removePrefix("c_")
         val prefix = if (authuser == "0" || authuser.isBlank()) "" else "/u/$authuser"
         return if (cleanId.isNotEmpty()) "$GEM_ORIGIN$prefix/app/$cleanId" else "$GEM_ORIGIN$prefix/app"
+    }
+
+    /**
+     * Permanently deletes a Gemini Web conversation via BardChatUi `GzXR5e` batchexecute
+     * (exact port of Gem CLI protocol.mjs deleteGeminiWebConversation).
+     */
+    fun deleteGeminiWebConversation(
+        conversationId: String,
+        cookie: String,
+        slot: String = "0",
+        snlm0e: String = "",
+        bl: String = "",
+        fSid: String = "",
+        rpcPrefix: String = "",
+        sourcePath: String = "/app",
+    ): Boolean {
+        val cleanId = conversationId.trim()
+        if (!Regex("^c_[0-9a-f]{8,}$", RegexOption.IGNORE_CASE).matches(cleanId)) return false
+        if (cookie.isBlank()) return false
+
+        val authuser = (slot.trim().toIntOrNull() ?: 0).coerceAtLeast(0).toString()
+        val defaultPrefix = if (authuser == "0") "" else "/u/$authuser"
+        val prefix = rpcPrefix.trim().ifEmpty { "$defaultPrefix/_/BardChatUi" }
+        val reqid = ((System.currentTimeMillis() % 900_000L) + 100_000L).toString()
+        val qsParams = linkedMapOf(
+            "rpcids" to "GzXR5e",
+            "source-path" to sourcePath.ifBlank { "/app" },
+            "hl" to "en-US",
+            "_reqid" to reqid,
+            "rt" to "c",
+        )
+        if (bl.isNotBlank()) qsParams["bl"] = bl
+        if (fSid.isNotBlank()) qsParams["f.sid"] = fSid
+        val fReq = JSONArray().put(
+            JSONArray().put(
+                JSONArray()
+                    .put("GzXR5e")
+                    .put(JSONArray().put(cleanId).toString())
+                    .put(JSONObject.NULL)
+                    .put("generic"),
+            ),
+        ).toString()
+        val formParams = linkedMapOf("f.req" to fReq)
+        if (snlm0e.isNotBlank()) formParams["at"] = snlm0e
+
+        val res = runCatching {
+            httpRequest(
+                urlStr = "$GEM_ORIGIN$prefix/data/batchexecute?${formEncode(qsParams)}",
+                method = "POST",
+                headers = mapOf(
+                    "Cookie" to cookie,
+                    "X-Goog-AuthUser" to authuser,
+                    "Origin" to GEM_ORIGIN,
+                    "Referer" to "$GEM_ORIGIN$defaultPrefix${sourcePath.ifBlank { "/app" }}",
+                    "X-Same-Domain" to "1",
+                    "Content-Type" to "application/x-www-form-urlencoded;charset=UTF-8",
+                ),
+                body = formEncode(formParams),
+                connectTimeoutMs = 10_000,
+                readTimeoutMs = 10_000,
+            )
+        }.getOrNull() ?: return false
+        if (res.status != 200) return false
+        return res.text.contains(""""wrb.fr","GzXR5e"""") && !res.text.contains("""["er"""")
+    }
+
+    data class ParsedToolCall(
+        val name: String,
+        val arguments: JSONObject,
+    )
+
+    fun generateToolNonce(): String = UUID.randomUUID().toString().replace("-", "").take(8)
+
+    fun buildPromptWithSkillsAndMcp(
+        userPrompt: String,
+        isFirstTurn: Boolean,
+        enabledSkills: List<com.ringly.app.config.GemSkillRecord>,
+        enabledMcps: List<com.ringly.app.config.GemMcpServerRecord>,
+        toolNonce: String?,
+    ): String {
+        val sections = ArrayList<String>()
+
+        if (isFirstTurn && enabledSkills.isNotEmpty()) {
+            val sb = StringBuilder("=== ACTIVE SKILLS ===\nFollow these user skill instructions when relevant:\n")
+            for (skill in enabledSkills.take(12)) {
+                sb.append("\n## Skill: ").append(skill.name)
+                if (skill.description.isNotBlank()) sb.append(" — ").append(skill.description)
+                sb.append('\n').append(skill.content.trim().take(4000)).append('\n')
+            }
+            sb.append("=== END SKILLS ===")
+            sections.add(sb.toString())
+        }
+
+        if (enabledMcps.isNotEmpty() && !toolNonce.isNullOrBlank()) {
+            val openTag = "<gem_tool_call_$toolNonce>"
+            val closeTag = "</gem_tool_call_$toolNonce>"
+            val serversList = enabledMcps.joinToString("\n") { s ->
+                val desc = if (s.description.isNotBlank()) " — ${s.description}" else ""
+                "- ${s.name} (${s.transport.uppercase()}): ${s.url}$desc"
+            }
+            sections.add(
+                """
+                === CLIENT MCP TOOLS ===
+                You have live access to these remote MCP servers via the user's phone:
+                $serversList
+
+                Available tool calls:
+                1. {"name":"mcp_list_tools","arguments":{"server":"<server_name>"}}
+                2. {"name":"mcp_call_tool","arguments":{"server":"<server_name>","tool":"<tool_name>","arguments":{...}}}
+
+                Only emit tool calls when you actually need data/actions from one of these servers.
+                Format EVERY tool call strictly as: $openTag{"name":"...","arguments":{...}}$closeTag
+                Do NOT wrap tool calls in markdown code fences. After emitting tool call(s), stop and wait for tool results.
+                === END CLIENT MCP TOOLS ===
+                """.trimIndent(),
+            )
+        }
+
+        sections.add(userPrompt.trim())
+        return sections.joinToString("\n\n")
+    }
+
+    fun extractToolCalls(text: String, nonce: String): List<ParsedToolCall> {
+        if (nonce.isBlank()) return emptyList()
+        val re = Regex("""<gem_tool_call_${Regex.escape(nonce)}>\s*([\s\S]*?)\s*</gem_tool_call_${Regex.escape(nonce)}>""")
+        val out = ArrayList<ParsedToolCall>()
+        for (m in re.findAll(text)) {
+            val rawJson = m.groupValues[1].trim()
+            val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: continue
+            val name = obj.optString("name", "").trim()
+            if (name.isEmpty()) continue
+            val args = obj.optJSONObject("arguments") ?: JSONObject()
+            out.add(ParsedToolCall(name, args))
+        }
+        return out
     }
 }

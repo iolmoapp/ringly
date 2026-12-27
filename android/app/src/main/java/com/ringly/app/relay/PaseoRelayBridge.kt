@@ -47,8 +47,11 @@ class PaseoRelayBridge(
             models: List<PaseoModelOption>,
             accounts: List<PaseoAccountOption>,
             projects: List<PaseoProjectOption>,
+            skillslyInstalled: Boolean,
+            mcpslyInstalled: Boolean,
         )
-        fun onGemAccountsSynced(payloadJson: String)
+        fun onSkillsImportedFromPaseo(payloadJson: String)
+        fun onMcpsImportedFromPaseo(payloadJson: String)
         fun onRemoteSettingsSynced(settingsJson: String, source: String)
         fun onRingCommand(command: String)
         fun onBridgeLog(level: String, message: String)
@@ -129,9 +132,15 @@ class PaseoRelayBridge(
         }
     }
 
-    fun syncGemAccounts() {
+    fun importSkillsFromPaseo() {
         mainHandler.post {
-            webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.syncGemAccounts();", null)
+            webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.importSkillsFromPaseo();", null)
+        }
+    }
+
+    fun importMcpsFromPaseo() {
+        mainHandler.post {
+            webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.importMcpsFromPaseo();", null)
         }
     }
 
@@ -266,7 +275,7 @@ class PaseoRelayBridge(
                     audioBase64 = ev.optString("audioBase64", ""),
                     mimeType = ev.optString("mimeType", "audio/wav"),
                     durationMs = ev.optInt("durationMs", 0),
-                    error = if (turn.isNull("error")) null else turn.optString("error", null),
+                    error = if (turn.isNull("error")) null else turn.optString("error", "").ifBlank { null },
                 )
             }.onFailure { err ->
                 Log.e(TAG, "Failed parsing ptt_completed JSON", err)
@@ -346,15 +355,22 @@ class PaseoRelayBridge(
                         )
                     }
                 }
-                listener.onPaseoModels(defaultProv, list, accounts, projects)
+                val skillslyInstalled = root.optBoolean("skillslyInstalled", false)
+                val mcpslyInstalled = root.optBoolean("mcpslyInstalled", false)
+                listener.onPaseoModels(defaultProv, list, accounts, projects, skillslyInstalled, mcpslyInstalled)
             }.onFailure { err ->
                 Log.w(TAG, "Failed parsing Paseo models JSON: ${err.message}")
             }
         }
 
         @JavascriptInterface
-        fun onGemAccountsSynced(payloadJson: String) {
-            listener.onGemAccountsSynced(payloadJson)
+        fun onSkillsImportedFromPaseo(payloadJson: String) {
+            listener.onSkillsImportedFromPaseo(payloadJson)
+        }
+
+        @JavascriptInterface
+        fun onMcpsImportedFromPaseo(payloadJson: String) {
+            listener.onMcpsImportedFromPaseo(payloadJson)
         }
 
         @JavascriptInterface

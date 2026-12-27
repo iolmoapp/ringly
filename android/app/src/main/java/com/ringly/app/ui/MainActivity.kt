@@ -54,6 +54,8 @@ import androidx.core.content.ContextCompat
 import androidx.health.connect.client.PermissionController
 import androidx.lifecycle.lifecycleScope
 import com.ringly.app.ai.GemWebClient
+import com.ringly.app.config.GemMcpServerRecord
+import com.ringly.app.config.GemSkillRecord
 import com.ringly.app.config.GestureAction
 import com.ringly.app.config.MicSourceId
 import com.ringly.app.config.RinglySettingsStore
@@ -114,12 +116,18 @@ class MainActivity : AppCompatActivity() {
     private var rowPaseoIdleAction: View? = null
     private var tvPaseoIdleActionVal: TextView? = null
     private var tvGemStatus: TextView? = null
-    private var btnGemSync: Button? = null
+    private var btnGemSignIn: Button? = null
     private var tvGemAccountVal: TextView? = null
     private var tvGemModelVal: TextView? = null
     private var tvGemThinkingVal: TextView? = null
     private var tvGemIdleResetVal: TextView? = null
+    private var tvGemSkillsVal: TextView? = null
+    private var tvGemMcpsVal: TextView? = null
     private var btnGemOpenChat: Button? = null
+    private var activeSkillsDialogRefresher: (() -> Unit)? = null
+    private var lastSkillsDialogSig: String = ""
+    private var activeMcpsDialogRefresher: (() -> Unit)? = null
+    private var lastMcpsDialogSig: String = ""
     private val platformSwitches = HashMap<VoicePlatformId, Switch>()
 
     // Tab 1: Orbit
@@ -686,11 +694,13 @@ class MainActivity : AppCompatActivity() {
         rowPaseoIdleAction = null
         tvPaseoIdleActionVal = null
         tvGemStatus = null
-        btnGemSync = null
+        btnGemSignIn = null
         tvGemAccountVal = null
         tvGemModelVal = null
         tvGemThinkingVal = null
         tvGemIdleResetVal = null
+        tvGemSkillsVal = null
+        tvGemMcpsVal = null
         btnGemOpenChat = null
 
         normalized.forEachIndexed { idx, plat ->
@@ -867,7 +877,7 @@ class MainActivity : AppCompatActivity() {
 
                 VoicePlatformId.GEMINI_ASSISTANT -> {
                     val statusTv = TextView(this).apply {
-                        text = "Sync accounts from Paseo or paste Cookie / cURL"
+                        text = "Sign in with Google on phone — works offline without Paseo"
                         textSize = 12.5f
                         setTextColor(COLOR_GREY_OFF)
                         setPadding(0, dp(8), 0, dp(8))
@@ -879,11 +889,15 @@ class MainActivity : AppCompatActivity() {
                         orientation = LinearLayout.HORIZONTAL
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                     }
-                    val syncBtn = makeGradientButton("Sync Accounts", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
-                        RingForegroundService.instance?.syncGemAccountsFromPaseo()
+                    val signInBtn = makeGradientButton("Sign in Account", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+                        val intent = Intent(this, GemLoginActivity::class.java).putExtra(
+                            GemLoginActivity.EXTRA_ADD_ACCOUNT,
+                            latestState.gemAccounts.isNotEmpty(),
+                        )
+                        startActivity(intent)
                     }
-                    btnGemSync = syncBtn
-                    authBtns.addView(syncBtn, weightLp(1.1f, right = 6))
+                    btnGemSignIn = signInBtn
+                    authBtns.addView(signInBtn, weightLp(1.15f, right = 6))
                     authBtns.addView(
                         makeSecondaryButton("Paste Cookie") {
                             showGemCookieImportDialog()
@@ -892,7 +906,7 @@ class MainActivity : AppCompatActivity() {
                     )
                     card.addView(authBtns)
 
-                    val (gaRow, gaVal) = makePickerRow("Gemini Account", "Auto") {
+                    val (gaRow, gaVal) = makePickerRow("Gemini Account (phone-only)", "Auto") {
                         showGemAccountPicker()
                     }
                     val (gmRow, gmVal) = makePickerRow("Gemini Model", "Auto") {
@@ -901,18 +915,28 @@ class MainActivity : AppCompatActivity() {
                     val (gtRow, gtVal) = makePickerRow("Gemini Thinking Level", "Auto") {
                         showGemThinkingPicker()
                     }
-                    val (giRow, giVal) = makePickerRow("Idle Chat Reset", formatAutoArchive(30)) {
+                    val (giRow, giVal) = makePickerRow("Idle Chat Reset (deletes old chat)", "${formatAutoArchive(30)} (deletes chat)") {
                         showGemIdleResetPicker()
+                    }
+                    val (gsRow, gsVal) = makePickerRow("Skills (Markdown instructions)", "None · tap to add or import") {
+                        showGemSkillsDialog()
+                    }
+                    val (gmcpRow, gmcpVal) = makePickerRow("MCP Servers (Remote HTTP / SSE)", "None · tap to add or import") {
+                        showGemMcpsDialog()
                     }
                     tvGemAccountVal = gaVal
                     tvGemModelVal = gmVal
                     tvGemThinkingVal = gtVal
                     tvGemIdleResetVal = giVal
+                    tvGemSkillsVal = gsVal
+                    tvGemMcpsVal = gmcpVal
 
                     card.addView(gaRow, marginLp(top = 10))
                     card.addView(gmRow, marginLp(top = 8))
                     card.addView(gtRow, marginLp(top = 8))
                     card.addView(giRow, marginLp(top = 8))
+                    card.addView(gsRow, marginLp(top = 8))
+                    card.addView(gmcpRow, marginLp(top = 8))
 
                     val actionBtns = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -929,7 +953,7 @@ class MainActivity : AppCompatActivity() {
                     actionBtns.addView(
                         makeSecondaryButton("New Chat") {
                             RingForegroundService.instance?.resetGeminiAssistantChat()
-                            toast("Next prompt starts a clean Gemini chat")
+                            toast("Deleted old chat — next prompt starts fresh")
                         },
                         weightLp(1f, right = 6),
                     )
@@ -948,7 +972,7 @@ class MainActivity : AppCompatActivity() {
 
                     card.addView(
                         TextView(this).apply {
-                            text = "Voice I/O: Ringly Mic Priority + Phone Neural STT & TTS (IT / EN). Chats stay in your Gemini app history."
+                            text = "Standalone on phone (zero Paseo touch). Uses Ringly Mic Priority + Phone Neural STT & TTS (IT / EN). Idle timer deletes the old session after Gemini's last reply."
                             textSize = 11.5f
                             setTextColor(COLOR_MUTED)
                             setPadding(dp(2), dp(8), dp(2), 0)
@@ -1943,15 +1967,15 @@ class MainActivity : AppCompatActivity() {
             tvGemStatus?.apply {
                 text = st.gemStatusText.ifBlank {
                     if (hasGemAcc) {
-                        "Ready · ${gemAccounts.size} account(s) synced (${selGemAcc?.email.orEmpty()})"
+                        "Ready · ${gemAccounts.size} account(s) on phone (${selGemAcc?.email.orEmpty()})"
                     } else {
-                        "No account synced — connect Paseo or tap Paste Cookie"
+                        "Not signed in — tap Sign in Account or Paste Cookie"
                     }
                 }
                 setTextColor(if (hasGemAcc) COLOR_EMERALD else COLOR_GREY_OFF)
             }
-            btnGemSync?.let { btn ->
-                btn.text = if (hasGemAcc) "Accounts (${gemAccounts.size})" else "Sync Accounts"
+            btnGemSignIn?.let { btn ->
+                btn.text = if (hasGemAcc) "Add Account (${gemAccounts.size})" else "Sign in Account"
                 styleConnectButton(btn, connected = hasGemAcc)
             }
             tvGemAccountVal?.text = when {
@@ -1967,8 +1991,26 @@ class MainActivity : AppCompatActivity() {
             tvGemThinkingVal?.text = RinglySettingsStore.GEM_THINKING_OPTIONS
                 .firstOrNull { it.id == st.settings.gemThinkingLevel }?.label
                 ?: st.settings.gemThinkingLevel.replaceFirstChar { it.uppercase() }
-            tvGemIdleResetVal?.text = formatAutoArchive(st.settings.gemIdleResetMin)
+            tvGemIdleResetVal?.text = if (st.settings.gemIdleResetMin <= 0) {
+                "Never (keep same chat)"
+            } else {
+                "${formatAutoArchive(st.settings.gemIdleResetMin)} (deletes chat)"
+            }
+            val activeSkillsCount = st.gemSkills.count { it.enabled }
+            tvGemSkillsVal?.text = if (st.gemSkills.isEmpty()) {
+                "None · tap to add or import"
+            } else {
+                "$activeSkillsCount active · ${st.gemSkills.size} total"
+            }
+            val activeMcpsCount = st.gemMcps.count { it.enabled }
+            tvGemMcpsVal?.text = if (st.gemMcps.isEmpty()) {
+                "None · tap to add or import"
+            } else {
+                "$activeMcpsCount active · ${st.gemMcps.size} total"
+            }
             btnGemOpenChat?.alpha = if (st.gemActiveConversationId.isNotBlank()) 1f else 0.55f
+            activeSkillsDialogRefresher?.invoke()
+            activeMcpsDialogRefresher?.invoke()
 
             // Tab 1: Orbit
             saturnRingView.connected = st.ringConnected
@@ -2585,11 +2627,716 @@ class MainActivity : AppCompatActivity() {
             ids.add(acc.id)
             labels.add(acc.email)
         }
+        if (accounts.isNotEmpty()) {
+            ids.add("__remove__")
+            labels.add("Remove an account…")
+        }
         showDarkPicker("Gemini Account") {
             setItems(labels.toTypedArray()) { _, which ->
-                RingForegroundService.instance?.updateSettings(latestState.settings.copy(gemAccountId = ids[which]))
+                val picked = ids[which]
+                if (picked == "__remove__") {
+                    showRemoveGemAccountPicker()
+                } else {
+                    RingForegroundService.instance?.updateSettings(latestState.settings.copy(gemAccountId = picked))
+                }
             }
         }
+    }
+
+    private fun showRemoveGemAccountPicker() {
+        val accounts = latestState.gemAccounts
+        if (accounts.isEmpty()) return
+        val labels = accounts.map { it.email }.toTypedArray()
+        showDarkPicker("Remove Gemini Account") {
+            setItems(labels) { _, which ->
+                val acc = accounts[which]
+                RingForegroundService.instance?.removeGemAccount(acc.id)
+                toast("Removed ${acc.email}")
+            }
+        }
+    }
+
+    private fun showGemSkillsDialog() {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = makeRoundedRect(COLOR_CARD, COLOR_TEAL_BORDER, 20)
+        }
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(
+            TextView(this).apply {
+                text = "Gemini Skills"
+                textSize = 17f
+                setTextColor(COLOR_TEXT)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            },
+        )
+        head.addView(
+            makeSecondaryButton("Close") { dialog.dismiss() }.apply {
+                minHeight = dp(34)
+                minimumHeight = dp(34)
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+            },
+        )
+        root.addView(head)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = marginLp(top = 10)
+        }
+        val btnAdd = makeGradientButton("+ Add Skill", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+            showEditGemSkillDialog(null)
+        }
+        val btnImport = Button(this).apply {
+            text = "Import from Paseo"
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(10), dp(11), dp(10), dp(11))
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            stateListAnimator = null
+            setOnClickListener {
+                if (latestState.relayState == "connected" && latestState.paseoSkillslyInstalled) {
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    val msg = RingForegroundService.instance?.importSkillsFromPaseo() ?: "Service unavailable"
+                    toast(msg)
+                }
+            }
+        }
+        btnRow.addView(btnAdd, weightLp(1f, right = 6))
+        btnRow.addView(btnImport, weightLp(1.15f))
+        root.addView(btnRow)
+
+        val tvImportHint = TextView(this).apply {
+            textSize = 11.5f
+            setPadding(dp(2), dp(6), dp(2), dp(2))
+        }
+        root.addView(tvImportHint)
+
+        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        fun refreshSkillsDialog(force: Boolean = false) {
+            val st = latestState
+            val canImport = st.relayState == "connected" && st.paseoSkillslyInstalled
+            val sig = buildString {
+                append(canImport).append('|').append(st.relayState).append('|').append(st.paseoSkillslyInstalled).append('|')
+                st.gemSkills.forEach { append(it.id).append(':').append(it.enabled).append(':').append(it.name).append(':').append(it.content.hashCode()).append(';') }
+            }
+            if (!force && sig == lastSkillsDialogSig) return
+            lastSkillsDialogSig = sig
+
+            btnImport.isEnabled = canImport
+            btnImport.isClickable = canImport
+            if (canImport) {
+                btnImport.alpha = 1f
+                btnImport.setTextColor(COLOR_EMERALD)
+                btnImport.background = makeRippleSurface(withAlpha(COLOR_EMERALD, 0x22), COLOR_EMERALD, 13, COLOR_RIPPLE_CYAN)
+                tvImportHint.text = "Paseo Skillsly detected — tap Import from Paseo to copy Markdown skills"
+                tvImportHint.setTextColor(COLOR_EMERALD)
+            } else {
+                btnImport.alpha = 0.45f
+                btnImport.setTextColor(COLOR_GREY_OFF)
+                btnImport.background = makeRoundedRect(COLOR_SURFACE, COLOR_SURFACE_BORDER, 13)
+                tvImportHint.text = if (st.relayState != "connected") {
+                    "Import disabled: connect Paseo Relay (with Skillsly installed)"
+                } else {
+                    "Import disabled: install & enable Skillsly plugin in Paseo"
+                }
+                tvImportHint.setTextColor(COLOR_GREY_OFF)
+            }
+
+            listContainer.removeAllViews()
+            if (st.gemSkills.isEmpty()) {
+                listContainer.addView(
+                    TextView(this).apply {
+                        text = "No skills yet.\nAdd a Markdown skill locally or import from Paseo Skillsly."
+                        textSize = 12.5f
+                        setTextColor(COLOR_MUTED)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(8), dp(22), dp(8), dp(22))
+                    },
+                )
+                return
+            }
+
+            val prevSyncing = syncingControls
+            syncingControls = true
+            try {
+                st.gemSkills.forEach { skill ->
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(12), dp(10), dp(10), dp(10))
+                        background = makeRippleSurface(
+                            COLOR_SURFACE,
+                            if (skill.enabled) COLOR_TEAL_BORDER else COLOR_SURFACE_BORDER,
+                            12,
+                            COLOR_RIPPLE_CYAN,
+                        )
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            showEditGemSkillDialog(skill)
+                        }
+                    }
+
+                    val textCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(8)
+                        }
+                    }
+                    val titleRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    titleRow.addView(
+                        TextView(this).apply {
+                            text = skill.name
+                            textSize = 13.5f
+                            setTextColor(COLOR_TEXT)
+                            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        },
+                    )
+                    titleRow.addView(
+                        TextView(this).apply {
+                            text = if (skill.source == "skillsly") "Skillsly" else "Local"
+                            textSize = 10f
+                            setTextColor(if (skill.source == "skillsly") COLOR_CYAN else COLOR_MUTED)
+                            typeface = Typeface.DEFAULT_BOLD
+                            setPadding(dp(6), dp(2), dp(6), dp(2))
+                            background = makeRoundedRect(
+                                withAlpha(if (skill.source == "skillsly") COLOR_CYAN else COLOR_GREY_OFF, 0x22),
+                                withAlpha(if (skill.source == "skillsly") COLOR_CYAN else COLOR_GREY_OFF, 0x66),
+                                6,
+                            )
+                        },
+                        wrapLp(left = 6),
+                    )
+                    textCol.addView(titleRow)
+                    val snippet = skill.description.ifBlank { skill.content.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty() }
+                    if (snippet.isNotBlank()) {
+                        textCol.addView(
+                            TextView(this).apply {
+                                text = snippet
+                                textSize = 11.5f
+                                setTextColor(COLOR_MUTED)
+                                maxLines = 2
+                                ellipsize = TextUtils.TruncateAt.END
+                                setPadding(0, dp(3), 0, 0)
+                            },
+                        )
+                    }
+
+                    val sw = makeStyledSwitch { checked ->
+                        if (!syncingControls) {
+                            RingForegroundService.instance?.toggleGemSkill(skill.id, checked)
+                        }
+                    }.apply { isChecked = skill.enabled }
+
+                    val delBtn = makeSmallIconButton("✕", enabled = true) {
+                        RingForegroundService.instance?.deleteGemSkill(skill.id)
+                        toast("Removed skill ${skill.name}")
+                    }
+
+                    row.addView(textCol)
+                    row.addView(sw, wrapLp(right = 4))
+                    row.addView(delBtn)
+                    listContainer.addView(row, marginLp(top = 8))
+                }
+            } finally {
+                syncingControls = prevSyncing
+            }
+        }
+
+        val scroll = ScrollView(this).apply {
+            addView(listContainer)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.44f).toInt(),
+            ).apply { topMargin = dp(6) }
+        }
+        root.addView(scroll)
+
+        lastSkillsDialogSig = ""
+        activeSkillsDialogRefresher = { refreshSkillsDialog(force = false) }
+        refreshSkillsDialog(force = true)
+
+        dialog.setOnDismissListener {
+            activeSkillsDialogRefresher = null
+            lastSkillsDialogSig = ""
+        }
+        dialog.setContentView(root)
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        dialog.show()
+    }
+
+    private fun showEditGemSkillDialog(existing: GemSkillRecord?) {
+        val etName = makeEditText("Skill name (e.g. concise-italian)", password = false).apply {
+            setText(existing?.name.orEmpty())
+        }
+        val etDesc = makeEditText("Short description (optional)", password = false).apply {
+            setText(existing?.description.orEmpty())
+        }
+        val etContent = makeEditText("Markdown instructions injected into Gemini Assistant…", password = false).apply {
+            isSingleLine = false
+            minLines = 5
+            maxLines = 10
+            gravity = Gravity.TOP or Gravity.START
+            setText(existing?.content.orEmpty())
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(6))
+            addView(etName)
+            addView(etDesc, marginLp(top = 8))
+            addView(etContent, marginLp(top = 8))
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(if (existing == null) "Add Gemini Skill" else "Edit Skill")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val name = etName.text.toString().trim()
+                val content = etContent.text.toString().trim()
+                if (name.isEmpty() || content.isEmpty()) {
+                    toast("Name and instructions are required")
+                    return@setPositiveButton
+                }
+                val id = existing?.id ?: "skill:${name.lowercase().replace(Regex("[^a-z0-9._-]+"), "_")}_${System.currentTimeMillis() % 10000}"
+                RingForegroundService.instance?.upsertGemSkill(
+                    GemSkillRecord(
+                        id = id,
+                        name = name,
+                        description = etDesc.text.toString().trim(),
+                        content = content,
+                        enabled = existing?.enabled ?: true,
+                        source = existing?.source ?: "local",
+                    ),
+                )
+                toast("Saved skill $name")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showGemMcpsDialog() {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = makeRoundedRect(COLOR_CARD, COLOR_TEAL_BORDER, 20)
+        }
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(
+            TextView(this).apply {
+                text = "Gemini MCP Servers"
+                textSize = 17f
+                setTextColor(COLOR_TEXT)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            },
+        )
+        head.addView(
+            makeSecondaryButton("Close") { dialog.dismiss() }.apply {
+                minHeight = dp(34)
+                minimumHeight = dp(34)
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+            },
+        )
+        root.addView(head)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = marginLp(top = 10)
+        }
+        val btnAdd = makeGradientButton("+ Add MCP", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+            showEditGemMcpDialog(null)
+        }
+        val btnImport = Button(this).apply {
+            text = "Import from Paseo"
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(dp(10), dp(11), dp(10), dp(11))
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            stateListAnimator = null
+            setOnClickListener {
+                if (latestState.relayState == "connected" && latestState.paseoMcpslyInstalled) {
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    val msg = RingForegroundService.instance?.importMcpsFromPaseo() ?: "Service unavailable"
+                    toast(msg)
+                }
+            }
+        }
+        btnRow.addView(btnAdd, weightLp(1f, right = 6))
+        btnRow.addView(btnImport, weightLp(1.15f))
+        root.addView(btnRow)
+
+        val tvImportHint = TextView(this).apply {
+            textSize = 11.5f
+            setPadding(dp(2), dp(6), dp(2), dp(2))
+        }
+        root.addView(tvImportHint)
+
+        val tvTestStatus = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(COLOR_CYAN)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = makeRoundedRect(COLOR_INPUT, COLOR_CARD_BORDER, 10)
+            visibility = View.GONE
+        }
+        root.addView(tvTestStatus, marginLp(top = 6))
+
+        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        fun refreshMcpsDialog(force: Boolean = false) {
+            val st = latestState
+            val canImport = st.relayState == "connected" && st.paseoMcpslyInstalled
+            val svc = RingForegroundService.instance
+            val sig = buildString {
+                append(canImport).append('|').append(st.relayState).append('|').append(st.paseoMcpslyInstalled)
+                append('|').append(st.gemMcpTestStatus).append('|')
+                st.gemMcps.forEach {
+                    val hasAuth = svc?.getGemMcpAuthHeader(it.id).orEmpty().isNotBlank()
+                    append(it.id).append(':').append(it.enabled).append(':').append(it.url).append(':').append(hasAuth).append(';')
+                }
+            }
+            if (!force && sig == lastMcpsDialogSig) return
+            lastMcpsDialogSig = sig
+
+            btnImport.isEnabled = canImport
+            btnImport.isClickable = canImport
+            if (canImport) {
+                btnImport.alpha = 1f
+                btnImport.setTextColor(COLOR_EMERALD)
+                btnImport.background = makeRippleSurface(withAlpha(COLOR_EMERALD, 0x22), COLOR_EMERALD, 13, COLOR_RIPPLE_CYAN)
+                tvImportHint.text = "Paseo MCPsly detected — imports non-secret remote HTTP/SSE URLs only (add auth tokens locally on phone if required)"
+                tvImportHint.setTextColor(COLOR_EMERALD)
+            } else {
+                btnImport.alpha = 0.45f
+                btnImport.setTextColor(COLOR_GREY_OFF)
+                btnImport.background = makeRoundedRect(COLOR_SURFACE, COLOR_SURFACE_BORDER, 13)
+                tvImportHint.text = if (st.relayState != "connected") {
+                    "Import disabled: connect Paseo Relay (with MCPsly installed)"
+                } else {
+                    "Import disabled: install & enable MCPsly plugin in Paseo"
+                }
+                tvImportHint.setTextColor(COLOR_GREY_OFF)
+            }
+
+            if (st.gemMcpTestStatus.isNotBlank()) {
+                tvTestStatus.text = st.gemMcpTestStatus
+                tvTestStatus.setTextColor(
+                    if (st.gemMcpTestStatus.contains(": OK")) COLOR_EMERALD else COLOR_CYAN,
+                )
+                tvTestStatus.visibility = View.VISIBLE
+            } else {
+                tvTestStatus.visibility = View.GONE
+            }
+
+            listContainer.removeAllViews()
+            if (st.gemMcps.isEmpty()) {
+                listContainer.addView(
+                    TextView(this).apply {
+                        text = "No remote MCP servers yet.\nAdd an HTTP/SSE MCP endpoint locally or import from Paseo MCPsly."
+                        textSize = 12.5f
+                        setTextColor(COLOR_MUTED)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(8), dp(22), dp(8), dp(22))
+                    },
+                )
+                return
+            }
+
+            val prevSyncing = syncingControls
+            syncingControls = true
+            try {
+                st.gemMcps.forEach { server ->
+                    val hasAuth = svc?.getGemMcpAuthHeader(server.id).orEmpty().isNotBlank()
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), dp(10), dp(10), dp(10))
+                        background = makeRippleSurface(
+                            COLOR_SURFACE,
+                            if (server.enabled) COLOR_TEAL_BORDER else COLOR_SURFACE_BORDER,
+                            12,
+                            COLOR_RIPPLE_CYAN,
+                        )
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            showEditGemMcpDialog(server)
+                        }
+                    }
+
+                    val topLine = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val infoCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(8)
+                        }
+                    }
+                    val badgeRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    badgeRow.addView(
+                        TextView(this).apply {
+                            text = server.name
+                            textSize = 13.5f
+                            setTextColor(COLOR_TEXT)
+                            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        },
+                    )
+                    badgeRow.addView(
+                        TextView(this).apply {
+                            text = server.transport.uppercase()
+                            textSize = 9.5f
+                            setTextColor(COLOR_CYAN)
+                            typeface = Typeface.DEFAULT_BOLD
+                            setPadding(dp(5), dp(2), dp(5), dp(2))
+                            background = makeRoundedRect(withAlpha(COLOR_CYAN, 0x22), withAlpha(COLOR_CYAN, 0x66), 6)
+                        },
+                        wrapLp(left = 6),
+                    )
+                    if (hasAuth) {
+                        badgeRow.addView(
+                            TextView(this).apply {
+                                text = "Auth OK"
+                                textSize = 9.5f
+                                setTextColor(COLOR_EMERALD)
+                                typeface = Typeface.DEFAULT_BOLD
+                                setPadding(dp(5), dp(2), dp(5), dp(2))
+                                background = makeRoundedRect(withAlpha(COLOR_EMERALD, 0x22), withAlpha(COLOR_EMERALD, 0x66), 6)
+                            },
+                            wrapLp(left = 5),
+                        )
+                    } else if (server.requiresAuth) {
+                        badgeRow.addView(
+                            TextView(this).apply {
+                                text = "Set Token"
+                                textSize = 9.5f
+                                setTextColor(COLOR_ICE_BLUE)
+                                typeface = Typeface.DEFAULT_BOLD
+                                setPadding(dp(5), dp(2), dp(5), dp(2))
+                                background = makeRoundedRect(withAlpha(COLOR_ICE_BLUE, 0x22), withAlpha(COLOR_ICE_BLUE, 0x66), 6)
+                            },
+                            wrapLp(left = 5),
+                        )
+                    }
+                    infoCol.addView(badgeRow)
+                    infoCol.addView(
+                        TextView(this).apply {
+                            text = server.url
+                            textSize = 11f
+                            setTextColor(COLOR_MUTED)
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            setPadding(0, dp(3), 0, 0)
+                        },
+                    )
+
+                    val sw = makeStyledSwitch { checked ->
+                        if (!syncingControls) {
+                            RingForegroundService.instance?.toggleGemMcp(server.id, checked)
+                        }
+                    }.apply { isChecked = server.enabled }
+
+                    val testBtn = TextView(this).apply {
+                        text = "Test"
+                        textSize = 11.5f
+                        setTextColor(COLOR_CYAN)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(dp(9), dp(5), dp(9), dp(5))
+                        background = makeRippleSurface(withAlpha(COLOR_CYAN, 0x1E), withAlpha(COLOR_CYAN, 0x66), 8, COLOR_RIPPLE_CYAN)
+                        setOnClickListener {
+                            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            RingForegroundService.instance?.testGemMcp(server)
+                        }
+                    }
+
+                    val delBtn = makeSmallIconButton("✕", enabled = true) {
+                        RingForegroundService.instance?.deleteGemMcp(server.id)
+                        toast("Removed MCP ${server.name}")
+                    }
+
+                    topLine.addView(infoCol)
+                    topLine.addView(testBtn, wrapLp(right = 6))
+                    topLine.addView(sw, wrapLp(right = 4))
+                    topLine.addView(delBtn)
+                    row.addView(topLine)
+                    listContainer.addView(row, marginLp(top = 8))
+                }
+            } finally {
+                syncingControls = prevSyncing
+            }
+        }
+
+        val scroll = ScrollView(this).apply {
+            addView(listContainer)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.42f).toInt(),
+            ).apply { topMargin = dp(6) }
+        }
+        root.addView(scroll)
+
+        lastMcpsDialogSig = ""
+        activeMcpsDialogRefresher = { refreshMcpsDialog(force = false) }
+        refreshMcpsDialog(force = true)
+
+        dialog.setOnDismissListener {
+            activeMcpsDialogRefresher = null
+            lastMcpsDialogSig = ""
+        }
+        dialog.setContentView(root)
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        dialog.show()
+    }
+
+    private fun showEditGemMcpDialog(existing: GemMcpServerRecord?) {
+        var selectedTransport = existing?.transport?.takeIf { it == "sse" } ?: "http"
+        val etName = makeEditText("Server name (e.g. cloudflare)", password = false).apply {
+            setText(existing?.name.orEmpty())
+        }
+        val etUrl = makeEditText("Remote MCP URL (https://…)", password = false).apply {
+            setText(existing?.url.orEmpty())
+        }
+        val etDesc = makeEditText("Description (optional)", password = false).apply {
+            setText(existing?.description.orEmpty())
+        }
+        val existingAuth = existing?.let { RingForegroundService.instance?.getGemMcpAuthHeader(it.id).orEmpty() }.orEmpty()
+        val etAuth = makeEditText("Auth token or Header: value (optional, encrypted)", password = true).apply {
+            setText(existingAuth)
+        }
+
+        val transportRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val pillHttp = TextView(this).apply {
+            text = "Streamable HTTP"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        val pillSse = TextView(this).apply {
+            text = "SSE"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        fun styleTransportPills() {
+            val isHttp = selectedTransport == "http"
+            pillHttp.setTextColor(if (isHttp) COLOR_EMERALD else COLOR_MUTED)
+            pillHttp.background = makeRoundedRect(
+                if (isHttp) withAlpha(COLOR_EMERALD, 0x22) else COLOR_SURFACE,
+                if (isHttp) COLOR_EMERALD else COLOR_SURFACE_BORDER,
+                99,
+            )
+            pillSse.setTextColor(if (!isHttp) COLOR_CYAN else COLOR_MUTED)
+            pillSse.background = makeRoundedRect(
+                if (!isHttp) withAlpha(COLOR_CYAN, 0x22) else COLOR_SURFACE,
+                if (!isHttp) COLOR_CYAN else COLOR_SURFACE_BORDER,
+                99,
+            )
+        }
+        pillHttp.setOnClickListener {
+            selectedTransport = "http"
+            styleTransportPills()
+        }
+        pillSse.setOnClickListener {
+            selectedTransport = "sse"
+            styleTransportPills()
+        }
+        styleTransportPills()
+        transportRow.addView(pillHttp, wrapLp(right = 8))
+        transportRow.addView(pillSse)
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(6))
+            addView(etName)
+            addView(transportRow, marginLp(top = 8))
+            addView(etUrl, marginLp(top = 8))
+            addView(etDesc, marginLp(top = 8))
+            addView(etAuth, marginLp(top = 8))
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = "Auth tokens stay encrypted locally on this phone in Android Keystore and are never sent to Paseo."
+                    textSize = 11f
+                    setTextColor(COLOR_MUTED)
+                    setPadding(dp(2), dp(6), dp(2), 0)
+                },
+            )
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(if (existing == null) "Add Remote MCP Server" else "Edit MCP Server")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val name = etName.text.toString().trim()
+                val url = etUrl.text.toString().trim()
+                if (name.isEmpty() || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+                    toast("Enter a valid name and http(s):// MCP URL")
+                    return@setPositiveButton
+                }
+                val authVal = etAuth.text.toString().trim()
+                val id = existing?.id ?: "mcp:${name.lowercase().replace(Regex("[^a-z0-9._-]+"), "_")}_${System.currentTimeMillis() % 10000}"
+                RingForegroundService.instance?.upsertGemMcp(
+                    GemMcpServerRecord(
+                        id = id,
+                        name = name,
+                        transport = selectedTransport,
+                        url = url,
+                        description = etDesc.text.toString().trim(),
+                        enabled = existing?.enabled ?: true,
+                        requiresAuth = existing?.requiresAuth ?: authVal.isNotEmpty(),
+                        source = existing?.source ?: "local",
+                    ),
+                    authHeader = authVal,
+                )
+                toast("Saved MCP server $name")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showGemModelPicker() {
@@ -2623,9 +3370,9 @@ class MainActivity : AppCompatActivity() {
     private fun showGemIdleResetPicker() {
         val opts = RinglySettingsStore.AUTO_ARCHIVE_OPTIONS_MIN
         val labels = opts.map {
-            if (it <= 0) "Never (keep same chat)" else formatAutoArchive(it)
+            if (it <= 0) "Never (keep same chat)" else "${formatAutoArchive(it)} (deletes old chat)"
         }.toTypedArray()
-        showDarkPicker("Idle Chat Reset Timeout") {
+        showDarkPicker("Idle Chat Reset (after Gemini's last reply)") {
             setItems(labels) { _, which ->
                 RingForegroundService.instance?.updateSettings(latestState.settings.copy(gemIdleResetMin = opts[which]))
             }

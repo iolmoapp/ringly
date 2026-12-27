@@ -168,6 +168,18 @@ export const ringDeviceSchema = z.object({
   companionBound: z.boolean().optional(),
   gemAccountCount: z.number().int().min(0).optional(),
   gemActiveEmail: z.string().optional(),
+  gemModelLabel: z.string().optional(),
+  gemAvailableModels: z
+    .array(
+      z.object({
+        id: z.string(),
+        title: z.string(),
+        description: z.string().optional(),
+      }),
+    )
+    .optional(),
+  gemSkillsCount: z.number().int().min(0).optional(),
+  gemMcpCount: z.number().int().min(0).optional(),
   gemLastChatId: z.string().optional(),
   measuringHr: z.boolean().optional(),
   measuringSpo2: z.boolean().optional(),
@@ -410,7 +422,6 @@ export const ringCommandTypeSchema = z.enum([
   "export_health_connect",
   "test_gemini_assistant",
   "new_gem_chat",
-  "sync_gem_accounts",
 ]);
 
 export const ringlyCommandRpc = defineRpc({
@@ -459,39 +470,44 @@ export const paseoProjectSchema = z.object({
 
 export type PaseoProjectOption = z.output<typeof paseoProjectSchema>;
 
-export const gemModelEntrySchema = z.object({
-  id: z.string(),
-  title: z.string(),
-  description: z.string().optional(),
-  mode_category: z.string().optional(),
+export const importedSkillItemSchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  content: z.string(),
+  enabled: z.boolean(),
 });
 
-export type GemModelEntry = z.output<typeof gemModelEntrySchema>;
+export type ImportedSkillItem = z.output<typeof importedSkillItemSchema>;
 
-export const gemAccountCatalogSchema = z.object({
-  id: z.string(),
-  email: z.string(),
-  authuser: z.string(),
-  isDefault: z.boolean(),
-  source: z.enum(["antigravitly", "gem", "local"]),
-  models: z.array(gemModelEntrySchema),
+export const importedMcpItemSchema = z.object({
+  name: z.string(),
+  transport: z.enum(["http", "sse"]),
+  url: z.string(),
+  description: z.string(),
+  enabled: z.boolean(),
+  requiresAuth: z.boolean(),
 });
 
-export type GemAccountCatalog = z.output<typeof gemAccountCatalogSchema>;
+export type ImportedMcpItem = z.output<typeof importedMcpItemSchema>;
 
-export const gemAccountSyncBundleSchema = gemAccountCatalogSchema.extend({
-  cookie: z.string().optional(),
-  sessionState: z.record(z.string(), z.unknown()).optional(),
-});
-
-export type GemAccountSyncBundle = z.output<typeof gemAccountSyncBundleSchema>;
-
-/** Transfers connected Antigravitly / Gem accounts to the paired Ringly Android app over Paseo E2EE. */
-export const ringlyGemSyncAccountsRpc = defineRpc({
-  name: "ringly.gem.sync_accounts",
+/** Explicit user-triggered import of plain Markdown skills from Skillsly (zero secrets). */
+export const ringlySkillslyExportRpc = defineRpc({
+  name: "ringly.skillsly.export",
   input: z.object({}),
   output: z.object({
-    accounts: z.array(gemAccountSyncBundleSchema),
+    installed: z.boolean(),
+    skills: z.array(importedSkillItemSchema),
+  }),
+});
+
+/** Explicit user-triggered import of non-secret remote HTTP/SSE MCP endpoints from MCPsly (all auth headers stripped). */
+export const ringlyMcpslyExportRpc = defineRpc({
+  name: "ringly.mcpsly.export",
+  input: z.object({}),
+  output: z.object({
+    installed: z.boolean(),
+    servers: z.array(importedMcpItemSchema),
+    skippedStdioCount: z.number().int().min(0),
   }),
 });
 
@@ -511,7 +527,8 @@ export const ringlyProvidersListRpc = defineRpc({
     ),
     accounts: z.array(paseoAccountSchema).optional(),
     projects: z.array(paseoProjectSchema).optional(),
-    gemAccounts: z.array(gemAccountCatalogSchema).optional(),
+    skillslyInstalled: z.boolean().optional(),
+    mcpslyInstalled: z.boolean().optional(),
   }),
 });
 

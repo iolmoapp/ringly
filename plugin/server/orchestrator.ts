@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import type { PaseoApi, PaseoAgentHandle, PaseoWorkspace } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
-import type { GemAccountCatalog, PaseoAccountOption, PaseoProjectOption, RinglyConfig } from "../shared/contracts";
-import { listGemAccountCatalog } from "./gem-accounts";
+import type { PaseoAccountOption, PaseoProjectOption, RinglyConfig } from "../shared/contracts";
+import { getInstalledCompanionPlugins } from "./paseo-imports";
 import { createLocalDaemonPool, type LocalDaemonClient } from "./local-daemon";
 import { readDaemonConfig } from "./speech";
 import {
@@ -13,8 +13,10 @@ import {
   getSavedOrchestratorAgentId,
   getSavedOrchestratorWorkspaceId,
   getSyncedSettings,
+  isOrchestratorTurnInFlight,
+  markOrchestratorTurnFinished,
+  markOrchestratorTurnStarted,
   setSavedOrchestratorSession,
-  touchOrchestratorActivity,
 } from "./store";
 
 export const RINGLY_ROLE_LABEL = "ringly.role";
@@ -285,7 +287,8 @@ export async function listAvailableModels(
   models: ProviderModelEntry[];
   accounts: PaseoAccountOption[];
   projects: PaseoProjectOption[];
-  gemAccounts: GemAccountCatalog[];
+  skillslyInstalled: boolean;
+  mcpslyInstalled: boolean;
 }> {
   const defaultProvider = await resolveOrchestratorProvider(paseo, config);
   const seen = new Set<string>();
@@ -370,8 +373,8 @@ export async function listAvailableModels(
   }
 
   const [accounts, projects] = await Promise.all([listPaseoAccounts(), listAvailableProjects(paseo)]);
-  const gemAccounts: GemAccountCatalog[] = listGemAccountCatalog();
-  return { defaultProvider, models, accounts, projects, gemAccounts };
+  const { skillslyInstalled, mcpslyInstalled } = getInstalledCompanionPlugins();
+  return { defaultProvider, models, accounts, projects, skillslyInstalled, mcpslyInstalled };
 }
 
 function matchesProviderSpec(agent: { provider?: string; model?: string | null }, spec: string): boolean {
@@ -421,14 +424,14 @@ function matchesProjectPath(agent: { cwd?: string | null }, targetPath: string):
 export async function archiveIdleOrchestratorIfExpired(paseo: PaseoApi): Promise<boolean> {
   const synced = getSyncedSettings();
   const timeoutMin = synced.paseoAutoArchiveMin ?? 0;
-  if (timeoutMin <= 0) return false;
+  if (timeoutMin <= 0 || isOrchestratorTurnInFlight()) return false;
 
   const agentId = getSavedOrchestratorAgentId();
   const workspaceId = getSavedOrchestratorWorkspaceId();
-  const lastActive = getOrchestratorLastActiveAt();
-  if (!agentId || lastActive <= 0) return false;
+  const lastFinished = getOrchestratorLastActiveAt();
+  if (!agentId || lastFinished <= 0) return false;
 
-  const elapsedMs = Date.now() - lastActive;
+  const elapsedMs = Date.now() - lastFinished;
   if (elapsedMs < timeoutMin * 60_000) return false;
 
   // Check if agent is still mid-turn or already archived.
@@ -761,7 +764,6 @@ export async function ensureOrchestratorAgent(
     const explicit = await resolveLiveHandle(paseo, targetAgentId);
     if (explicit) {
       await syncThinkingOnHandle(explicit, wantedThinking);
-      touchOrchestratorActivity(explicit.id);
       return explicit;
     }
   }
@@ -771,7 +773,6 @@ export async function ensureOrchestratorAgent(
     const pinned = await resolveLiveHandle(paseo, config.orchestratorAgentId);
     if (pinned) {
       await syncThinkingOnHandle(pinned, wantedThinking);
-      touchOrchestratorActivity(pinned.id);
       return pinned;
     }
   }
@@ -790,7 +791,6 @@ export async function ensureOrchestratorAgent(
         matchesAccountSpec(snap.agent, wantedAccount)
       ) {
         await syncThinkingOnHandle(saved, wantedThinking);
-        touchOrchestratorActivity(saved.id);
         return saved;
       }
     } else {
@@ -863,8 +863,10 @@ export async function runOrchestratorTurn(params: {
     params.thinkingOverride,
     params.accountOverride,
   );
-  const res = await handle.run(params.prompt, { timeoutMs: 90_000 });
-  touchOrchestratorActivity(handle.id);
+  markOrchestratorTurnStarted(handle.id);
+  const res = await handle.run(params.prompt, { timeoutMs: 90_000 }).finally(() => {
+    markOrchestratorTurnFinished(handle.id);
+  });
 
   if (res.status === "error") {
     throw new Error(res.error ?? "Orchestrator agent failed.");

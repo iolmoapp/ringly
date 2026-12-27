@@ -101,6 +101,7 @@ function emptyState(): PersistedState {
 }
 
 let cached: PersistedState | null = null;
+let orchestratorTurnInFlight = false;
 
 function loadState(): PersistedState {
   if (cached) return cached;
@@ -208,7 +209,9 @@ export function setSavedOrchestratorSession(agentId: string | null, workspaceId:
   const state = loadState();
   state.orchestratorAgentId = agentId;
   state.orchestratorWorkspaceId = workspaceId;
-  state.orchestratorLastActiveAt = agentId ? Date.now() : 0;
+  // Do NOT start the idle countdown when a session is first created; start strictly after the agent finishes its reply.
+  state.orchestratorLastActiveAt = 0;
+  if (!agentId) orchestratorTurnInFlight = false;
   saveState(state);
 }
 
@@ -216,12 +219,24 @@ export function getOrchestratorLastActiveAt(): number {
   return loadState().orchestratorLastActiveAt || 0;
 }
 
-export function touchOrchestratorActivity(agentId?: string): void {
+export function isOrchestratorTurnInFlight(): boolean {
+  return orchestratorTurnInFlight;
+}
+
+export function markOrchestratorTurnStarted(agentId?: string): void {
+  const state = loadState();
+  if (agentId && state.orchestratorAgentId && state.orchestratorAgentId !== agentId) return;
+  orchestratorTurnInFlight = true;
+}
+
+/** Stamps the idle timer strictly when the agent has finished its last message. */
+export function markOrchestratorTurnFinished(agentId?: string): void {
   const state = loadState();
   if (agentId && state.orchestratorAgentId && state.orchestratorAgentId !== agentId) return;
   if (!state.orchestratorAgentId && agentId) {
     state.orchestratorAgentId = agentId;
   }
+  orchestratorTurnInFlight = false;
   state.orchestratorLastActiveAt = Date.now();
   saveState(state);
 }

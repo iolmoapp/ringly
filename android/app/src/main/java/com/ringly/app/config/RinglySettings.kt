@@ -171,6 +171,84 @@ data class GemAccountOption(
     }
 }
 
+data class GemSkillRecord(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val content: String = "",
+    val enabled: Boolean = true,
+    val source: String = "local", // "local" or "skillsly"
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("description", description)
+        .put("content", content)
+        .put("enabled", enabled)
+        .put("source", source)
+
+    companion object {
+        fun fromJson(o: JSONObject): GemSkillRecord? {
+            val name = o.optString("name", "").trim()
+            if (name.isEmpty()) return null
+            val id = o.optString("id", "").trim().ifEmpty {
+                "skill:${name.lowercase().replace(Regex("[^a-z0-9._-]+"), "_")}"
+            }
+            return GemSkillRecord(
+                id = id,
+                name = name,
+                description = o.optString("description", "").trim(),
+                content = o.optString("content", "").trim(),
+                enabled = o.optBoolean("enabled", true),
+                source = o.optString("source", "local").ifBlank { "local" },
+            )
+        }
+    }
+}
+
+data class GemMcpServerRecord(
+    val id: String,
+    val name: String,
+    val transport: String = "http", // "http" or "sse"
+    val url: String,
+    val description: String = "",
+    val enabled: Boolean = true,
+    val requiresAuth: Boolean = false,
+    val source: String = "local", // "local" or "mcpsly"
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("transport", transport)
+        .put("url", url)
+        .put("description", description)
+        .put("enabled", enabled)
+        .put("requiresAuth", requiresAuth)
+        .put("source", source)
+
+    companion object {
+        fun fromJson(o: JSONObject): GemMcpServerRecord? {
+            val name = o.optString("name", "").trim()
+            val url = o.optString("url", "").trim()
+            if (name.isEmpty() || url.isEmpty()) return null
+            val id = o.optString("id", "").trim().ifEmpty {
+                "mcp:${name.lowercase().replace(Regex("[^a-z0-9._-]+"), "_")}"
+            }
+            val transport = if (o.optString("transport", "http").equals("sse", ignoreCase = true)) "sse" else "http"
+            return GemMcpServerRecord(
+                id = id,
+                name = name,
+                transport = transport,
+                url = url,
+                description = o.optString("description", "").trim(),
+                enabled = o.optBoolean("enabled", true),
+                requiresAuth = o.optBoolean("requiresAuth", false),
+                source = o.optString("source", "local").ifBlank { "local" },
+            )
+        }
+    }
+}
+
 data class PlatformSettings(
     // 2 Voice Platforms: independent switches + priority order
     val paseoEnabled: Boolean = true,
@@ -493,15 +571,81 @@ class RinglySettingsStore(context: Context) {
         saveGemAccountsMeta(list)
     }
 
+    fun removeGemAccount(accountId: String): List<GemAccountOption> {
+        val next = loadGemAccounts().filterNot { it.id == accountId }
+        val normalized = if (next.isNotEmpty() && next.none { it.isDefault }) {
+            next.mapIndexed { idx, acc -> if (idx == 0) acc.copy(isDefault = true) else acc }
+        } else {
+            next
+        }
+        securePrefs.edit()
+            .remove(cookieKey(accountId))
+            .remove(stateKey(accountId))
+            .apply()
+        saveGemAccountsMeta(normalized)
+        return normalized
+    }
+
+    // --- Local Gem Skills & Remote MCP Servers (auth tokens encrypted in Android Keystore) ---
+
+    fun loadGemSkills(): List<GemSkillRecord> {
+        val raw = plainPrefs.getString(KEY_GEM_SKILLS_JSON, null) ?: return emptyList()
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<GemSkillRecord>()
+        for (i in 0 until arr.length()) {
+            arr.optJSONObject(i)?.let { GemSkillRecord.fromJson(it) }?.let { out.add(it) }
+        }
+        return out
+    }
+
+    fun saveGemSkills(skills: List<GemSkillRecord>) {
+        val arr = JSONArray()
+        skills.forEach { arr.put(it.toJson()) }
+        plainPrefs.edit().putString(KEY_GEM_SKILLS_JSON, arr.toString()).apply()
+    }
+
+    fun loadGemMcps(): List<GemMcpServerRecord> {
+        val raw = plainPrefs.getString(KEY_GEM_MCPS_JSON, null) ?: return emptyList()
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<GemMcpServerRecord>()
+        for (i in 0 until arr.length()) {
+            arr.optJSONObject(i)?.let { GemMcpServerRecord.fromJson(it) }?.let { out.add(it) }
+        }
+        return out
+    }
+
+    fun saveGemMcps(servers: List<GemMcpServerRecord>) {
+        val arr = JSONArray()
+        servers.forEach { arr.put(it.toJson()) }
+        plainPrefs.edit().putString(KEY_GEM_MCPS_JSON, arr.toString()).apply()
+    }
+
+    fun getGemMcpAuthHeader(serverId: String): String =
+        securePrefs.getString("gem_mcp_auth_$serverId", "").orEmpty()
+
+    fun saveGemMcpAuthHeader(serverId: String, authHeader: String) {
+        val edit = securePrefs.edit()
+        if (authHeader.isBlank()) edit.remove("gem_mcp_auth_$serverId")
+        else edit.putString("gem_mcp_auth_$serverId", authHeader.trim())
+        edit.apply()
+    }
+
     fun getGemActiveConversationId(): String = plainPrefs.getString(KEY_GEM_ACTIVE_CONV_ID, "").orEmpty()
     fun getGemActiveAccountId(): String = plainPrefs.getString(KEY_GEM_ACTIVE_ACC_ID, "").orEmpty()
-    fun getGemLastTurnAtMs(): Long = plainPrefs.getLong(KEY_GEM_LAST_TURN_AT, 0L)
+    fun getGemActiveSourcePath(): String = plainPrefs.getString(KEY_GEM_ACTIVE_SOURCE_PATH, "/app").orEmpty().ifBlank { "/app" }
+    fun getGemLastFinishedAtMs(): Long = plainPrefs.getLong(KEY_GEM_LAST_TURN_AT, 0L)
 
-    fun saveGemActiveSession(conversationId: String, accountId: String, lastTurnAtMs: Long) {
+    fun saveGemActiveSession(
+        conversationId: String,
+        accountId: String,
+        lastFinishedAtMs: Long,
+        sourcePath: String = "/app",
+    ) {
         plainPrefs.edit()
             .putString(KEY_GEM_ACTIVE_CONV_ID, conversationId)
             .putString(KEY_GEM_ACTIVE_ACC_ID, accountId)
-            .putLong(KEY_GEM_LAST_TURN_AT, lastTurnAtMs)
+            .putString(KEY_GEM_ACTIVE_SOURCE_PATH, sourcePath.ifBlank { "/app" })
+            .putLong(KEY_GEM_LAST_TURN_AT, lastFinishedAtMs)
             .apply()
     }
 
@@ -509,6 +653,7 @@ class RinglySettingsStore(context: Context) {
         plainPrefs.edit()
             .remove(KEY_GEM_ACTIVE_CONV_ID)
             .remove(KEY_GEM_ACTIVE_ACC_ID)
+            .remove(KEY_GEM_ACTIVE_SOURCE_PATH)
             .putLong(KEY_GEM_LAST_TURN_AT, 0L)
             .apply()
     }
@@ -556,8 +701,11 @@ class RinglySettingsStore(context: Context) {
         private const val KEY_GEM_THINKING = "gem_thinking"
         private const val KEY_GEM_IDLE_RESET_MIN = "gem_idle_reset_min"
         private const val KEY_GEM_ACCOUNTS_META = "gem_accounts_meta"
+        private const val KEY_GEM_SKILLS_JSON = "gem_skills_json"
+        private const val KEY_GEM_MCPS_JSON = "gem_mcps_json"
         private const val KEY_GEM_ACTIVE_CONV_ID = "gem_active_conv_id"
         private const val KEY_GEM_ACTIVE_ACC_ID = "gem_active_acc_id"
+        private const val KEY_GEM_ACTIVE_SOURCE_PATH = "gem_active_source_path"
         private const val KEY_GEM_LAST_TURN_AT = "gem_last_turn_at"
         private const val KEY_MIC_INPUT_ORDER = "mic_input_order"
         private const val KEY_OUTPUT_POLICY = "output_policy"

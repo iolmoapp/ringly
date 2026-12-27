@@ -33,7 +33,6 @@ type PickerModalState =
   | { kind: "paseoAutoArchiveAction" }
   | { kind: "paseoThinking" }
   | { kind: "ttsMode" }
-  | { kind: "gemAccount" }
   | { kind: "gemModel" }
   | { kind: "gemThinking" }
   | { kind: "gemIdleReset" }
@@ -579,8 +578,7 @@ export function createRinglyScreen(
           | "disconnect_ring"
           | "export_health_connect"
           | "test_gemini_assistant"
-          | "new_gem_chat"
-          | "sync_gem_accounts",
+          | "new_gem_chat",
       ) => {
         await sendCommandRpc({ command });
         return command;
@@ -608,8 +606,7 @@ export function createRinglyScreen(
           disconnect_ring: "Disconnected ring",
           export_health_connect: "Exporting vitals to Health Connect…",
           test_gemini_assistant: "Verifying Gemini Assistant session on phone…",
-          new_gem_chat: "Reset Gemini Assistant chat — next prompt starts fresh",
-          sync_gem_accounts: "Syncing Gemini accounts to Ringly Android…",
+          new_gem_chat: "Deleting old chat & starting fresh Gemini session…",
         };
         showToast(labels[cmd] ?? "Sent to Ringly Android");
       },
@@ -637,7 +634,6 @@ export function createRinglyScreen(
 
     const allModels = providersQuery.data?.models ?? [];
     const allAccounts = providersQuery.data?.accounts ?? [];
-    const gemAccounts = providersQuery.data?.gemAccounts ?? [];
     const allProjects = useMemo(() => {
       const list = providersQuery.data?.projects ?? [];
       return list.length ? list : [{ id: "root", name: "/", path: "/" }];
@@ -686,22 +682,8 @@ export function createRinglyScreen(
       });
     }, [allModels, providerFilter, modelSearch]);
 
-    const defaultGemAccountObj = useMemo(
-      () => gemAccounts.find((a) => a.isDefault) ?? gemAccounts[0],
-      [gemAccounts],
-    );
-    const selectedGemAccountObj = useMemo(
-      () =>
-        synced.gemAccountId === "auto"
-          ? defaultGemAccountObj
-          : gemAccounts.find(
-              (a) => a.id === synced.gemAccountId || a.email.toLowerCase() === synced.gemAccountId.toLowerCase(),
-            ) ?? defaultGemAccountObj,
-      [gemAccounts, defaultGemAccountObj, synced.gemAccountId],
-    );
-
     const allGemModels = useMemo(() => {
-      const live = selectedGemAccountObj?.models ?? [];
+      const live = device?.gemAvailableModels ?? [];
       const out: Array<{ id: string; title: string; description: string }> = [
         { id: "auto", title: "Auto", description: "Automatic Gemini Web model" },
       ];
@@ -718,7 +700,7 @@ export function createRinglyScreen(
         out.push(def);
       }
       return out;
-    }, [selectedGemAccountObj]);
+    }, [device?.gemAvailableModels]);
 
     const filteredGemModels = useMemo(() => {
       const q = modelSearch.trim().toLowerCase();
@@ -791,23 +773,24 @@ export function createRinglyScreen(
       IDLE_ACTION_OPTIONS.find((o) => o.id === synced.paseoAutoArchiveAction)?.label ?? "Archive chat";
     const paseoThinkingLabel =
       thinkingOptions.find((t) => t.id === synced.paseoThinkingLevel)?.label ?? synced.paseoThinkingLevel;
-    const gemAccountLabel =
-      synced.gemAccountId === "auto" && defaultGemAccountObj
-        ? `Auto (${defaultGemAccountObj.email})`
-        : selectedGemAccountObj
-          ? selectedGemAccountObj.email
-          : "Auto (not signed in)";
+    const gemAccountCount = device?.gemAccountCount ?? 0;
+    const gemAccountLabel = device?.gemActiveEmail
+      ? device.gemActiveEmail
+      : gemAccountCount > 0
+        ? `${gemAccountCount} signed in on phone`
+        : "Not signed in on phone";
     const gemModelObj = allGemModels.find(
       (m) =>
         m.id.toLowerCase() === synced.gemModel.toLowerCase() ||
         m.title.toLowerCase() === synced.gemModel.toLowerCase(),
     );
-    const gemModelLabel = gemModelObj?.title ?? synced.gemModel;
+    const gemModelLabel = gemModelObj?.title ?? device?.gemModelLabel ?? (synced.gemModel === "auto" ? "Auto" : synced.gemModel);
     const gemThinkingLabel =
       GEM_THINKING_OPTIONS.find((t) => t.id === synced.gemThinkingLevel)?.label ?? synced.gemThinkingLevel;
     const gemIdleResetLabel =
-      synced.gemIdleResetMin <= 0 ? "Never (keep same chat)" : formatAutoArchive(synced.gemIdleResetMin);
-    const gemAccountCount = Math.max(gemAccounts.length, device?.gemAccountCount ?? 0);
+      synced.gemIdleResetMin <= 0 ? "Never (keep same chat)" : `${formatAutoArchive(synced.gemIdleResetMin)} (auto-delete)`;
+    const gemSkillsCount = device?.gemSkillsCount ?? 0;
+    const gemMcpCount = device?.gemMcpCount ?? 0;
     const hasGemAccounts = gemAccountCount > 0;
 
     const dayHrSummary = useMemo(() => {
@@ -1494,22 +1477,6 @@ export function createRinglyScreen(
           active: synced.paseoThinkingLevel === o.id,
           onSelect: () => patchSettings({ paseoThinkingLevel: o.id }),
         }));
-      } else if (picker.kind === "gemAccount") {
-        title = "Gemini Account";
-        items = [
-          {
-            id: "auto",
-            label: defaultGemAccountObj ? `Auto (${defaultGemAccountObj.email})` : "Auto (Default)",
-            active: synced.gemAccountId === "auto",
-            onSelect: () => patchSettings({ gemAccountId: "auto" }),
-          },
-          ...gemAccounts.map((acc) => ({
-            id: acc.id,
-            label: acc.email,
-            active: synced.gemAccountId === acc.id,
-            onSelect: () => patchSettings({ gemAccountId: acc.id }),
-          })),
-        ];
       } else if (picker.kind === "gemModel") {
         title = `Gemini Model (${allGemModels.length})`;
         items = filteredGemModels.map((m) => ({
@@ -1532,10 +1499,10 @@ export function createRinglyScreen(
           onSelect: () => patchSettings({ gemThinkingLevel: o.id }),
         }));
       } else if (picker.kind === "gemIdleReset") {
-        title = "Idle Chat Reset Timeout";
+        title = "Idle Chat Reset (after Gemini reply)";
         items = AUTO_ARCHIVE_OPTIONS.map((mins) => ({
           id: String(mins),
-          label: mins <= 0 ? "Never (keep same chat)" : formatAutoArchive(mins),
+          label: mins <= 0 ? "Never (keep same chat)" : `${formatAutoArchive(mins)} (delete old)`,
           active: synced.gemIdleResetMin === mins,
           onSelect: () => patchSettings({ gemIdleResetMin: mins }),
         }));
@@ -1904,7 +1871,8 @@ export function createRinglyScreen(
 
                 {platformOrder.map((plat, idx) => {
                   const meta = PLATFORM_META[plat];
-                  const enabled = plat === "paseo" ? synced.paseoEnabled : synced.geminiAssistantEnabled;
+                  const isPaseoCard = plat === "paseo";
+                  const enabled = isPaseoCard ? synced.paseoEnabled : synced.geminiAssistantEnabled;
                   return (
                     <View key={plat} style={cardStyle}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1943,7 +1911,7 @@ export function createRinglyScreen(
                           trackColor={{ false: C_SURFACE_BORDER, true: C_TEAL_DARK }}
                           thumbColor={enabled ? C_EMERALD : C_GREY_OFF}
                           onValueChange={(v) => {
-                            if (plat === "paseo") patchSettings({ paseoEnabled: v });
+                            if (isPaseoCard) patchSettings({ paseoEnabled: v });
                             else patchSettings({ geminiAssistantEnabled: v });
                           }}
                         />
@@ -2050,38 +2018,99 @@ export function createRinglyScreen(
                         <View style={{ marginTop: 10, gap: 8 }}>
                           <Text style={{ color: hasGemAccounts ? C_EMERALD : C_GREY_OFF, fontSize: 12.5 }}>
                             {hasGemAccounts
-                              ? `Ready · ${gemAccountCount} account(s) synced (${device?.gemActiveEmail || selectedGemAccountObj?.email || "active"})`
-                              : "No Gemini account found — sign in via Antigravitly / Gem CLI or paste Cookie on phone"}
+                              ? `Standalone on phone · ${gemAccountCount} account(s) signed in`
+                              : "Sign in directly on your phone inside Ringly APK"}
                           </Text>
 
-                          <View style={{ flexDirection: "row", gap: 8 }}>
-                            <Pressable
-                              onPress={() => {
-                                void providersQuery.refetch();
-                                commandMutation.mutate("sync_gem_accounts");
-                              }}
-                              style={({ pressed }) => ({
-                                flex: 1.1,
-                                paddingVertical: 11,
-                                borderRadius: 13,
-                                alignItems: "center",
-                                backgroundColor: hasGemAccounts ? C_EMERALD_SOFT : C_EMERALD,
-                                borderWidth: hasGemAccounts ? 1 : 0,
-                                borderColor: C_EMERALD,
-                                opacity: pressed ? 0.82 : 1,
-                              })}
-                            >
-                              <Text
-                                style={{
-                                  color: hasGemAccounts ? C_EMERALD : C_DARK_INK,
-                                  fontSize: 13.5,
-                                  fontWeight: "700",
-                                }}
-                                numberOfLines={1}
-                              >
-                                {hasGemAccounts ? `Accounts (${gemAccountCount})` : "Sync Accounts"}
+                          {/* Account selection is strictly read-only in Paseo (signed in on phone only) */}
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              paddingHorizontal: 13,
+                              paddingVertical: 11,
+                              borderRadius: 12,
+                              backgroundColor: C_SURFACE,
+                              borderWidth: 1,
+                              borderColor: C_SURFACE_BORDER,
+                            }}
+                          >
+                            <View style={{ flex: 1 }}>
+                              <Text style={{ color: C_MUTED, fontSize: 11.5 }}>Gemini Account (Phone Only)</Text>
+                              <Text style={{ color: C_TEXT, fontSize: 13.5, fontWeight: "600", marginTop: 2 }} numberOfLines={1}>
+                                {gemAccountLabel}
                               </Text>
-                            </Pressable>
+                            </View>
+                            <View
+                              style={{
+                                paddingHorizontal: 8,
+                                paddingVertical: 3,
+                                borderRadius: 8,
+                                backgroundColor: C_GREY_SOFT,
+                                borderWidth: 1,
+                                borderColor: C_GREY_STROKE,
+                              }}
+                            >
+                              <Text style={{ color: C_MUTED, fontSize: 10.5, fontWeight: "600" }}>Read-only</Text>
+                            </View>
+                          </View>
+
+                          <PickerRow
+                            label="Gemini Model"
+                            value={gemModelLabel}
+                            onPress={() => {
+                              setModelSearch("");
+                              setPicker({ kind: "gemModel" });
+                            }}
+                          />
+                          <PickerRow
+                            label="Gemini Thinking Level"
+                            value={gemThinkingLabel}
+                            onPress={() => setPicker({ kind: "gemThinking" })}
+                          />
+                          <PickerRow
+                            label="Idle Chat Reset"
+                            value={gemIdleResetLabel}
+                            onPress={() => setPicker({ kind: "gemIdleReset" })}
+                          />
+
+                          <View style={{ flexDirection: "row", gap: 8 }}>
+                            <View
+                              style={{
+                                flex: 1,
+                                paddingHorizontal: 12,
+                                paddingVertical: 9,
+                                borderRadius: 12,
+                                backgroundColor: C_SURFACE,
+                                borderWidth: 1,
+                                borderColor: C_SURFACE_BORDER,
+                              }}
+                            >
+                              <Text style={{ color: C_MUTED, fontSize: 11 }}>Skills (Phone)</Text>
+                              <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600", marginTop: 2 }}>
+                                {gemSkillsCount} active
+                              </Text>
+                            </View>
+                            <View
+                              style={{
+                                flex: 1,
+                                paddingHorizontal: 12,
+                                paddingVertical: 9,
+                                borderRadius: 12,
+                                backgroundColor: C_SURFACE,
+                                borderWidth: 1,
+                                borderColor: C_SURFACE_BORDER,
+                              }}
+                            >
+                              <Text style={{ color: C_MUTED, fontSize: 11 }}>MCP Servers (Phone)</Text>
+                              <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600", marginTop: 2 }}>
+                                {gemMcpCount} active
+                              </Text>
+                            </View>
+                          </View>
+
+                          <View style={{ flexDirection: "row", gap: 8 }}>
                             <Pressable
                               onPress={() => commandMutation.mutate("test_gemini_assistant")}
                               style={({ pressed }) => ({
@@ -2102,7 +2131,7 @@ export function createRinglyScreen(
                             <Pressable
                               onPress={() => commandMutation.mutate("new_gem_chat")}
                               style={({ pressed }) => ({
-                                flex: 0.9,
+                                flex: 1,
                                 paddingVertical: 11,
                                 borderRadius: 13,
                                 alignItems: "center",
@@ -2118,32 +2147,9 @@ export function createRinglyScreen(
                             </Pressable>
                           </View>
 
-                          <PickerRow
-                            label="Gemini Account"
-                            value={gemAccountLabel}
-                            onPress={() => setPicker({ kind: "gemAccount" })}
-                          />
-                          <PickerRow
-                            label="Gemini Model"
-                            value={gemModelLabel}
-                            onPress={() => {
-                              setModelSearch("");
-                              setPicker({ kind: "gemModel" });
-                            }}
-                          />
-                          <PickerRow
-                            label="Gemini Thinking Level"
-                            value={gemThinkingLabel}
-                            onPress={() => setPicker({ kind: "gemThinking" })}
-                          />
-                          <PickerRow
-                            label="Idle Chat Reset"
-                            value={gemIdleResetLabel}
-                            onPress={() => setPicker({ kind: "gemIdleReset" })}
-                          />
                           <Text style={{ color: C_MUTED, fontSize: 11.5 }}>
-                            Voice I/O: Ringly Mic Priority + Phone Neural STT &amp; TTS (IT / EN). Chats stay in your
-                            Gemini app history.
+                            Runs standalone on your phone (automatic fallback when Paseo daemon is off). Account sign-in
+                            stays strictly on-device.
                           </Text>
                         </View>
                       )}

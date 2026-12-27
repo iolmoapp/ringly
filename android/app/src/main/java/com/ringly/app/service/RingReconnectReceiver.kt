@@ -64,6 +64,13 @@ class RingReconnectReceiver : BroadcastReceiver() {
                 if (savedAddr.isNullOrBlank()) return
                 startServiceFgs(context, RingForegroundService.ACTION_AUTO_MEASURE_VITALS, savedAddr)
             }
+
+            RingForegroundService.ACTION_GEMINI_IDLE_EXPIRE -> {
+                val svcIntent = Intent(context, RingForegroundService::class.java).apply {
+                    this.action = RingForegroundService.ACTION_GEMINI_IDLE_EXPIRE
+                }
+                runCatching { context.startService(svcIntent) }
+            }
         }
     }
 

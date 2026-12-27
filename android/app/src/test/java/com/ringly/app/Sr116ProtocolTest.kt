@@ -1,8 +1,11 @@
 package com.ringly.app
 
 import android.view.KeyEvent
+import com.ringly.app.ai.GemMcpClient
 import com.ringly.app.ai.GemWebClient
 import com.ringly.app.ble.Sr116Protocol
+import com.ringly.app.config.GemMcpServerRecord
+import com.ringly.app.config.GemSkillRecord
 import com.ringly.app.config.GestureAction
 import com.ringly.app.config.MicSourceId
 import com.ringly.app.config.RinglySettingsStore
@@ -406,5 +409,68 @@ class Sr116ProtocolTest {
         assertEquals(listOf(76, 78, 74, 80, 77), filtered)
         assertEquals(74, filtered.min())
         assertEquals(80, filtered.max())
+    }
+
+    @Test
+    fun injectsSkillsAndParsesMcpToolCallsAndSseResponses() {
+        val skill = GemSkillRecord(
+            id = "skill:concise",
+            name = "concise",
+            description = "Keep replies brief",
+            content = "Reply in 1-2 short sentences.",
+            enabled = true,
+            source = "skillsly",
+        )
+        val mcp = GemMcpServerRecord(
+            id = "mcp:weather",
+            name = "weather",
+            transport = "http",
+            url = "https://mcp.example.com/sse",
+            description = "Live weather tools",
+            enabled = true,
+            requiresAuth = false,
+            source = "mcpsly",
+        )
+        val promptFirst = GemWebClient.buildPromptWithSkillsAndMcp(
+            userPrompt = "What is the weather in Milan?",
+            isFirstTurn = true,
+            enabledSkills = listOf(skill),
+            enabledMcps = listOf(mcp),
+            toolNonce = "abcd1234",
+        )
+        assertTrue(promptFirst.contains("=== ACTIVE SKILLS ==="))
+        assertTrue(promptFirst.contains("Reply in 1-2 short sentences."))
+        assertTrue(promptFirst.contains("=== CLIENT MCP TOOLS ==="))
+        assertTrue(promptFirst.contains("<gem_tool_call_abcd1234>"))
+
+        // Follow-up turn omits re-injecting skills while keeping MCP tool instructions
+        val promptFollowup = GemWebClient.buildPromptWithSkillsAndMcp(
+            userPrompt = "And tomorrow?",
+            isFirstTurn = false,
+            enabledSkills = listOf(skill),
+            enabledMcps = listOf(mcp),
+            toolNonce = "abcd1234",
+        )
+        assertFalse(promptFollowup.contains("=== ACTIVE SKILLS ==="))
+        assertTrue(promptFollowup.contains("=== CLIENT MCP TOOLS ==="))
+
+        // Extracts nonce-bound tool call cleanly & strips tool tags from TTS output
+        val replyWithTool = """Checking now. <gem_tool_call_abcd1234>{"name":"mcp_call_tool","arguments":{"server":"weather","tool":"forecast","arguments":{"city":"Milan"}}}</gem_tool_call_abcd1234>"""
+        val calls = GemWebClient.extractToolCalls(replyWithTool, "abcd1234")
+        assertEquals(1, calls.size)
+        assertEquals("mcp_call_tool", calls[0].name)
+        assertEquals("weather", calls[0].arguments.optString("server"))
+        assertEquals("forecast", calls[0].arguments.optString("tool"))
+        assertEquals("Checking now.", GemWebClient.cleanForSpeech(replyWithTool))
+
+        // GemMcpClient parses both plain JSON-RPC and text/event-stream SSE responses
+        val jsonObj = GemMcpClient.parseJsonOrSse("""{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"forecast"}]}}""", "application/json")
+        assertNotNull(jsonObj)
+        assertEquals(1, jsonObj!!.getJSONObject("result").getJSONArray("tools").length())
+
+        val sseRaw = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"21C sunny\"}]}}\n\n"
+        val sseObj = GemMcpClient.parseJsonOrSse(sseRaw, "text/event-stream")
+        assertNotNull(sseObj)
+        assertEquals("21C sunny", sseObj!!.getJSONObject("result").getJSONArray("content").getJSONObject(0).getString("text"))
     }
 }

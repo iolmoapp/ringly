@@ -435,6 +435,10 @@ class HealthRepository(context: Context) {
         companionBound: Boolean = false,
         gemAccountCount: Int = 0,
         gemActiveEmail: String = "",
+        gemModelLabel: String = "",
+        gemAvailableModels: List<Triple<String, String, String>> = emptyList(),
+        gemSkillsCount: Int = 0,
+        gemMcpCount: Int = 0,
         gemLastChatId: String = "",
         measuringHr: Boolean = false,
         measuringSpo2: Boolean = false,
@@ -461,6 +465,16 @@ class HealthRepository(context: Context) {
             put("companionBound", companionBound)
             put("gemAccountCount", gemAccountCount)
             if (gemActiveEmail.isNotBlank()) put("gemActiveEmail", gemActiveEmail)
+            if (gemModelLabel.isNotBlank()) put("gemModelLabel", gemModelLabel)
+            if (gemAvailableModels.isNotEmpty()) {
+                val arr = JSONArray()
+                gemAvailableModels.forEach { (id, title, desc) ->
+                    arr.put(JSONObject().put("id", id).put("title", title).put("description", desc))
+                }
+                put("gemAvailableModels", arr)
+            }
+            put("gemSkillsCount", gemSkillsCount)
+            put("gemMcpCount", gemMcpCount)
             if (gemLastChatId.isNotBlank()) put("gemLastChatId", gemLastChatId)
             put("measuringHr", measuringHr)
             put("measuringSpo2", measuringSpo2)

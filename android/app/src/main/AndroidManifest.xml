@@ -69,6 +69,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.GemLoginActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Ringly.Saturn" />
+
         <activity-alias
             android:name="ViewPermissionUsageActivity"
             android:exported="true"
@@ -107,6 +112,7 @@
                 <action android:name="com.ringly.action.ENSURE_SERVICE" />
                 <action android:name="com.ringly.action.RESTORE_NOTIFICATION" />
                 <action android:name="com.ringly.action.AUTO_MEASURE_VITALS" />
+                <action android:name="com.ringly.action.GEMINI_IDLE_EXPIRE" />
             </intent-filter>
         </receiver>
 

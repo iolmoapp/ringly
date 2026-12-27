@@ -20,6 +20,7 @@
     <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
     <uses-permission android:name="android.permission.REQUEST_COMPANION_USE_DATA_IN_BACKGROUND" />
     <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.READ_LOGS" />
 
     <!-- Android Health Connect permissions -->
@@ -39,6 +40,7 @@
         <package android:name="com.google.android.tts" />
         <package android:name="com.google.android.as" />
         <package android:name="net.dinglisch.android.taskerm" />
+        <package android:name="sh.paseo.app" />
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
@@ -49,6 +51,7 @@
 
     <application
         android:allowBackup="false"
+        android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher"
         android:label="Ringly"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -68,11 +71,6 @@
                 <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
             </intent-filter>
         </activity>
-
-        <activity
-            android:name=".ui.GemLoginActivity"
-            android:exported="false"
-            android:theme="@style/Theme.Ringly.Saturn" />
 
         <activity-alias
             android:name="ViewPermissionUsageActivity"
@@ -112,7 +110,6 @@
                 <action android:name="com.ringly.action.ENSURE_SERVICE" />
                 <action android:name="com.ringly.action.RESTORE_NOTIFICATION" />
                 <action android:name="com.ringly.action.AUTO_MEASURE_VITALS" />
-                <action android:name="com.ringly.action.GEMINI_IDLE_EXPIRE" />
             </intent-filter>
         </receiver>
 

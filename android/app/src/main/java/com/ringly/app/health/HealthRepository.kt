@@ -433,13 +433,8 @@ class HealthRepository(context: Context) {
         batteryUnrestricted: Boolean = false,
         autostartConfigured: Boolean = false,
         companionBound: Boolean = false,
-        gemAccountCount: Int = 0,
-        gemActiveEmail: String = "",
-        gemModelLabel: String = "",
-        gemAvailableModels: List<Triple<String, String, String>> = emptyList(),
-        gemSkillsCount: Int = 0,
-        gemMcpCount: Int = 0,
-        gemLastChatId: String = "",
+        activeHostName: String = "",
+        hostCount: Int = 1,
         measuringHr: Boolean = false,
         measuringSpo2: Boolean = false,
         vitalsStatusText: String = "",
@@ -463,19 +458,8 @@ class HealthRepository(context: Context) {
             put("batteryUnrestricted", batteryUnrestricted)
             put("autostartConfigured", autostartConfigured)
             put("companionBound", companionBound)
-            put("gemAccountCount", gemAccountCount)
-            if (gemActiveEmail.isNotBlank()) put("gemActiveEmail", gemActiveEmail)
-            if (gemModelLabel.isNotBlank()) put("gemModelLabel", gemModelLabel)
-            if (gemAvailableModels.isNotEmpty()) {
-                val arr = JSONArray()
-                gemAvailableModels.forEach { (id, title, desc) ->
-                    arr.put(JSONObject().put("id", id).put("title", title).put("description", desc))
-                }
-                put("gemAvailableModels", arr)
-            }
-            put("gemSkillsCount", gemSkillsCount)
-            put("gemMcpCount", gemMcpCount)
-            if (gemLastChatId.isNotBlank()) put("gemLastChatId", gemLastChatId)
+            if (activeHostName.isNotBlank()) put("activeHostName", activeHostName)
+            put("hostCount", hostCount)
             put("measuringHr", measuringHr)
             put("measuringSpo2", measuringSpo2)
             if (vitalsStatusText.isNotBlank()) put("vitalsStatusText", vitalsStatusText)

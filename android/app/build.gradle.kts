@@ -11,8 +11,24 @@ android {
         applicationId = "com.ringly.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 46
-        versionName = "1.3.2"
+        versionCode = 47
+        versionName = "2.0.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    androidResources {
+        // Keep runtime.tgz stored as-is so AAPT2 never re-compresses or strips extensions.
+        noCompress += listOf("tgz")
+    }
+
+    packaging {
+        jniLibs {
+            // Required so nativeLibraryDir contains executable ARM64 libnode_bin.so / libesbuild.so / libgit_bin.so on targetSdk 35.
+            useLegacyPackaging = true
+        }
     }
 
     buildFeatures {

@@ -10,8 +10,6 @@ declare global {
       onPttCompleted(payloadJson: string): void;
       onHealthSynced(payloadJson: string): void;
       onPaseoModels(payloadJson: string): void;
-      onSkillsImportedFromPaseo(payloadJson: string): void;
-      onMcpsImportedFromPaseo(payloadJson: string): void;
       onRemoteSettingsSynced(payloadJson: string, source: string): void;
       onRingCommand(command: string): void;
       onLog(level: string, message: string): void;
@@ -318,26 +316,6 @@ const bridgeApi = {
       window.AndroidBridge?.onPaseoModels(JSON.stringify(res));
     } catch (err) {
       emitLog("warn", `listModels failed: ${String(err)}`);
-    }
-  },
-
-  async importSkillsFromPaseo() {
-    if (!client) return;
-    try {
-      const res = await client.invokePluginRpc("ringly", "ringly.skillsly.export", {});
-      window.AndroidBridge?.onSkillsImportedFromPaseo(JSON.stringify(res));
-    } catch (err) {
-      emitLog("warn", `importSkillsFromPaseo failed: ${String(err)}`);
-    }
-  },
-
-  async importMcpsFromPaseo() {
-    if (!client) return;
-    try {
-      const res = await client.invokePluginRpc("ringly", "ringly.mcpsly.export", {});
-      window.AndroidBridge?.onMcpsImportedFromPaseo(JSON.stringify(res));
-    } catch (err) {
-      emitLog("warn", `importMcpsFromPaseo failed: ${String(err)}`);
     }
   },
 

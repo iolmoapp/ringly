@@ -2,16 +2,20 @@ package com.ringly.app.config
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
+import android.provider.Settings
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
-import com.ringly.app.ai.GemWebClient
+import com.ringly.app.daemon.LocalPaseoDaemonManager
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.SecureRandom
+import java.util.UUID
 
 enum class SpeakPolicy(val id: String, val label: String) {
-    ALWAYS("always", "Always (Earbuds, speaker fallback)"),
     EARBUDS_ONLY("earbuds", "Earbuds Only"),
+    ALWAYS("always", "Always (Earbuds, Speaker fallback)"),
     NEVER("never", "Never (Silent)");
 
     companion object {
@@ -20,40 +24,11 @@ enum class SpeakPolicy(val id: String, val label: String) {
 }
 
 enum class TtsEngineMode(val id: String, val label: String) {
-    PHONE_NEURAL("phone_neural", "Phone Neural TTS (IT / EN · Fast)"),
-    PASEO_SERVER("paseo_server", "Paseo Server TTS (Kokoro)");
+    PHONE_NEURAL("phone_neural", "Phone Neural TTS (IT / EN, fast)"),
+    PASEO_SERVER("paseo_server", "Paseo Mac TTS (Kokoro)");
 
     companion object {
         fun fromId(id: String?): TtsEngineMode = entries.firstOrNull { it.id == id } ?: PHONE_NEURAL
-    }
-}
-
-enum class VoicePlatformId(val id: String, val label: String, val subtitle: String) {
-    PASEO("paseo", "Paseo Relay", "Mac agents + native tools via E2EE"),
-    GEMINI_ASSISTANT("gemini_assistant", "Gemini Assistant", "Native Gem CLI protocol + Phone Neural STT & TTS");
-
-    companion object {
-        val DEFAULT_ORDER = listOf(PASEO, GEMINI_ASSISTANT)
-
-        fun fromId(id: String?): VoicePlatformId? = when (id?.trim()) {
-            "paseo" -> PASEO
-            "gemini_assistant", "phone_assistant", "assistant_audio", "gemini_api", "gem" -> GEMINI_ASSISTANT
-            else -> null
-        }
-
-        fun normalize(list: List<VoicePlatformId>): List<VoicePlatformId> {
-            val out = ArrayList<VoicePlatformId>()
-            list.forEach { if (it !in out) out.add(it) }
-            DEFAULT_ORDER.forEach { if (it !in out) out.add(it) }
-            return out
-        }
-
-        fun parseCsv(csv: String?): List<VoicePlatformId> {
-            if (csv.isNullOrBlank()) return DEFAULT_ORDER
-            return normalize(csv.split(",").mapNotNull { fromId(it) })
-        }
-
-        fun toCsv(list: List<VoicePlatformId>): String = normalize(list).joinToString(",") { it.id }
     }
 }
 
@@ -63,10 +38,12 @@ enum class MicSourceId(val id: String, val label: String, val detail: String) {
     PHONE("phone", "Phone Mic", "Built-in phone microphone");
 
     companion object {
-        val DEFAULT_ORDER = listOf(RING, EARBUDS, PHONE)
+        val DEFAULT_ORDER: List<MicSourceId> = listOf(RING, EARBUDS, PHONE)
+
         fun fromId(id: String?): MicSourceId? = entries.firstOrNull { it.id == id }
+
         fun normalize(list: List<MicSourceId>): List<MicSourceId> {
-            val out = ArrayList<MicSourceId>()
+            val out = ArrayList<MicSourceId>(3)
             list.forEach { if (it !in out) out.add(it) }
             DEFAULT_ORDER.forEach { if (it !in out) out.add(it) }
             return out
@@ -82,6 +59,7 @@ enum class MicSourceId(val id: String, val label: String, val detail: String) {
 }
 
 enum class GestureAction(val id: String, val label: String) {
+    SWITCH_PASEO_HOST("switch_paseo_host", "Switch Paseo Host"),
     MEDIA_PLAY_PAUSE("media_play_pause", "Media Play / Pause"),
     MEDIA_NEXT("media_next", "Media Next Track"),
     MEDIA_PREV("media_prev", "Media Previous Track"),
@@ -127,136 +105,17 @@ data class PaseoModelOption(
     val defaultThinkingOptionId: String = "",
 )
 
-data class GemAccountOption(
-    val id: String,
-    val email: String,
-    val authuser: String = "0",
-    val isDefault: Boolean = false,
-    val source: String = "local", // "antigravitly", "gem", or "local"
-    val models: List<GemWebClient.GemModelInfo> = emptyList(),
-) {
-    fun toJson(): JSONObject {
-        val mArr = JSONArray()
-        models.forEach { mArr.put(it.toJson()) }
-        return JSONObject()
-            .put("id", id)
-            .put("email", email)
-            .put("authuser", authuser)
-            .put("isDefault", isDefault)
-            .put("source", source)
-            .put("models", mArr)
-    }
-
-    companion object {
-        fun fromJson(o: JSONObject): GemAccountOption? {
-            val id = o.optString("id", "").trim()
-            val email = o.optString("email", "").trim().lowercase()
-            if (id.isEmpty() || email.isEmpty()) return null
-            val mArr = o.optJSONArray("models")
-            val mList = ArrayList<GemWebClient.GemModelInfo>()
-            if (mArr != null) {
-                for (i in 0 until mArr.length()) {
-                    mArr.optJSONObject(i)?.let { GemWebClient.GemModelInfo.fromJson(it) }?.let { mList.add(it) }
-                }
-            }
-            return GemAccountOption(
-                id = id,
-                email = email,
-                authuser = o.optString("authuser", "0").trim().ifBlank { "0" },
-                isDefault = o.optBoolean("isDefault", false),
-                source = o.optString("source", "local").ifBlank { "local" },
-                models = mList,
-            )
-        }
-    }
-}
-
-data class GemSkillRecord(
+/**
+ * One configured Paseo host in Ringly. Users can add unlimited Paseo hosts (e.g. MacBook via
+ * Paseo Relay, embedded on-phone Paseo daemon on 127.0.0.1:6767, home server, etc.).
+ * Pairing URLs and passwords are persisted encrypted in Android Keystore (AES256-GCM).
+ */
+data class PaseoHostProfile(
     val id: String,
     val name: String,
-    val description: String = "",
-    val content: String = "",
-    val enabled: Boolean = true,
-    val source: String = "local", // "local" or "skillsly"
-) {
-    fun toJson(): JSONObject = JSONObject()
-        .put("id", id)
-        .put("name", name)
-        .put("description", description)
-        .put("content", content)
-        .put("enabled", enabled)
-        .put("source", source)
-
-    companion object {
-        fun fromJson(o: JSONObject): GemSkillRecord? {
-            val name = o.optString("name", "").trim()
-            if (name.isEmpty()) return null
-            val id = o.optString("id", "").trim().ifEmpty {
-                "skill:${name.lowercase().replace(Regex("[^a-z0-9._-]+"), "_")}"
-            }
-            return GemSkillRecord(
-                id = id,
-                name = name,
-                description = o.optString("description", "").trim(),
-                content = o.optString("content", "").trim(),
-                enabled = o.optBoolean("enabled", true),
-                source = o.optString("source", "local").ifBlank { "local" },
-            )
-        }
-    }
-}
-
-data class GemMcpServerRecord(
-    val id: String,
-    val name: String,
-    val transport: String = "http", // "http" or "sse"
-    val url: String,
-    val description: String = "",
-    val enabled: Boolean = true,
-    val requiresAuth: Boolean = false,
-    val source: String = "local", // "local" or "mcpsly"
-) {
-    fun toJson(): JSONObject = JSONObject()
-        .put("id", id)
-        .put("name", name)
-        .put("transport", transport)
-        .put("url", url)
-        .put("description", description)
-        .put("enabled", enabled)
-        .put("requiresAuth", requiresAuth)
-        .put("source", source)
-
-    companion object {
-        fun fromJson(o: JSONObject): GemMcpServerRecord? {
-            val name = o.optString("name", "").trim()
-            val url = o.optString("url", "").trim()
-            if (name.isEmpty() || url.isEmpty()) return null
-            val id = o.optString("id", "").trim().ifEmpty {
-                "mcp:${name.lowercase().replace(Regex("[^a-z0-9._-]+"), "_")}"
-            }
-            val transport = if (o.optString("transport", "http").equals("sse", ignoreCase = true)) "sse" else "http"
-            return GemMcpServerRecord(
-                id = id,
-                name = name,
-                transport = transport,
-                url = url,
-                description = o.optString("description", "").trim(),
-                enabled = o.optBoolean("enabled", true),
-                requiresAuth = o.optBoolean("requiresAuth", false),
-                source = o.optString("source", "local").ifBlank { "local" },
-            )
-        }
-    }
-}
-
-data class PlatformSettings(
-    // 2 Voice Platforms: independent switches + priority order
-    val paseoEnabled: Boolean = true,
-    val geminiAssistantEnabled: Boolean = true,
-    val platformPriority: List<VoicePlatformId> = VoicePlatformId.DEFAULT_ORDER,
-
-    // Paseo Relay config (pairingUrl encrypted locally only)
-    val paseoPairingUrl: String = "",
+    val pairingUrl: String = "",
+    val password: String = "",
+    val isLocalDaemon: Boolean = false,
     val paseoModel: String = "auto",
     val paseoAccountId: String = "auto",
     val paseoProjectPath: String = "/",
@@ -264,19 +123,66 @@ data class PlatformSettings(
     val paseoAutoArchiveAction: String = "archive", // "archive" or "delete"
     val paseoThinkingLevel: String = "auto",
     val paseoTtsMode: TtsEngineMode = TtsEngineMode.PHONE_NEURAL,
+) {
+    fun toMetaJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("isLocalDaemon", isLocalDaemon)
+        .put("paseoModel", paseoModel)
+        .put("paseoAccountId", paseoAccountId)
+        .put("paseoProjectPath", paseoProjectPath)
+        .put("paseoAutoArchiveMin", paseoAutoArchiveMin)
+        .put("paseoAutoArchiveAction", if (paseoAutoArchiveAction == "delete") "delete" else "archive")
+        .put("paseoThinkingLevel", paseoThinkingLevel)
+        .put("paseoTtsMode", paseoTtsMode.id)
+
+    companion object {
+        fun fromMetaJson(o: JSONObject, pairingUrl: String, password: String): PaseoHostProfile? {
+            val id = o.optString("id", "").trim()
+            val name = o.optString("name", "").trim()
+            if (id.isEmpty() || name.isEmpty()) return null
+            val isLocal = o.optBoolean("isLocalDaemon", id == RinglySettingsStore.LOCAL_HOST_ID)
+            return PaseoHostProfile(
+                id = id,
+                name = name,
+                pairingUrl = if (isLocal) LocalPaseoDaemonManager.LOOPBACK_WS_URL else pairingUrl,
+                password = password,
+                isLocalDaemon = isLocal,
+                paseoModel = o.optString("paseoModel", "auto").ifBlank { "auto" },
+                paseoAccountId = o.optString("paseoAccountId", "auto").ifBlank { "auto" },
+                paseoProjectPath = o.optString("paseoProjectPath", "/").ifBlank { "/" },
+                paseoAutoArchiveMin = o.optInt("paseoAutoArchiveMin", 30).coerceIn(0, 10080),
+                paseoAutoArchiveAction = if (o.optString("paseoAutoArchiveAction") == "delete") "delete" else "archive",
+                paseoThinkingLevel = o.optString("paseoThinkingLevel", "auto").ifBlank { "auto" },
+                paseoTtsMode = TtsEngineMode.fromId(o.optString("paseoTtsMode", TtsEngineMode.PHONE_NEURAL.id)),
+            )
+        }
+    }
+}
+
+data class PlatformSettings(
+    // Unlimited Paseo hosts + single active selection (no fallback priority chain)
+    val paseoHosts: List<PaseoHostProfile> = listOf(
+        PaseoHostProfile(id = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID, name = "Mac"),
+        PaseoHostProfile(
+            id = RinglySettingsStore.LOCAL_HOST_ID,
+            name = "This Phone",
+            pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
+            isLocalDaemon = true,
+        ),
+    ),
+    val activePaseoHostId: String = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID,
+
+    // Embedded on-phone Paseo daemon settings
+    val localDaemonEnabled: Boolean = true,
+    val localDaemonRelayEnabled: Boolean = false,
+
+    // Global audio & language preferences
     val voiceLanguage: String = "auto",
-
-    // Gemini Assistant config (native Gem CLI BG3 WebChannel protocol; cookies stay encrypted locally)
-    val gemAccountId: String = "auto",
-    val gemModel: String = "auto",
-    val gemThinkingLevel: String = "high",
-    val gemIdleResetMin: Int = 30,
-
-    // Audio I/O routing
     val micInputOrder: List<MicSourceId> = MicSourceId.DEFAULT_ORDER,
     val outputPolicy: SpeakPolicy = SpeakPolicy.EARBUDS_ONLY,
 
-    // Ring gestures & Tasker (Hold Voice always uses Platforms priority order; all gesture slots default to Tasker)
+    // Ring gestures & Tasker (Hold Voice routes to active Paseo host; all gesture slots default to Tasker)
     val holdVoiceEnabled: Boolean = true,
     val holdStartAction: GestureAction = GestureAction.TASKER_ONLY,
     val holdEndAction: GestureAction = GestureAction.TASKER_ONLY,
@@ -297,9 +203,22 @@ data class PlatformSettings(
 
     val syncedUpdatedAt: Long = 0L,
 ) {
-    fun isPlatformEnabled(id: VoicePlatformId): Boolean = when (id) {
-        VoicePlatformId.PASEO -> paseoEnabled
-        VoicePlatformId.GEMINI_ASSISTANT -> geminiAssistantEnabled
+    fun activeHost(): PaseoHostProfile =
+        paseoHosts.firstOrNull { it.id == activePaseoHostId }
+            ?: paseoHosts.firstOrNull()
+            ?: PaseoHostProfile(id = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID, name = "Mac")
+
+    fun withActiveHostUpdated(transform: (PaseoHostProfile) -> PaseoHostProfile): PlatformSettings {
+        val targetId = activeHost().id
+        val updated = paseoHosts.map { if (it.id == targetId) transform(it) else it }
+        return copy(paseoHosts = updated)
+    }
+
+    fun nextHostAfter(currentId: String = activeHost().id): PaseoHostProfile {
+        if (paseoHosts.isEmpty()) return activeHost()
+        val idx = paseoHosts.indexOfFirst { it.id == currentId }
+        val nextIdx = if (idx < 0) 0 else (idx + 1) % paseoHosts.size
+        return paseoHosts[nextIdx]
     }
 }
 
@@ -307,25 +226,17 @@ data class PlatformSettings(
  * Local encrypted preferences store (Android Keystore AES256-GCM).
  * Zero credentials are ever bundled in source code or logged.
  */
-class RinglySettingsStore(context: Context) {
-    private val appContext = context.applicationContext
-
-    private val securePrefs: SharedPreferences = createEncryptedPrefs()
+class RinglySettingsStore(private val context: Context) {
     private val plainPrefs: SharedPreferences =
-        appContext.getSharedPreferences(PLAIN_PREFS_NAME, Context.MODE_PRIVATE)
+        context.getSharedPreferences(PLAIN_PREFS_NAME, Context.MODE_PRIVATE)
 
-    init {
-        migrateLegacyPairingUrl()
-        migrateLegacyToV13()
-    }
-
-    private fun createEncryptedPrefs(): SharedPreferences {
-        return runCatching {
-            val masterKey = MasterKey.Builder(appContext)
+    private val securePrefs: SharedPreferences by lazy {
+        runCatching {
+            val masterKey = MasterKey.Builder(context)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                 .build()
             EncryptedSharedPreferences.create(
-                appContext,
+                context,
                 SECURE_PREFS_NAME,
                 masterKey,
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
@@ -333,44 +244,43 @@ class RinglySettingsStore(context: Context) {
             )
         }.getOrElse { err ->
             Log.w(TAG, "EncryptedSharedPreferences fallback: ${err.message}")
-            appContext.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+            context.getSharedPreferences("${SECURE_PREFS_NAME}_fallback", Context.MODE_PRIVATE)
         }
     }
 
-    private fun migrateLegacyPairingUrl() {
-        val existing = securePrefs.getString(KEY_PASEO_URL, "").orEmpty()
-        if (existing.isBlank()) {
-            val legacy = plainPrefs.getString("pairing_url", "").orEmpty()
-            if (legacy.isNotBlank()) {
-                securePrefs.edit().putString(KEY_PASEO_URL, legacy).apply()
-                plainPrefs.edit().remove("pairing_url").apply()
-            }
+    fun defaultPhoneHostName(): String {
+        val deviceName = runCatching {
+            Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.trim()
+        }.getOrNull().orEmpty()
+        if (deviceName.isNotEmpty() && !deviceName.equals("unknown", ignoreCase = true)) {
+            return deviceName.take(28)
         }
+        val model = Build.MODEL?.trim().orEmpty()
+        if (model.isNotEmpty()) return model.take(28)
+        return "This Phone"
     }
 
-    private fun migrateLegacyToV13() {
-        if (plainPrefs.getBoolean(KEY_MIGRATED_V13, false)) return
-        val hasOldKeys = plainPrefs.contains("phone_assistant_enabled") ||
-            plainPrefs.contains("assistant_audio_enabled") ||
-            plainPrefs.contains("gemini_api_enabled")
-        val edit = plainPrefs.edit().putBoolean(KEY_MIGRATED_V13, true)
-        if (hasOldKeys && !plainPrefs.contains(KEY_GEM_ASSISTANT_ENABLED)) {
-            val anyOldEnabled = plainPrefs.getBoolean("phone_assistant_enabled", true) ||
-                plainPrefs.getBoolean("assistant_audio_enabled", false) ||
-                plainPrefs.getBoolean("gemini_api_enabled", false)
-            edit.putBoolean(KEY_GEM_ASSISTANT_ENABLED, anyOldEnabled)
+    fun getLocalDaemonPassword(): String = securePrefs.getString(KEY_LOCAL_DAEMON_PASSWORD, "").orEmpty()
+
+    fun getOrCreateLocalDaemonPassword(): String {
+        val existing = getLocalDaemonPassword()
+        if (existing.isNotBlank()) return existing
+        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+        val rng = SecureRandom()
+        val pw = buildString(20) {
+            repeat(20) { append(alphabet[rng.nextInt(alphabet.length)]) }
         }
-        val oldPrio = plainPrefs.getString(KEY_PLATFORM_PRIORITY, null)
-        if (!oldPrio.isNullOrBlank()) {
-            edit.putString(KEY_PLATFORM_PRIORITY, VoicePlatformId.toCsv(VoicePlatformId.parseCsv(oldPrio)))
-        }
-        edit.remove("phone_assistant_enabled")
-            .remove("assistant_audio_enabled")
-            .remove("gemini_api_enabled")
-            .remove("gemini_model")
-            .remove("gemini_thinking")
+        securePrefs.edit()
+            .putString(KEY_LOCAL_DAEMON_PASSWORD, pw)
+            .remove(KEY_LOCAL_DAEMON_PASSWORD_HASH)
             .apply()
-        securePrefs.edit().remove("gemini_api_key").apply()
+        return pw
+    }
+
+    fun getLocalDaemonPasswordHash(): String = securePrefs.getString(KEY_LOCAL_DAEMON_PASSWORD_HASH, "").orEmpty()
+
+    fun saveLocalDaemonPasswordHash(hash: String) {
+        securePrefs.edit().putString(KEY_LOCAL_DAEMON_PASSWORD_HASH, hash).apply()
     }
 
     fun load(): PlatformSettings {
@@ -379,24 +289,56 @@ class RinglySettingsStore(context: Context) {
         } else {
             plainPrefs.getInt(KEY_HR_INTERVAL, 60)
         }
+
+        val localPassword = getOrCreateLocalDaemonPassword()
+        var hosts = loadHostsInternal(localPassword)
+        if (hosts.isEmpty()) {
+            // Migrate legacy single-host Paseo settings into Host #1 + add built-in phone daemon as Host #2.
+            val legacyUrl = securePrefs.getString(KEY_PASEO_URL, "").orEmpty()
+            val remote = PaseoHostProfile(
+                id = DEFAULT_REMOTE_HOST_ID,
+                name = "Mac",
+                pairingUrl = legacyUrl,
+                password = "",
+                isLocalDaemon = false,
+                paseoModel = plainPrefs.getString(KEY_PASEO_MODEL, "auto").orEmpty().ifBlank { "auto" },
+                paseoAccountId = plainPrefs.getString(KEY_PASEO_ACCOUNT, "auto").orEmpty().ifBlank { "auto" },
+                paseoProjectPath = plainPrefs.getString(KEY_PASEO_PROJECT_PATH, "/").orEmpty().ifBlank { "/" },
+                paseoAutoArchiveMin = plainPrefs.getInt(KEY_PASEO_AUTO_ARCHIVE_MIN, 30),
+                paseoAutoArchiveAction = plainPrefs.getString(KEY_PASEO_AUTO_ARCHIVE_ACTION, "archive")
+                    .orEmpty().let { if (it == "delete") "delete" else "archive" },
+                paseoThinkingLevel = plainPrefs.getString(KEY_PASEO_THINKING, "auto").orEmpty().ifBlank { "auto" },
+                paseoTtsMode = TtsEngineMode.fromId(plainPrefs.getString(KEY_PASEO_TTS_MODE, TtsEngineMode.PHONE_NEURAL.id)),
+            )
+            val local = PaseoHostProfile(
+                id = LOCAL_HOST_ID,
+                name = defaultPhoneHostName(),
+                pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
+                password = localPassword,
+                isLocalDaemon = true,
+                paseoTtsMode = TtsEngineMode.PHONE_NEURAL,
+            )
+            hosts = listOf(remote, local)
+        } else if (hosts.none { it.isLocalDaemon }) {
+            hosts = hosts + PaseoHostProfile(
+                id = LOCAL_HOST_ID,
+                name = defaultPhoneHostName(),
+                pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
+                password = localPassword,
+                isLocalDaemon = true,
+                paseoTtsMode = TtsEngineMode.PHONE_NEURAL,
+            )
+        }
+
+        val savedActiveId = plainPrefs.getString(KEY_ACTIVE_HOST_ID, "").orEmpty()
+        val activeId = if (hosts.any { it.id == savedActiveId }) savedActiveId else hosts.first().id
+
         return PlatformSettings(
-            paseoEnabled = plainPrefs.getBoolean(KEY_PASEO_ENABLED, true),
-            geminiAssistantEnabled = plainPrefs.getBoolean(KEY_GEM_ASSISTANT_ENABLED, true),
-            platformPriority = VoicePlatformId.parseCsv(plainPrefs.getString(KEY_PLATFORM_PRIORITY, null)),
-            paseoPairingUrl = securePrefs.getString(KEY_PASEO_URL, "").orEmpty(),
-            paseoModel = plainPrefs.getString(KEY_PASEO_MODEL, "auto").orEmpty().ifBlank { "auto" },
-            paseoAccountId = plainPrefs.getString(KEY_PASEO_ACCOUNT, "auto").orEmpty().ifBlank { "auto" },
-            paseoProjectPath = plainPrefs.getString(KEY_PASEO_PROJECT_PATH, "/").orEmpty().ifBlank { "/" },
-            paseoAutoArchiveMin = plainPrefs.getInt(KEY_PASEO_AUTO_ARCHIVE_MIN, 30),
-            paseoAutoArchiveAction = plainPrefs.getString(KEY_PASEO_AUTO_ARCHIVE_ACTION, "archive")
-                .orEmpty().let { if (it == "delete") "delete" else "archive" },
-            paseoThinkingLevel = plainPrefs.getString(KEY_PASEO_THINKING, "auto").orEmpty().ifBlank { "auto" },
-            paseoTtsMode = TtsEngineMode.fromId(plainPrefs.getString(KEY_PASEO_TTS_MODE, TtsEngineMode.PHONE_NEURAL.id)),
+            paseoHosts = hosts,
+            activePaseoHostId = activeId,
+            localDaemonEnabled = plainPrefs.getBoolean(KEY_LOCAL_DAEMON_ENABLED, true),
+            localDaemonRelayEnabled = plainPrefs.getBoolean(KEY_LOCAL_DAEMON_RELAY, false),
             voiceLanguage = plainPrefs.getString(KEY_VOICE_LANG, "auto").orEmpty().ifBlank { "auto" },
-            gemAccountId = plainPrefs.getString(KEY_GEM_ACCOUNT_ID, "auto").orEmpty().ifBlank { "auto" },
-            gemModel = plainPrefs.getString(KEY_GEM_MODEL, "auto").orEmpty().ifBlank { "auto" },
-            gemThinkingLevel = normalizeGemThinking(plainPrefs.getString(KEY_GEM_THINKING, "high")),
-            gemIdleResetMin = plainPrefs.getInt(KEY_GEM_IDLE_RESET_MIN, 30),
             micInputOrder = MicSourceId.parseCsv(plainPrefs.getString(KEY_MIC_INPUT_ORDER, null)),
             outputPolicy = SpeakPolicy.fromId(
                 plainPrefs.getString(KEY_OUTPUT_POLICY, plainPrefs.getString(KEY_PASEO_SPEAK, SpeakPolicy.EARBUDS_ONLY.id)),
@@ -439,26 +381,40 @@ class RinglySettingsStore(context: Context) {
     }
 
     fun save(settings: PlatformSettings) {
-        securePrefs.edit()
-            .putString(KEY_PASEO_URL, settings.paseoPairingUrl.trim())
-            .apply()
+        val localPassword = getOrCreateLocalDaemonPassword()
+        val normalizedHosts = settings.paseoHosts.map { host ->
+            if (host.isLocalDaemon) {
+                host.copy(
+                    pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
+                    password = localPassword,
+                )
+            } else {
+                host
+            }
+        }
+        val active = normalizedHosts.firstOrNull { it.id == settings.activePaseoHostId } ?: normalizedHosts.firstOrNull()
+
+        // Store all host URLs & passwords encrypted in Android Keystore.
+        val secEdit = securePrefs.edit()
+        val metaArr = JSONArray()
+        for (h in normalizedHosts) {
+            metaArr.put(h.toMetaJson())
+            if (!h.isLocalDaemon) {
+                secEdit.putString(hostUrlKey(h.id), h.pairingUrl.trim())
+                secEdit.putString(hostPwKey(h.id), h.password.trim())
+            }
+        }
+        if (active != null && !active.isLocalDaemon) {
+            secEdit.putString(KEY_PASEO_URL, active.pairingUrl.trim())
+        }
+        secEdit.apply()
 
         plainPrefs.edit()
-            .putBoolean(KEY_PASEO_ENABLED, settings.paseoEnabled)
-            .putBoolean(KEY_GEM_ASSISTANT_ENABLED, settings.geminiAssistantEnabled)
-            .putString(KEY_PLATFORM_PRIORITY, VoicePlatformId.toCsv(settings.platformPriority))
-            .putString(KEY_PASEO_MODEL, settings.paseoModel.trim().ifBlank { "auto" })
-            .putString(KEY_PASEO_ACCOUNT, settings.paseoAccountId.trim().ifBlank { "auto" })
-            .putString(KEY_PASEO_PROJECT_PATH, settings.paseoProjectPath.trim().ifBlank { "/" })
-            .putInt(KEY_PASEO_AUTO_ARCHIVE_MIN, settings.paseoAutoArchiveMin.coerceIn(0, 10080))
-            .putString(KEY_PASEO_AUTO_ARCHIVE_ACTION, if (settings.paseoAutoArchiveAction == "delete") "delete" else "archive")
-            .putString(KEY_PASEO_THINKING, settings.paseoThinkingLevel.trim().ifBlank { "auto" })
-            .putString(KEY_PASEO_TTS_MODE, settings.paseoTtsMode.id)
+            .putString(KEY_PASEO_HOSTS_META, metaArr.toString())
+            .putString(KEY_ACTIVE_HOST_ID, active?.id ?: DEFAULT_REMOTE_HOST_ID)
+            .putBoolean(KEY_LOCAL_DAEMON_ENABLED, settings.localDaemonEnabled)
+            .putBoolean(KEY_LOCAL_DAEMON_RELAY, settings.localDaemonRelayEnabled)
             .putString(KEY_VOICE_LANG, settings.voiceLanguage.trim().ifBlank { "auto" })
-            .putString(KEY_GEM_ACCOUNT_ID, settings.gemAccountId.trim().ifBlank { "auto" })
-            .putString(KEY_GEM_MODEL, settings.gemModel.trim().ifBlank { "auto" })
-            .putString(KEY_GEM_THINKING, normalizeGemThinking(settings.gemThinkingLevel))
-            .putInt(KEY_GEM_IDLE_RESET_MIN, settings.gemIdleResetMin.coerceIn(0, 10080))
             .putString(KEY_MIC_INPUT_ORDER, MicSourceId.toCsv(settings.micInputOrder))
             .putString(KEY_OUTPUT_POLICY, settings.outputPolicy.id)
             .putBoolean(KEY_HOLD_VOICE_ENABLED, settings.holdVoiceEnabled)
@@ -480,186 +436,32 @@ class RinglySettingsStore(context: Context) {
             .apply()
     }
 
-    // --- Encrypted Gemini Assistant Accounts & Session Cursor ---
-
-    fun loadGemAccounts(): List<GemAccountOption> {
-        val raw = plainPrefs.getString(KEY_GEM_ACCOUNTS_META, null) ?: return emptyList()
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-        val out = ArrayList<GemAccountOption>()
-        for (i in 0 until arr.length()) {
-            arr.optJSONObject(i)?.let { GemAccountOption.fromJson(it) }?.let { out.add(it) }
-        }
-        return out
-    }
-
-    fun saveGemAccountsMeta(accounts: List<GemAccountOption>) {
-        val arr = JSONArray()
-        accounts.forEach { arr.put(it.toJson()) }
-        plainPrefs.edit().putString(KEY_GEM_ACCOUNTS_META, arr.toString()).apply()
-    }
-
-    fun mergeRemoteGemAccounts(
-        incoming: List<GemAccountOption>,
-        cookiesById: Map<String, String>,
-        statesById: Map<String, GemWebClient.GemSessionState>,
-    ): List<GemAccountOption> {
-        // Preserve any locally pasted accounts not overwritten by remote emails, and update matching accounts.
-        val byEmail = LinkedHashMap<String, GemAccountOption>()
-        for (existing in loadGemAccounts()) {
-            if (existing.source == "local") {
-                byEmail[existing.email.lowercase()] = existing
-            }
-        }
-        val secEdit = securePrefs.edit()
-        for (acc in incoming) {
-            val key = acc.email.lowercase()
-            byEmail[key] = acc
-            cookiesById[acc.id]?.takeIf { it.isNotBlank() }?.let { secEdit.putString(cookieKey(acc.id), it) }
-            statesById[acc.id]?.let { secEdit.putString(stateKey(acc.id), it.toJson().toString()) }
-        }
-        secEdit.apply()
-        val merged = byEmail.values.toList()
-        saveGemAccountsMeta(merged)
-        return merged
-    }
-
-    fun upsertLocalGemAccount(cookie: String, state: GemWebClient.GemSessionState): Pair<GemAccountOption, List<GemAccountOption>> {
-        val cleanEmail = state.email.trim().lowercase()
-        val id = "local:${cleanEmail.replace(Regex("[^a-z0-9._-]+"), "_")}"
-        val existing = loadGemAccounts().toMutableList()
-        val idx = existing.indexOfFirst { it.email.equals(cleanEmail, ignoreCase = true) }
-        val finalId = if (idx >= 0) existing[idx].id else id
-        val record = GemAccountOption(
-            id = finalId,
-            email = cleanEmail,
-            authuser = state.authuser,
-            isDefault = existing.isEmpty() || (idx >= 0 && existing[idx].isDefault),
-            source = if (idx >= 0) existing[idx].source else "local",
-            models = state.availableModels,
-        )
-        if (idx >= 0) existing[idx] = record else existing.add(record)
+    fun deleteHostSecrets(hostId: String) {
+        if (hostId == LOCAL_HOST_ID) return
         securePrefs.edit()
-            .putString(cookieKey(finalId), cookie.trim())
-            .putString(stateKey(finalId), state.toJson().toString())
+            .remove(hostUrlKey(hostId))
+            .remove(hostPwKey(hostId))
             .apply()
-        saveGemAccountsMeta(existing)
-        return record to existing
     }
 
-    fun getGemCookie(accountId: String): String =
-        securePrefs.getString(cookieKey(accountId), "").orEmpty()
-
-    fun saveGemCookie(accountId: String, cookie: String) {
-        if (cookie.isBlank()) return
-        securePrefs.edit().putString(cookieKey(accountId), cookie.trim()).apply()
-    }
-
-    fun getGemSessionState(accountId: String): GemWebClient.GemSessionState? {
-        val raw = securePrefs.getString(stateKey(accountId), null) ?: return null
-        return runCatching { GemWebClient.GemSessionState.fromJson(JSONObject(raw)) }.getOrNull()
-    }
-
-    fun saveGemSessionState(accountId: String, state: GemWebClient.GemSessionState) {
-        securePrefs.edit().putString(stateKey(accountId), state.toJson().toString()).apply()
-        val list = loadGemAccounts().map { acc ->
-            if (acc.id == accountId) acc.copy(
-                email = state.email.ifBlank { acc.email },
-                authuser = state.authuser,
-                models = if (state.availableModels.isNotEmpty()) state.availableModels else acc.models,
-            ) else acc
-        }
-        saveGemAccountsMeta(list)
-    }
-
-    fun removeGemAccount(accountId: String): List<GemAccountOption> {
-        val next = loadGemAccounts().filterNot { it.id == accountId }
-        val normalized = if (next.isNotEmpty() && next.none { it.isDefault }) {
-            next.mapIndexed { idx, acc -> if (idx == 0) acc.copy(isDefault = true) else acc }
-        } else {
-            next
-        }
-        securePrefs.edit()
-            .remove(cookieKey(accountId))
-            .remove(stateKey(accountId))
-            .apply()
-        saveGemAccountsMeta(normalized)
-        return normalized
-    }
-
-    // --- Local Gem Skills & Remote MCP Servers (auth tokens encrypted in Android Keystore) ---
-
-    fun loadGemSkills(): List<GemSkillRecord> {
-        val raw = plainPrefs.getString(KEY_GEM_SKILLS_JSON, null) ?: return emptyList()
+    private fun loadHostsInternal(localPassword: String): List<PaseoHostProfile> {
+        val raw = plainPrefs.getString(KEY_PASEO_HOSTS_META, null) ?: return emptyList()
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-        val out = ArrayList<GemSkillRecord>()
+        val out = ArrayList<PaseoHostProfile>()
         for (i in 0 until arr.length()) {
-            arr.optJSONObject(i)?.let { GemSkillRecord.fromJson(it) }?.let { out.add(it) }
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id", "").trim()
+            if (id.isEmpty()) continue
+            val isLocal = o.optBoolean("isLocalDaemon", id == LOCAL_HOST_ID)
+            val url = if (isLocal) LocalPaseoDaemonManager.LOOPBACK_WS_URL else securePrefs.getString(hostUrlKey(id), "").orEmpty()
+            val pw = if (isLocal) localPassword else securePrefs.getString(hostPwKey(id), "").orEmpty()
+            PaseoHostProfile.fromMetaJson(o, url, pw)?.let { out.add(it) }
         }
         return out
     }
 
-    fun saveGemSkills(skills: List<GemSkillRecord>) {
-        val arr = JSONArray()
-        skills.forEach { arr.put(it.toJson()) }
-        plainPrefs.edit().putString(KEY_GEM_SKILLS_JSON, arr.toString()).apply()
-    }
-
-    fun loadGemMcps(): List<GemMcpServerRecord> {
-        val raw = plainPrefs.getString(KEY_GEM_MCPS_JSON, null) ?: return emptyList()
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-        val out = ArrayList<GemMcpServerRecord>()
-        for (i in 0 until arr.length()) {
-            arr.optJSONObject(i)?.let { GemMcpServerRecord.fromJson(it) }?.let { out.add(it) }
-        }
-        return out
-    }
-
-    fun saveGemMcps(servers: List<GemMcpServerRecord>) {
-        val arr = JSONArray()
-        servers.forEach { arr.put(it.toJson()) }
-        plainPrefs.edit().putString(KEY_GEM_MCPS_JSON, arr.toString()).apply()
-    }
-
-    fun getGemMcpAuthHeader(serverId: String): String =
-        securePrefs.getString("gem_mcp_auth_$serverId", "").orEmpty()
-
-    fun saveGemMcpAuthHeader(serverId: String, authHeader: String) {
-        val edit = securePrefs.edit()
-        if (authHeader.isBlank()) edit.remove("gem_mcp_auth_$serverId")
-        else edit.putString("gem_mcp_auth_$serverId", authHeader.trim())
-        edit.apply()
-    }
-
-    fun getGemActiveConversationId(): String = plainPrefs.getString(KEY_GEM_ACTIVE_CONV_ID, "").orEmpty()
-    fun getGemActiveAccountId(): String = plainPrefs.getString(KEY_GEM_ACTIVE_ACC_ID, "").orEmpty()
-    fun getGemActiveSourcePath(): String = plainPrefs.getString(KEY_GEM_ACTIVE_SOURCE_PATH, "/app").orEmpty().ifBlank { "/app" }
-    fun getGemLastFinishedAtMs(): Long = plainPrefs.getLong(KEY_GEM_LAST_TURN_AT, 0L)
-
-    fun saveGemActiveSession(
-        conversationId: String,
-        accountId: String,
-        lastFinishedAtMs: Long,
-        sourcePath: String = "/app",
-    ) {
-        plainPrefs.edit()
-            .putString(KEY_GEM_ACTIVE_CONV_ID, conversationId)
-            .putString(KEY_GEM_ACTIVE_ACC_ID, accountId)
-            .putString(KEY_GEM_ACTIVE_SOURCE_PATH, sourcePath.ifBlank { "/app" })
-            .putLong(KEY_GEM_LAST_TURN_AT, lastFinishedAtMs)
-            .apply()
-    }
-
-    fun clearGemActiveSession() {
-        plainPrefs.edit()
-            .remove(KEY_GEM_ACTIVE_CONV_ID)
-            .remove(KEY_GEM_ACTIVE_ACC_ID)
-            .remove(KEY_GEM_ACTIVE_SOURCE_PATH)
-            .putLong(KEY_GEM_LAST_TURN_AT, 0L)
-            .apply()
-    }
-
-    private fun cookieKey(accountId: String): String = "gem_cookie_$accountId"
-    private fun stateKey(accountId: String): String = "gem_state_$accountId"
+    private fun hostUrlKey(hostId: String): String = "host_url_$hostId"
+    private fun hostPwKey(hostId: String): String = "host_pw_$hostId"
 
     // --- Ring & Keep-Alive Metadata ---
 
@@ -683,10 +485,20 @@ class RinglySettingsStore(context: Context) {
         private const val SECURE_PREFS_NAME = "ringly_secure_prefs"
         private const val PLAIN_PREFS_NAME = "ringly_prefs"
 
+        const val DEFAULT_REMOTE_HOST_ID = "primary_remote"
+        const val LOCAL_HOST_ID = "local_phone"
+
+        fun newHostId(): String = "host_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+
+        private const val KEY_PASEO_HOSTS_META = "paseo_hosts_meta"
+        private const val KEY_ACTIVE_HOST_ID = "active_paseo_host_id"
+        private const val KEY_LOCAL_DAEMON_ENABLED = "local_daemon_enabled"
+        private const val KEY_LOCAL_DAEMON_RELAY = "local_daemon_relay"
+        private const val KEY_LOCAL_DAEMON_PASSWORD = "local_daemon_password"
+        private const val KEY_LOCAL_DAEMON_PASSWORD_HASH = "local_daemon_password_hash"
+
+        // Legacy single-host keys kept for automatic one-time migration
         private const val KEY_PASEO_URL = "paseo_pairing_url"
-        private const val KEY_PASEO_ENABLED = "paseo_enabled"
-        private const val KEY_GEM_ASSISTANT_ENABLED = "gemini_assistant_enabled"
-        private const val KEY_PLATFORM_PRIORITY = "platform_priority"
         private const val KEY_PASEO_MODEL = "paseo_model"
         private const val KEY_PASEO_ACCOUNT = "paseo_account_id"
         private const val KEY_PASEO_PROJECT_PATH = "paseo_project_path"
@@ -695,18 +507,8 @@ class RinglySettingsStore(context: Context) {
         private const val KEY_PASEO_THINKING = "paseo_thinking"
         private const val KEY_PASEO_SPEAK = "paseo_speak"
         private const val KEY_PASEO_TTS_MODE = "paseo_tts_mode"
+
         private const val KEY_VOICE_LANG = "voice_language"
-        private const val KEY_GEM_ACCOUNT_ID = "gem_account_id"
-        private const val KEY_GEM_MODEL = "gem_model"
-        private const val KEY_GEM_THINKING = "gem_thinking"
-        private const val KEY_GEM_IDLE_RESET_MIN = "gem_idle_reset_min"
-        private const val KEY_GEM_ACCOUNTS_META = "gem_accounts_meta"
-        private const val KEY_GEM_SKILLS_JSON = "gem_skills_json"
-        private const val KEY_GEM_MCPS_JSON = "gem_mcps_json"
-        private const val KEY_GEM_ACTIVE_CONV_ID = "gem_active_conv_id"
-        private const val KEY_GEM_ACTIVE_ACC_ID = "gem_active_acc_id"
-        private const val KEY_GEM_ACTIVE_SOURCE_PATH = "gem_active_source_path"
-        private const val KEY_GEM_LAST_TURN_AT = "gem_last_turn_at"
         private const val KEY_MIC_INPUT_ORDER = "mic_input_order"
         private const val KEY_OUTPUT_POLICY = "output_policy"
         private const val KEY_HOLD_VOICE_ENABLED = "hold_voice_enabled"
@@ -728,17 +530,6 @@ class RinglySettingsStore(context: Context) {
         private const val KEY_RING_ADDR = "ring_address"
         private const val KEY_LAST_VITALS_MEASURE_AT = "last_vitals_measure_at"
         private const val KEY_AUTOSTART_CONFIGURED = "autostart_configured"
-        private const val KEY_MIGRATED_V13 = "migrated_v13"
-
-        fun normalizeGemThinking(raw: String?): String = when (raw?.trim()?.lowercase()) {
-            "low", "standard" -> "low"
-            "medium" -> "medium"
-            else -> "high"
-        }
-
-        val DEFAULT_GEM_MODELS = listOf(
-            GemWebClient.GemModelInfo("auto", "Auto", "Adapts to your needs", "MODE_CATEGORY_AUTO"),
-        )
 
         val DEFAULT_THINKING_OPTIONS = listOf(
             ThinkingOption("auto", "Auto"),
@@ -746,13 +537,6 @@ class RinglySettingsStore(context: Context) {
             ThinkingOption("medium", "Medium"),
             ThinkingOption("high", "High"),
             ThinkingOption("xhigh", "XHigh"),
-        )
-
-        // Matches Paseo Gemini harness thinking levels exactly (High default, Medium, Low).
-        val GEM_THINKING_OPTIONS = listOf(
-            ThinkingOption("high", "High"),
-            ThinkingOption("medium", "Medium"),
-            ThinkingOption("low", "Low"),
         )
 
         val INTERVAL_OPTIONS_MIN = listOf(0, 15, 30, 60, 120, 240, 360)

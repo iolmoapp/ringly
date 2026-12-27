@@ -6,10 +6,10 @@ export const RINGLY_SETTINGS_ID = "ringly";
 export const speakPolicySchema = z.enum(["always", "earbuds", "never"]);
 export const ttsModeSchema = z.enum(["phone_neural", "paseo_server"]);
 export const voiceLanguageSchema = z.enum(["auto", "it", "en"]);
-export const voicePlatformIdSchema = z.enum(["paseo", "gemini_assistant"]);
 export const micSourceIdSchema = z.enum(["ring", "earbuds", "phone"]);
 export const idleChatActionSchema = z.enum(["archive", "delete"]);
 export const gestureActionSchema = z.enum([
+  "switch_paseo_host",
   "media_play_pause",
   "media_next",
   "media_prev",
@@ -19,15 +19,8 @@ export const gestureActionSchema = z.enum([
 ]);
 
 export const syncedSettingsSchema = z.object({
-  // 2 Voice Platforms: individual enable toggles + priority order
+  // Paseo Relay host config (synced live 2-way with active Paseo host in Ringly Android)
   paseoEnabled: z.boolean().catch(true),
-  geminiAssistantEnabled: z.boolean().catch(true),
-  platformPriority: z
-    .array(voicePlatformIdSchema)
-    .min(1)
-    .catch(["paseo", "gemini_assistant"]),
-
-  // Paseo model, account, project, idle chat timeout/action, thinking, TTS & output
   paseoModel: z.string().catch("auto"),
   paseoAccountId: z.string().catch("auto"),
   paseoProjectPath: z.string().catch("/"),
@@ -38,12 +31,6 @@ export const syncedSettingsSchema = z.object({
   paseoTtsMode: ttsModeSchema.catch("phone_neural"),
   voiceLanguage: voiceLanguageSchema.catch("auto"),
 
-  // Gemini Assistant (native Gem CLI protocol): account, model, thinking level, idle reset timer
-  gemAccountId: z.string().catch("auto"),
-  gemModel: z.string().catch("auto"),
-  gemThinkingLevel: z.string().catch("high"),
-  gemIdleResetMin: z.number().int().min(0).max(10080).catch(30),
-
   // Audio I/O priority
   micInputOrder: z
     .array(micSourceIdSchema)
@@ -51,7 +38,7 @@ export const syncedSettingsSchema = z.object({
     .catch(["ring", "earbuds", "phone"]),
   outputPolicy: speakPolicySchema.catch("earbuds"),
 
-  // Ring gestures & Tasker (Hold Voice always uses Platforms priority order; all gesture slots default to Tasker)
+  // Ring gestures & Tasker (Hold Voice routes to active Paseo host; all gesture slots default to Tasker)
   holdVoiceEnabled: z.boolean().catch(true),
   holdStartAction: gestureActionSchema.catch("tasker_only"),
   holdEndAction: gestureActionSchema.catch("tasker_only"),
@@ -76,8 +63,6 @@ export type SyncedSettings = z.output<typeof syncedSettingsSchema>;
 
 export const DEFAULT_SYNCED_SETTINGS: Readonly<SyncedSettings> = {
   paseoEnabled: true,
-  geminiAssistantEnabled: true,
-  platformPriority: ["paseo", "gemini_assistant"],
   paseoModel: "auto",
   paseoAccountId: "auto",
   paseoProjectPath: "/",
@@ -87,10 +72,6 @@ export const DEFAULT_SYNCED_SETTINGS: Readonly<SyncedSettings> = {
   paseoSpeakPolicy: "earbuds",
   paseoTtsMode: "phone_neural",
   voiceLanguage: "auto",
-  gemAccountId: "auto",
-  gemModel: "auto",
-  gemThinkingLevel: "high",
-  gemIdleResetMin: 30,
   micInputOrder: ["ring", "earbuds", "phone"],
   outputPolicy: "earbuds",
   holdVoiceEnabled: true,
@@ -166,21 +147,8 @@ export const ringDeviceSchema = z.object({
   batteryUnrestricted: z.boolean().optional(),
   autostartConfigured: z.boolean().optional(),
   companionBound: z.boolean().optional(),
-  gemAccountCount: z.number().int().min(0).optional(),
-  gemActiveEmail: z.string().optional(),
-  gemModelLabel: z.string().optional(),
-  gemAvailableModels: z
-    .array(
-      z.object({
-        id: z.string(),
-        title: z.string(),
-        description: z.string().optional(),
-      }),
-    )
-    .optional(),
-  gemSkillsCount: z.number().int().min(0).optional(),
-  gemMcpCount: z.number().int().min(0).optional(),
-  gemLastChatId: z.string().optional(),
+  activeHostName: z.string().optional(),
+  hostCount: z.number().int().min(0).optional(),
   measuringHr: z.boolean().optional(),
   measuringSpo2: z.boolean().optional(),
   vitalsStatusText: z.string().optional(),
@@ -420,8 +388,7 @@ export const ringCommandTypeSchema = z.enum([
   "reconnect_ring",
   "disconnect_ring",
   "export_health_connect",
-  "test_gemini_assistant",
-  "new_gem_chat",
+  "switch_paseo_host",
 ]);
 
 export const ringlyCommandRpc = defineRpc({
@@ -470,47 +437,6 @@ export const paseoProjectSchema = z.object({
 
 export type PaseoProjectOption = z.output<typeof paseoProjectSchema>;
 
-export const importedSkillItemSchema = z.object({
-  name: z.string(),
-  description: z.string(),
-  content: z.string(),
-  enabled: z.boolean(),
-});
-
-export type ImportedSkillItem = z.output<typeof importedSkillItemSchema>;
-
-export const importedMcpItemSchema = z.object({
-  name: z.string(),
-  transport: z.enum(["http", "sse"]),
-  url: z.string(),
-  description: z.string(),
-  enabled: z.boolean(),
-  requiresAuth: z.boolean(),
-});
-
-export type ImportedMcpItem = z.output<typeof importedMcpItemSchema>;
-
-/** Explicit user-triggered import of plain Markdown skills from Skillsly (zero secrets). */
-export const ringlySkillslyExportRpc = defineRpc({
-  name: "ringly.skillsly.export",
-  input: z.object({}),
-  output: z.object({
-    installed: z.boolean(),
-    skills: z.array(importedSkillItemSchema),
-  }),
-});
-
-/** Explicit user-triggered import of non-secret remote HTTP/SSE MCP endpoints from MCPsly (all auth headers stripped). */
-export const ringlyMcpslyExportRpc = defineRpc({
-  name: "ringly.mcpsly.export",
-  input: z.object({}),
-  output: z.object({
-    installed: z.boolean(),
-    servers: z.array(importedMcpItemSchema),
-    skippedStdioCount: z.number().int().min(0),
-  }),
-});
-
 export const ringlyProvidersListRpc = defineRpc({
   name: "ringly.providers.list",
   input: z.object({}),
@@ -527,8 +453,6 @@ export const ringlyProvidersListRpc = defineRpc({
     ),
     accounts: z.array(paseoAccountSchema).optional(),
     projects: z.array(paseoProjectSchema).optional(),
-    skillslyInstalled: z.boolean().optional(),
-    mcpslyInstalled: z.boolean().optional(),
   }),
 });
 

@@ -9,12 +9,10 @@ import {
   ringlyEventsSub,
   ringlyHealthSummaryRpc,
   ringlyHealthSyncRpc,
-  ringlyMcpslyExportRpc,
   ringlyProvidersListRpc,
   ringlySettings,
   ringlySettingsGetRpc,
   ringlySettingsUpdateRpc,
-  ringlySkillslyExportRpc,
   ringlyStatusRpc,
   ringlySynthesizeRpc,
   type RinglyConfig,
@@ -28,7 +26,6 @@ import {
   listAvailableModels,
   resolveOrchestratorProvider,
 } from "./server/orchestrator";
-import { exportMcpsFromMcpsly, exportSkillsFromSkillsly } from "./server/paseo-imports";
 import { getCachedTurn, handlePttTurn, startAsyncPttTurn } from "./server/ptt";
 import {
   checkSpeechStatus,
@@ -212,14 +209,6 @@ export default function contribute(server: PluginServerContext) {
     cachedPaseo = paseo;
     const config = await readConfig();
     return listAvailableModels(paseo, config);
-  });
-
-  server.handle(ringlySkillslyExportRpc, async () => {
-    return exportSkillsFromSkillsly();
-  });
-
-  server.handle(ringlyMcpslyExportRpc, async () => {
-    return exportMcpsFromMcpsly();
   });
 
   server.handle(ringlySynthesizeRpc, async ({ text, speed }) => {

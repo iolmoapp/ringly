@@ -18,7 +18,6 @@ import {
 
 type TabId = "platforms" | "orbit" | "settings";
 type HealthMetricId = "vitals" | "steps" | "sleep";
-type VoicePlatformId = "paseo" | "gemini_assistant";
 type MicSourceId = "ring" | "earbuds" | "phone";
 type GestureSlotId = "holdStartAction" | "holdEndAction" | "tap1Action" | "tap2Action" | "tap3Action" | "tap4Action";
 
@@ -33,9 +32,6 @@ type PickerModalState =
   | { kind: "paseoAutoArchiveAction" }
   | { kind: "paseoThinking" }
   | { kind: "ttsMode" }
-  | { kind: "gemModel" }
-  | { kind: "gemThinking" }
-  | { kind: "gemIdleReset" }
   | { kind: "gesture"; slot: GestureSlotId; title: string }
   | { kind: "interval"; metric: HealthMetricId; title: string };
 
@@ -72,6 +68,7 @@ const C_GREY_STROKE = "rgba(125, 138, 144, 0.44)";
 const C_DANGER_SOFT = "rgba(248, 113, 113, 0.16)";
 
 const TAP_GESTURE_OPTIONS: Array<{ id: SyncedSettings["tap1Action"]; label: string }> = [
+  { id: "switch_paseo_host", label: "Switch Paseo Host" },
   { id: "media_play_pause", label: "Media Play / Pause" },
   { id: "media_next", label: "Media Next Track" },
   { id: "media_prev", label: "Media Previous Track" },
@@ -97,39 +94,6 @@ const LANG_OPTIONS: Array<{ id: SyncedSettings["voiceLanguage"]; label: string }
   { id: "en", label: "English" },
 ];
 
-const DEFAULT_GEM_MODELS = [
-  { id: "auto", title: "Auto", description: "Adapts to your needs" },
-];
-
-const GEM_THINKING_OPTIONS = [
-  { id: "high", label: "High" },
-  { id: "medium", label: "Medium" },
-  { id: "low", label: "Low" },
-];
-
-function formatGeminiModelTitle(rawTitle: string, fallbackDesc?: string): string {
-  const t = rawTitle.trim();
-  const d = (fallbackDesc ?? "").trim();
-  const cand =
-    t && !/^\d+$/.test(t)
-      ? t
-      : /adapts/i.test(d)
-        ? "Auto"
-        : d && d.length <= 24 && !d.includes(" ")
-          ? d
-          : "Auto";
-  if (/^(gemini\s+)?auto$/i.test(cand)) return "Auto";
-  if (/^gemini\b/i.test(cand)) return cand;
-  return `Gemini ${cand}`;
-}
-
-function normalizeGemThinking(raw?: string): "high" | "medium" | "low" {
-  const v = (raw ?? "").trim().toLowerCase();
-  if (v === "low" || v === "standard") return "low";
-  if (v === "medium") return "medium";
-  return "high";
-}
-
 const DEFAULT_THINKING_OPTIONS = [
   { id: "auto", label: "Auto" },
   { id: "low", label: "Low" },
@@ -154,11 +118,6 @@ function formatAutoArchive(mins: number): string {
   }
   return `After ${mins} min idle`;
 }
-
-const PLATFORM_META: Record<VoicePlatformId, { label: string; subtitle: string }> = {
-  paseo: { label: "Paseo Relay", subtitle: "Mac agents + native tools via E2EE" },
-  gemini_assistant: { label: "Gemini Assistant", subtitle: "Native Gem CLI protocol + Phone Neural STT & TTS" },
-};
 
 const MIC_META: Record<MicSourceId, { label: string; detail: string }> = {
   ring: { label: "Smart Ring Mic", detail: "SR116 onboard mic (auto-falls back if blocked)" },
@@ -594,8 +553,7 @@ export function createRinglyScreen(
           | "reconnect_ring"
           | "disconnect_ring"
           | "export_health_connect"
-          | "test_gemini_assistant"
-          | "new_gem_chat",
+          | "switch_paseo_host",
       ) => {
         await sendCommandRpc({ command });
         return command;
@@ -622,8 +580,7 @@ export function createRinglyScreen(
           reconnect_ring: "Connecting to SR116…",
           disconnect_ring: "Disconnected ring",
           export_health_connect: "Exporting vitals to Health Connect…",
-          test_gemini_assistant: "Verifying Gemini Assistant session on phone…",
-          new_gem_chat: "Deleting old chat & starting fresh Gemini session…",
+          switch_paseo_host: "Switching active Paseo host on phone…",
         };
         showToast(labels[cmd] ?? "Sent to Ringly Android");
       },
@@ -664,15 +621,6 @@ export function createRinglyScreen(
       effectiveProviderRoot === "antigravitly" ||
       effectiveProviderRoot === "gemini";
 
-    const platformOrder = useMemo(
-      () =>
-        normalizePriority<VoicePlatformId>(synced.platformPriority as VoicePlatformId[], [
-          "paseo",
-          "gemini_assistant",
-        ]),
-      [synced.platformPriority],
-    );
-
     const micOrder = useMemo(
       () => normalizePriority<MicSourceId>(synced.micInputOrder as MicSourceId[], ["ring", "earbuds", "phone"]),
       [synced.micInputOrder],
@@ -698,35 +646,6 @@ export function createRinglyScreen(
         );
       });
     }, [allModels, providerFilter, modelSearch]);
-
-    const allGemModels = useMemo(() => {
-      const live = device?.gemAvailableModels ?? [];
-      if (live.length === 0) return DEFAULT_GEM_MODELS;
-      const named: Array<{ id: string; title: string; description: string }> = [];
-      let autoEntry: { id: string; title: string; description: string } | null = null;
-      const seenTitles = new Set<string>();
-      for (const m of live) {
-        const title = formatGeminiModelTitle(m.title, m.description);
-        const key = title.toLowerCase();
-        if (seenTitles.has(key)) continue;
-        seenTitles.add(key);
-        const rec = { id: m.id, title, description: (m.description ?? "").trim() || title };
-        if (key === "auto") autoEntry = rec;
-        else named.push(rec);
-      }
-      return [...named, autoEntry ?? { id: "auto", title: "Auto", description: "Adapts to your needs" }];
-    }, [device?.gemAvailableModels]);
-
-    const filteredGemModels = useMemo(() => {
-      const q = modelSearch.trim().toLowerCase();
-      if (!q) return allGemModels;
-      return allGemModels.filter(
-        (m) =>
-          m.title.toLowerCase().includes(q) ||
-          m.id.toLowerCase().includes(q) ||
-          m.description.toLowerCase().includes(q),
-      );
-    }, [allGemModels, modelSearch]);
 
     const selectedModelEntry = useMemo(
       () => allModels.find((m) => m.id === synced.paseoModel) ?? allModels[0],
@@ -788,26 +707,8 @@ export function createRinglyScreen(
       IDLE_ACTION_OPTIONS.find((o) => o.id === synced.paseoAutoArchiveAction)?.label ?? "Archive chat";
     const paseoThinkingLabel =
       thinkingOptions.find((t) => t.id === synced.paseoThinkingLevel)?.label ?? synced.paseoThinkingLevel;
-    const gemAccountCount = device?.gemAccountCount ?? 0;
-    const gemAccountLabel = device?.gemActiveEmail
-      ? device.gemActiveEmail
-      : gemAccountCount > 0
-        ? `${gemAccountCount} signed in on phone`
-        : "Not signed in on phone";
-    const gemModelObj = allGemModels.find(
-      (m) =>
-        m.id.toLowerCase() === synced.gemModel.toLowerCase() ||
-        m.title.toLowerCase() === synced.gemModel.toLowerCase(),
-    );
-    const gemModelLabel = gemModelObj?.title ?? device?.gemModelLabel ?? (synced.gemModel === "auto" ? "Auto" : synced.gemModel);
-    const normalizedGemThinking = normalizeGemThinking(synced.gemThinkingLevel);
-    const gemThinkingLabel =
-      GEM_THINKING_OPTIONS.find((t) => t.id === normalizedGemThinking)?.label ?? "High";
-    const gemIdleResetLabel =
-      synced.gemIdleResetMin <= 0 ? "Never (keep same chat)" : `${formatAutoArchive(synced.gemIdleResetMin)} (auto-delete)`;
-    const gemSkillsCount = device?.gemSkillsCount ?? 0;
-    const gemMcpCount = device?.gemMcpCount ?? 0;
-    const hasGemAccounts = gemAccountCount > 0;
+    const activeHostName = device?.activeHostName?.trim() || "Paseo Host";
+    const configuredHostCount = device?.hostCount ?? 1;
 
     const dayHrSummary = useMemo(() => {
       const pts: VitalPoint[] = (health?.recentHeartRate ?? []).map((p) => ({
@@ -1493,35 +1394,6 @@ export function createRinglyScreen(
           active: synced.paseoThinkingLevel === o.id,
           onSelect: () => patchSettings({ paseoThinkingLevel: o.id }),
         }));
-      } else if (picker.kind === "gemModel") {
-        title = `Gemini Model (${allGemModels.length})`;
-        items = filteredGemModels.map((m) => ({
-          id: m.id,
-          label:
-            m.description && m.description.toLowerCase() !== m.title.toLowerCase()
-              ? `${m.title} · ${m.description}`
-              : m.title,
-          active:
-            synced.gemModel.toLowerCase() === m.id.toLowerCase() ||
-            synced.gemModel.toLowerCase() === m.title.toLowerCase(),
-          onSelect: () => patchSettings({ gemModel: m.id }),
-        }));
-      } else if (picker.kind === "gemThinking") {
-        title = "Gemini Thinking Level";
-        items = GEM_THINKING_OPTIONS.map((o) => ({
-          id: o.id,
-          label: o.label,
-          active: normalizedGemThinking === o.id,
-          onSelect: () => patchSettings({ gemThinkingLevel: o.id }),
-        }));
-      } else if (picker.kind === "gemIdleReset") {
-        title = "Idle Chat Reset (after Gemini reply)";
-        items = AUTO_ARCHIVE_OPTIONS.map((mins) => ({
-          id: String(mins),
-          label: mins <= 0 ? "Never (keep same chat)" : `${formatAutoArchive(mins)} (delete old)`,
-          active: synced.gemIdleResetMin === mins,
-          onSelect: () => patchSettings({ gemIdleResetMin: mins }),
-        }));
       } else if (picker.kind === "gesture") {
         title = picker.title;
         const slot = picker.slot;
@@ -1599,7 +1471,7 @@ export function createRinglyScreen(
               </Pressable>
             </View>
 
-            {(picker.kind === "paseoModel" || picker.kind === "gemModel") && (
+            {picker.kind === "paseoModel" && (
               <TextInput
                 value={modelSearch}
                 onChangeText={setModelSearch}
@@ -1882,296 +1754,146 @@ export function createRinglyScreen(
                     marginLeft: 4,
                   }}
                 >
-                  PLATFORM PRIORITY ORDER (FALLBACK TOP → BOTTOM)
+                  ACTIVE PASEO HOST
                 </Text>
 
-                {platformOrder.map((plat, idx) => {
-                  const meta = PLATFORM_META[plat];
-                  const isPaseoCard = plat === "paseo";
-                  const enabled = isPaseoCard ? synced.paseoEnabled : synced.geminiAssistantEnabled;
-                  return (
-                    <View key={plat} style={cardStyle}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                        <View
+                <View style={cardStyle}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <View
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: 8,
+                        backgroundColor: C_EMERALD_SOFT,
+                        borderWidth: 1,
+                        borderColor: C_EMERALD_STROKE,
+                      }}
+                    >
+                      <Text style={{ color: C_EMERALD, fontSize: 11.5, fontWeight: "700" }}>Active</Text>
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ color: C_TEXT, fontSize: 15.5, fontWeight: "700" }} numberOfLines={1}>
+                        {activeHostName}
+                      </Text>
+                      <Text style={{ color: C_MUTED, fontSize: 11.5 }} numberOfLines={2}>
+                        {configuredHostCount > 1
+                          ? `${configuredHostCount} Paseo hosts configured in Ringly APK`
+                          : "Paseo Relay / Direct Daemon (2-way synced)"}
+                      </Text>
+                    </View>
+                    {configuredHostCount > 1 && (
+                      <Pressable
+                        onPress={() => commandMutation.mutate("switch_paseo_host")}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          borderRadius: 10,
+                          backgroundColor: C_SURFACE,
+                          borderWidth: 1,
+                          borderColor: C_SURFACE_BORDER,
+                          opacity: pressed ? 0.8 : 1,
+                        })}
+                      >
+                        <Text style={{ color: C_CYAN, fontSize: 12, fontWeight: "700" }}>Switch Host</Text>
+                      </Pressable>
+                    )}
+                  </View>
+
+                  <View style={{ marginTop: 10, gap: 8 }}>
+                    <Text style={{ color: isPaseoConnected ? C_EMERALD : C_GREY_OFF, fontSize: 12.5 }}>
+                      {isPaseoConnected
+                        ? "Connected · Paseo daemon online (2-way synced)"
+                        : "Disconnected from Paseo daemon"}
+                    </Text>
+
+                    <View style={{ flexDirection: "row", gap: 8 }}>
+                      <View
+                        style={{
+                          flex: 1.1,
+                          paddingVertical: 11,
+                          borderRadius: 13,
+                          alignItems: "center",
+                          backgroundColor: isPaseoConnected ? C_EMERALD_SOFT : C_EMERALD,
+                          borderWidth: isPaseoConnected ? 1 : 0,
+                          borderColor: C_EMERALD,
+                        }}
+                      >
+                        <Text
                           style={{
-                            paddingHorizontal: 8,
-                            paddingVertical: 4,
-                            borderRadius: 8,
-                            backgroundColor: C_CYAN_SOFT,
-                            borderWidth: 1,
-                            borderColor: C_CYAN_STROKE,
+                            color: isPaseoConnected ? C_EMERALD : C_DARK_INK,
+                            fontSize: 13.5,
+                            fontWeight: "700",
                           }}
                         >
-                          <Text style={{ color: C_CYAN, fontSize: 12, fontWeight: "700" }}>#{idx + 1}</Text>
-                        </View>
-                        <View style={{ flex: 1 }}>
-                          <Text style={{ color: C_TEXT, fontSize: 15.5, fontWeight: "700" }} numberOfLines={1}>
-                            {meta.label}
-                          </Text>
-                          <Text style={{ color: C_MUTED, fontSize: 11.5 }} numberOfLines={2}>
-                            {meta.subtitle}
-                          </Text>
-                        </View>
-                        <SmallMoveButton
-                          symbol="↑"
-                          enabled={idx > 0}
-                          onPress={() => patchSettings({ platformPriority: moveItem(platformOrder, idx, -1) })}
-                        />
-                        <SmallMoveButton
-                          symbol="↓"
-                          enabled={idx < platformOrder.length - 1}
-                          onPress={() => patchSettings({ platformPriority: moveItem(platformOrder, idx, 1) })}
-                        />
-                        <Switch
-                          value={enabled}
-                          trackColor={{ false: C_SURFACE_BORDER, true: C_TEAL_DARK }}
-                          thumbColor={enabled ? C_EMERALD : C_GREY_OFF}
-                          onValueChange={(v) => {
-                            if (isPaseoCard) patchSettings({ paseoEnabled: v });
-                            else patchSettings({ geminiAssistantEnabled: v });
-                          }}
-                        />
+                          {isPaseoConnected ? "Connected" : "Connect"}
+                        </Text>
                       </View>
-
-                      {plat === "paseo" && (
-                        <View style={{ marginTop: 10, gap: 8 }}>
-                          <Text style={{ color: isPaseoConnected ? C_EMERALD : C_GREY_OFF, fontSize: 12.5 }}>
-                            {isPaseoConnected
-                              ? "Connected · Paseo daemon online (2-way synced)"
-                              : "Disconnected from Paseo daemon"}
-                          </Text>
-
-                          <View style={{ flexDirection: "row", gap: 8 }}>
-                            <View
-                              style={{
-                                flex: 1.1,
-                                paddingVertical: 11,
-                                borderRadius: 13,
-                                alignItems: "center",
-                                backgroundColor: isPaseoConnected ? C_EMERALD_SOFT : C_EMERALD,
-                                borderWidth: isPaseoConnected ? 1 : 0,
-                                borderColor: C_EMERALD,
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  color: isPaseoConnected ? C_EMERALD : C_DARK_INK,
-                                  fontSize: 13.5,
-                                  fontWeight: "700",
-                                }}
-                              >
-                                {isPaseoConnected ? "Connected" : "Connect"}
-                              </Text>
-                            </View>
-                            <Pressable
-                              onPress={() => {
-                                void providersQuery.refetch();
-                                showToast("Refreshed Paseo models");
-                              }}
-                              style={({ pressed }) => ({
-                                flex: 1,
-                                paddingVertical: 11,
-                                borderRadius: 13,
-                                alignItems: "center",
-                                backgroundColor: C_SURFACE,
-                                borderWidth: 1,
-                                borderColor: C_SURFACE_BORDER,
-                                opacity: pressed ? 0.8 : 1,
-                              })}
-                            >
-                              <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }}>
-                                Refresh Models
-                              </Text>
-                            </Pressable>
-                          </View>
-
-                          <PickerRow
-                            label="Paseo Agent Model"
-                            value={paseoModelLabel}
-                            onPress={() => {
-                              setModelSearch("");
-                              setPicker({ kind: "paseoModel" });
-                            }}
-                          />
-                          {supportsAccountSelection && (
-                            <PickerRow
-                              label="Paseo Account"
-                              value={paseoAccountLabel}
-                              onPress={() => setPicker({ kind: "paseoAccount" })}
-                            />
-                          )}
-                          <PickerRow
-                            label="Paseo Thinking Level"
-                            value={paseoThinkingLabel}
-                            onPress={() => setPicker({ kind: "paseoThinking" })}
-                          />
-                          <PickerRow
-                            label="Voice Synthesis Engine"
-                            value={ttsLabel}
-                            onPress={() => setPicker({ kind: "ttsMode" })}
-                          />
-                          <PickerRow
-                            label="Ringly Session Project"
-                            value={paseoProjectLabel}
-                            onPress={() => setPicker({ kind: "paseoProject" })}
-                          />
-                          <PickerRow
-                            label="Idle Ringly Chat Timeout"
-                            value={paseoAutoArchiveLabel}
-                            onPress={() => setPicker({ kind: "paseoAutoArchive" })}
-                          />
-                          {synced.paseoAutoArchiveMin > 0 && (
-                            <PickerRow
-                              label="When Idle Chat Expires"
-                              value={paseoIdleActionLabel}
-                              onPress={() => setPicker({ kind: "paseoAutoArchiveAction" })}
-                            />
-                          )}
-                        </View>
-                      )}
-
-                      {plat === "gemini_assistant" && (
-                        <View style={{ marginTop: 10, gap: 8 }}>
-                          <Text style={{ color: hasGemAccounts ? C_EMERALD : C_GREY_OFF, fontSize: 12.5 }}>
-                            {hasGemAccounts
-                              ? `Standalone on phone · ${gemAccountCount} account(s) signed in`
-                              : "Sign in directly on your phone inside Ringly APK"}
-                          </Text>
-
-                          {/* Account selection is strictly read-only in Paseo (signed in on phone only) */}
-                          <View
-                            style={{
-                              flexDirection: "row",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              paddingHorizontal: 13,
-                              paddingVertical: 11,
-                              borderRadius: 12,
-                              backgroundColor: C_SURFACE,
-                              borderWidth: 1,
-                              borderColor: C_SURFACE_BORDER,
-                            }}
-                          >
-                            <View style={{ flex: 1 }}>
-                              <Text style={{ color: C_MUTED, fontSize: 11.5 }}>Gemini Account (Phone Only)</Text>
-                              <Text style={{ color: C_TEXT, fontSize: 13.5, fontWeight: "600", marginTop: 2 }} numberOfLines={1}>
-                                {gemAccountLabel}
-                              </Text>
-                            </View>
-                            <View
-                              style={{
-                                paddingHorizontal: 8,
-                                paddingVertical: 3,
-                                borderRadius: 8,
-                                backgroundColor: C_GREY_SOFT,
-                                borderWidth: 1,
-                                borderColor: C_GREY_STROKE,
-                              }}
-                            >
-                              <Text style={{ color: C_MUTED, fontSize: 10.5, fontWeight: "600" }}>Read-only</Text>
-                            </View>
-                          </View>
-
-                          <PickerRow
-                            label="Gemini Model"
-                            value={gemModelLabel}
-                            onPress={() => {
-                              setModelSearch("");
-                              setPicker({ kind: "gemModel" });
-                            }}
-                          />
-                          <PickerRow
-                            label="Gemini Thinking Level"
-                            value={gemThinkingLabel}
-                            onPress={() => setPicker({ kind: "gemThinking" })}
-                          />
-                          <PickerRow
-                            label="Idle Chat Reset"
-                            value={gemIdleResetLabel}
-                            onPress={() => setPicker({ kind: "gemIdleReset" })}
-                          />
-
-                          <View style={{ flexDirection: "row", gap: 8 }}>
-                            <View
-                              style={{
-                                flex: 1,
-                                paddingHorizontal: 12,
-                                paddingVertical: 9,
-                                borderRadius: 12,
-                                backgroundColor: C_SURFACE,
-                                borderWidth: 1,
-                                borderColor: C_SURFACE_BORDER,
-                              }}
-                            >
-                              <Text style={{ color: C_MUTED, fontSize: 11 }}>Skills (Phone)</Text>
-                              <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600", marginTop: 2 }}>
-                                {gemSkillsCount} active
-                              </Text>
-                            </View>
-                            <View
-                              style={{
-                                flex: 1,
-                                paddingHorizontal: 12,
-                                paddingVertical: 9,
-                                borderRadius: 12,
-                                backgroundColor: C_SURFACE,
-                                borderWidth: 1,
-                                borderColor: C_SURFACE_BORDER,
-                              }}
-                            >
-                              <Text style={{ color: C_MUTED, fontSize: 11 }}>MCP Servers (Phone)</Text>
-                              <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600", marginTop: 2 }}>
-                                {gemMcpCount} active
-                              </Text>
-                            </View>
-                          </View>
-
-                          <View style={{ flexDirection: "row", gap: 8 }}>
-                            <Pressable
-                              onPress={() => commandMutation.mutate("test_gemini_assistant")}
-                              style={({ pressed }) => ({
-                                flex: 1,
-                                paddingVertical: 11,
-                                borderRadius: 13,
-                                alignItems: "center",
-                                backgroundColor: C_SURFACE,
-                                borderWidth: 1,
-                                borderColor: C_SURFACE_BORDER,
-                                opacity: pressed ? 0.82 : 1,
-                              })}
-                            >
-                              <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
-                                Test Session
-                              </Text>
-                            </Pressable>
-                            <Pressable
-                              onPress={() => commandMutation.mutate("new_gem_chat")}
-                              style={({ pressed }) => ({
-                                flex: 1,
-                                paddingVertical: 11,
-                                borderRadius: 13,
-                                alignItems: "center",
-                                backgroundColor: C_SURFACE,
-                                borderWidth: 1,
-                                borderColor: C_SURFACE_BORDER,
-                                opacity: pressed ? 0.82 : 1,
-                              })}
-                            >
-                              <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
-                                New Chat
-                              </Text>
-                            </Pressable>
-                          </View>
-
-                          <Text style={{ color: C_MUTED, fontSize: 11.5 }}>
-                            Runs standalone on your phone (automatic fallback when Paseo daemon is off). Account sign-in
-                            stays strictly on-device.
-                          </Text>
-                        </View>
-                      )}
+                      <Pressable
+                        onPress={() => {
+                          void providersQuery.refetch();
+                          showToast("Refreshed Paseo models");
+                        }}
+                        style={({ pressed }) => ({
+                          flex: 1,
+                          paddingVertical: 11,
+                          borderRadius: 13,
+                          alignItems: "center",
+                          backgroundColor: C_SURFACE,
+                          borderWidth: 1,
+                          borderColor: C_SURFACE_BORDER,
+                          opacity: pressed ? 0.8 : 1,
+                        })}
+                      >
+                        <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }}>
+                          Refresh Models
+                        </Text>
+                      </Pressable>
                     </View>
-                  );
-                })}
+
+                    <PickerRow
+                      label="Paseo Agent Model"
+                      value={paseoModelLabel}
+                      onPress={() => {
+                        setModelSearch("");
+                        setPicker({ kind: "paseoModel" });
+                      }}
+                    />
+                    {supportsAccountSelection && (
+                      <PickerRow
+                        label="Paseo Account"
+                        value={paseoAccountLabel}
+                        onPress={() => setPicker({ kind: "paseoAccount" })}
+                      />
+                    )}
+                    <PickerRow
+                      label="Paseo Thinking Level"
+                      value={paseoThinkingLabel}
+                      onPress={() => setPicker({ kind: "paseoThinking" })}
+                    />
+                    <PickerRow
+                      label="Voice Synthesis Engine"
+                      value={ttsLabel}
+                      onPress={() => setPicker({ kind: "ttsMode" })}
+                    />
+                    <PickerRow
+                      label="Ringly Session Project"
+                      value={paseoProjectLabel}
+                      onPress={() => setPicker({ kind: "paseoProject" })}
+                    />
+                    <PickerRow
+                      label="Idle Ringly Chat Timeout"
+                      value={paseoAutoArchiveLabel}
+                      onPress={() => setPicker({ kind: "paseoAutoArchive" })}
+                    />
+                    {synced.paseoAutoArchiveMin > 0 && (
+                      <PickerRow
+                        label="When Idle Chat Expires"
+                        value={paseoIdleActionLabel}
+                        onPress={() => setPicker({ kind: "paseoAutoArchiveAction" })}
+                      />
+                    )}
+                  </View>
+                </View>
               </View>
             )}
 
@@ -2572,7 +2294,7 @@ export function createRinglyScreen(
                     <View style={{ flex: 1, marginRight: 10 }}>
                       <Text style={{ color: C_TEXT, fontSize: 13.5 }}>Hold Button Voice Assistant</Text>
                       <Text style={{ color: C_MUTED, fontSize: 11, marginTop: 2 }}>
-                        Always uses Platforms priority order
+                        Routes voice directly to the selected Paseo host
                       </Text>
                     </View>
                     <Switch

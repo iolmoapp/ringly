@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/hero.png" alt="Ringly — Smart Ring Voice Orchestration & Health Suite for Android + Paseo" width="100%" />
+  <img src="assets/hero.png" alt="Ringly — Smart Ring Voice Orchestration, Embedded Paseo Daemon & Health Suite for Android + Paseo" width="100%" />
 </p>
 
 <h1 align="center">Ringly</h1>
 
 <p align="center">
-  Open-source smart ring suite for SR116 (JiangYun) rings — combining the <strong>Ringly Android companion app</strong> (<code>android/</code>) and the <strong>Ringly Paseo plugin</strong> (<code>plugin/</code>) with live 2-way sync, hands-free voice orchestration, tap remapping, and LoraFit-free health tracking.
+  Open-source smart ring suite for SR116 (JiangYun) rings — combining the <strong>Ringly Android companion app</strong> (<code>android/</code>, with a built-in on-phone <strong>Paseo daemon</strong>) and the <strong>Ringly Paseo plugin</strong> (<code>plugin/</code>) with live 2-way sync, unlimited Paseo host switching, hands-free voice orchestration, tap remapping, and LoraFit-free health tracking.
 </p>
 
 ---
@@ -15,17 +15,19 @@
 | Path | Description |
 | --- | --- |
 | [`plugin/`](plugin/) | **Ringly Paseo Plugin** — submitted standalone to the Paseo Plugin Registry (`pluginPath: "plugin"`), containing only plugin code, manifest, overview, and screenshots. |
-| [`android/`](android/) | **Ringly Android App** (`com.ringly.app`) — SR116 BLE GATT & HID controller, encrypted Keystore storage, Shizuku one-tap `READ_LOGS` grant, Health Connect export, and embedded Paseo Relay E2EE bridge. |
+| [`android/`](android/) | **Ringly Android App** (`com.ringly.app`) — SR116 BLE GATT & HID controller, embedded ARM64 `@getpaseo/server` daemon (`127.0.0.1:6767`), encrypted Keystore storage, Shizuku one-tap `READ_LOGS` grant, Health Connect export, and Paseo Relay/Direct E2EE bridge. |
 
 ## Highlights
 
-- **Hold-to-Talk Multi-Platform Voice Router:** Press and hold the smart ring button to speak in Italian or English and hear concise spoken replies in your earbuds. Enable/disable and reorder priority across **Paseo Relay**, **Phone Gemini Assistant**, and **Gemini API** (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-helium`, Gemini 3 / 2.5 + thinking levels).
-- **Smart Audio I/O Priority:** Reorder microphone fallback (**Smart Ring Mic → Earbuds Mic [verified mic detection] → Phone Mic**) and voice output routing (**Earbuds Only**, **Always with Speaker fallback**, or **Never**).
-- **Searchable Models, Accounts & Session Lifecycle:** Search & filter across Paseo harnesses (`claude`, `codex`, `opencode`, `pi`, `antigravity`, `gemini`), select signed-in Google accounts (read-only from Antigravitly or native host Gemini/Antigravity sign-in), choose the dedicated `Ringly` session project (`/` default), and auto-archive or permanently delete idle `Ringly` chats after a configurable timeout.
-- **Live 2-Way Sync (1-to-1 Saturn UI):** Every setting, model, account, tap remap, lock-screen toggle, and health interval syncs instantly between the Ringly Android app and Paseo (phone app is authoritative on reconnect).
-- **Physical Tap Remapping (Hold, 1×–4×) & Tasker Intents:** Remap taps to Media controls, Voice Assistant, Ring Status readout, or Tasker broadcasts (`com.ringly.TAP_1..4`, `HOLD_START`, `HOLD_END`), with optional **Taps only when screen is locked** mode and **one-tap Shizuku `READ_LOGS` grant** (zero PC required).
-- **Full LoraFit Health Replacement:** Unified **Vitals** section combining **Heart Rate** (Min/Avg/Max) and **Blood Oxygen (SpO2)** into one `Measure Now` flow and single chronological records, anchored auto-measure timer that resets from every manual measurement, **Daily Steps** & stacked **Sleep** charts, indefinite **Find Ring** LED beeping (`Find Ring` ↔ `Stop`), persistent health notification that auto-reappears while connected and stays hidden when offline, and automatic daily **Android Health Connect** export.
-- **Zero Hardcoded Credentials:** Pairing URLs and Gemini API keys live strictly on-device in Android Keystore (`EncryptedSharedPreferences`, AES256-GCM).
+- **Embedded On-Phone Paseo Daemon (`127.0.0.1:6767`):** Ringly runs a full `@getpaseo/server` daemon directly on Android ARM64 (bundled Node 24 LTS, esbuild, Git, npm, and pre-installed `ringly` plugin) so the unmodified official Paseo Android app connects straight to your phone as a local Paseo host (or remotely via optional Paseo Relay).
+- **Unlimited Paseo Hosts (Single Active Selection):** Configure as many Paseo hosts as you like — pre-populated with **Mac** (remote Relay/Direct) and **This Phone** (built-in local daemon) plus `+ Add Host` for extra machines. Select one active host with per-host model, account, thinking level, project, and idle chat lifecycle.
+- **`Switch Paseo Host` Ring Tap Action:** Assign `Switch Paseo Host` to any tap (`1×`–`4×`, `Hold Start`, `Hold End`) to cycle hosts hands-free. Every switch announces the new host **visually on screen** (floating Saturn flash pill with overlay permission, or Toast fallback) and **aloud via TTS** respecting your Voice Output Routing policy.
+- **Smart Audio I/O Priority:** Reorder microphone fallback (**Smart Ring Mic → Earbuds Mic [verified mic detection] → Phone Mic**) and voice output routing (**Earbuds Only**, **Always with Speaker fallback**, or **Never**), supporting Italian and English.
+- **Searchable Models, Accounts & Session Lifecycle:** Search & filter across Paseo harnesses (`claude`, `codex`, `opencode`, `pi`, `antigravity`, `gemini`), select signed-in Google accounts (read-only from host provider logins), choose the dedicated `Ringly` session project (`/` default), and auto-archive or permanently delete idle `Ringly` chats after a configurable timeout counted from the agent's last reply.
+- **Live 2-Way Sync (1-to-1 Saturn UI):** Every setting, model, account, tap remap, lock-screen toggle, and health interval syncs instantly between the Ringly Android app and the active Paseo host (phone app is authoritative on reconnect).
+- **Physical Tap Remapping (Hold, 1×–4×) & Tasker Intents:** Remap taps to `Switch Paseo Host`, Media controls, Ring Status readout, or Tasker broadcasts (`com.ringly.TAP_1..4`, `HOLD_START`, `HOLD_END`, `HOST_SWITCHED`), with optional **Taps (1×–3×) only when screen is locked** mode (4× & Hold always active) and **one-tap Shizuku `READ_LOGS` grant** (zero PC required).
+- **Full LoraFit Health Replacement:** Unified **Vitals** section combining **Heart Rate** (Min/Avg/Max) and **Blood Oxygen (SpO2)** into one `Measure Now` flow and single chronological records, anchored auto-measure timer, **Daily Steps** & stacked **Sleep** charts, indefinite **Find Ring** LED beeping (`Find Ring` ↔ `Stop`), persistent health notification, and automatic daily **Android Health Connect** export.
+- **Zero Hardcoded Credentials:** All Paseo pairing URLs and daemon passwords live strictly on-device in Android Keystore (`EncryptedSharedPreferences`, AES256-GCM).
 
 ## Screenshots
 
@@ -51,10 +53,12 @@ paseo plugin install github:iolmoapp/ringly:plugin --ref main
 
 ### 2. Install the Ringly Android App
 
-1. Download the latest **`Ringly-v*.apk`** from [GitHub Releases](https://github.com/iolmoapp/ringly/releases/latest) (Android 8.0+ / API 26+).
+1. Download the latest **`Ringly-v*.apk`** from [GitHub Releases](https://github.com/iolmoapp/ringly/releases/latest) (Android 8.0+ / API 26+, ARM64).
 2. Open **Ringly**, grant Bluetooth, Microphone, and Notification permissions, and let it connect to your `SR116` smart ring.
-3. Pair with Paseo under **Platforms → Paseo Relay** by pasting your Paseo pairing URL and tapping **Connect**.
-4. *(Optional, for global background 1×–3× physical tap capture without AccessibilityService)* Grant `READ_LOGS` **once** (persists across reboots and in-place updates):
+3. Under **Platforms → On-Phone Paseo Daemon**, copy `127.0.0.1:6767` and the generated password into the official Paseo Android app (`Add Host → Direct`), or enable Paseo Relay for a pairing link.
+4. Under **Platforms → Paseo Hosts**, paste your Mac's Paseo pairing URL on the **Mac** host (or tap **+ Add Host** for additional hosts).
+5. *(Optional)* Assign **Switch Paseo Host** to any tap in **Settings** (and optionally tap **Grant** on **Host Switch Flash Banner Overlay** for the floating pill over other apps).
+6. *(Optional, for global background 1×–3× physical tap capture without AccessibilityService)* Grant `READ_LOGS` **once** (persists across reboots and in-place updates):
    - **No PC (Shizuku):** Start [Shizuku](https://shizuku.rikka.app/) via Wireless Debugging, open **Ringly → Settings → SR116 Ring Hardware**, and tap **Grant via Shizuku**. *(Once granted, Shizuku does not need to stay running after reboot.)*
    - **With PC (USB ADB):**
      ```bash
@@ -66,8 +70,8 @@ paseo plugin install github:iolmoapp/ringly:plugin --ref main
 Enable **Broadcast Tasker intents** under **Settings → Ring Button & Tap Remapper**:
 
 1. Open **Tasker → Profiles → `+` → Event → System → Intent Received**.
-2. Set **Action** to `com.ringly.TAP_1` (or `com.ringly.TAP_2`, `com.ringly.TAP_3`, `com.ringly.TAP_4`, `com.ringly.HOLD_START`, `com.ringly.HOLD_END`, `com.ringly.GESTURE`).
-3. Link any Task. Optional intent variables: `%tap_count`, `%gesture`, `%action`, `%ring_name`, `%battery`, `%steps`, `%hr`, `%connected`.
+2. Set **Action** to `com.ringly.TAP_1` (or `com.ringly.TAP_2`, `com.ringly.TAP_3`, `com.ringly.TAP_4`, `com.ringly.HOLD_START`, `com.ringly.HOLD_END`, `com.ringly.HOST_SWITCHED`, `com.ringly.GESTURE`).
+3. Link any Task. Optional intent variables: `%tap_count`, `%host_id`, `%host_name`, `%is_local`, `%gesture`, `%action`, `%ring_name`, `%battery`, `%steps`, `%hr`, `%connected`.
 
 ## Building from Source
 
@@ -80,10 +84,13 @@ npm run typecheck
 
 ### Android App (`android/`)
 ```bash
-# 1. Build embedded Paseo Relay E2EE WebView bridge
+# 1. Build embedded Paseo Relay/Direct E2EE WebView bridge
 cd android/bridge && npm install && npm run build && cd ..
 
-# 2. Run unit tests and assemble APK
+# 2. Fetch, patch, and stage the embedded ARM64 Paseo daemon runtime (requires Android NDK)
+node scripts/prepare-embedded-paseo.mjs
+
+# 3. Run unit tests and assemble APK
 ./gradlew testDebugUnitTest assembleDebug
 ```
 

@@ -7,5 +7,7 @@ android/local.properties
 android/build/
 android/app/build/
 android/bridge/node_modules/
+android/app/src/main/jniLibs/
+android/app/src/main/assets/paseo-daemon/
 *.apk
 *.iml

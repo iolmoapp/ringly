@@ -47,11 +47,7 @@ class PaseoRelayBridge(
             models: List<PaseoModelOption>,
             accounts: List<PaseoAccountOption>,
             projects: List<PaseoProjectOption>,
-            skillslyInstalled: Boolean,
-            mcpslyInstalled: Boolean,
         )
-        fun onSkillsImportedFromPaseo(payloadJson: String)
-        fun onMcpsImportedFromPaseo(payloadJson: String)
         fun onRemoteSettingsSynced(settingsJson: String, source: String)
         fun onRingCommand(command: String)
         fun onBridgeLog(level: String, message: String)
@@ -64,6 +60,7 @@ class PaseoRelayBridge(
     private var pageReady = false
     private var pendingTarget: String? = null
     private var pendingClientId: String = "ringly-android"
+    private var pendingPassword: String = ""
     private val handledTurns = HashSet<String>()
     @Volatile private var connectedFlag = false
 
@@ -96,7 +93,7 @@ class PaseoRelayBridge(
                     Log.i(TAG, "Headless Paseo Relay bridge ready")
                     pendingTarget?.let { target ->
                         pendingTarget = null
-                        evalConnect(target, pendingClientId)
+                        evalConnect(target, pendingClientId, pendingPassword)
                     }
                 }
             }
@@ -105,16 +102,17 @@ class PaseoRelayBridge(
         }
     }
 
-    fun connect(pairingUrlOrEndpoint: String, clientId: String = "ringly-android") {
+    fun connect(pairingUrlOrEndpoint: String, clientId: String = "ringly-android", password: String = "") {
         val target = pairingUrlOrEndpoint.trim()
         if (target.isEmpty()) return
         mainHandler.post {
             pendingClientId = clientId
+            pendingPassword = password
             if (!pageReady || webView == null) {
                 pendingTarget = target
                 initialize()
             } else {
-                evalConnect(target, clientId)
+                evalConnect(target, clientId, password)
             }
         }
     }
@@ -129,18 +127,6 @@ class PaseoRelayBridge(
     fun refreshModels() {
         mainHandler.post {
             webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.listModels();", null)
-        }
-    }
-
-    fun importSkillsFromPaseo() {
-        mainHandler.post {
-            webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.importSkillsFromPaseo();", null)
-        }
-    }
-
-    fun importMcpsFromPaseo() {
-        mainHandler.post {
-            webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.importMcpsFromPaseo();", null)
         }
     }
 
@@ -216,8 +202,8 @@ class PaseoRelayBridge(
         }
     }
 
-    private fun evalConnect(target: String, clientId: String) {
-        val js = "window.RinglyBridge.connect(${JSONObject.quote(target)}, ${JSONObject.quote(clientId)});"
+    private fun evalConnect(target: String, clientId: String, password: String) {
+        val js = "window.RinglyBridge.connect(${JSONObject.quote(target)}, ${JSONObject.quote(clientId)}, ${JSONObject.quote(password)});"
         webView?.evaluateJavascript(js, null)
     }
 
@@ -355,22 +341,10 @@ class PaseoRelayBridge(
                         )
                     }
                 }
-                val skillslyInstalled = root.optBoolean("skillslyInstalled", false)
-                val mcpslyInstalled = root.optBoolean("mcpslyInstalled", false)
-                listener.onPaseoModels(defaultProv, list, accounts, projects, skillslyInstalled, mcpslyInstalled)
+                listener.onPaseoModels(defaultProv, list, accounts, projects)
             }.onFailure { err ->
                 Log.w(TAG, "Failed parsing Paseo models JSON: ${err.message}")
             }
-        }
-
-        @JavascriptInterface
-        fun onSkillsImportedFromPaseo(payloadJson: String) {
-            listener.onSkillsImportedFromPaseo(payloadJson)
-        }
-
-        @JavascriptInterface
-        fun onMcpsImportedFromPaseo(payloadJson: String) {
-            listener.onMcpsImportedFromPaseo(payloadJson)
         }
 
         @JavascriptInterface

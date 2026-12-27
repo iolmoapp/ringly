@@ -58,6 +58,12 @@
         <intent>
             <action android:name="android.speech.action.VOICE_SEARCH_HANDS_FREE" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.SEARCH_LONG_PRESS" />
+        </intent>
+        <intent>
+            <action android:name="android.service.voice.VoiceInteractionService" />
+        </intent>
     </queries>
 
     <application
@@ -81,6 +87,14 @@
                 <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".ui.AssistantTrampolineActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Ringly.Translucent" />
 
         <activity-alias
             android:name="ViewPermissionUsageActivity"

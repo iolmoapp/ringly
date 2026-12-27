@@ -20,7 +20,7 @@ type TabId = "platforms" | "orbit" | "settings";
 type HealthMetricId = "vitals" | "steps" | "sleep";
 type VoicePlatformId = "paseo" | "phone_assistant" | "gemini_api" | "tasker_intent";
 type MicSourceId = "ring" | "earbuds" | "phone";
-type GestureSlotId = "holdAction" | "tap1Action" | "tap2Action" | "tap3Action" | "tap4Action";
+type GestureSlotId = "holdStartAction" | "holdEndAction" | "tap1Action" | "tap2Action" | "tap3Action" | "tap4Action";
 
 type PickerModalState =
   | null
@@ -70,7 +70,7 @@ const C_GREY_SOFT = "rgba(125, 138, 144, 0.15)";
 const C_GREY_STROKE = "rgba(125, 138, 144, 0.44)";
 const C_DANGER_SOFT = "rgba(248, 113, 113, 0.16)";
 
-const GESTURE_OPTIONS: Array<{ id: SyncedSettings["holdAction"]; label: string }> = [
+const GESTURE_OPTIONS: Array<{ id: SyncedSettings["tap1Action"]; label: string }> = [
   { id: "paseo_ptt", label: "Voice Assistant (Priority Order)" },
   { id: "gemini_voice", label: "Direct Gemini API" },
   { id: "system_assistant", label: "Assistant" },
@@ -641,7 +641,7 @@ export function createRinglyScreen(
     const isBatteryUnrestricted = Boolean(device?.batteryUnrestricted);
     const isAutostartConfigured = Boolean(device?.autostartConfigured);
     const isCompanionBound = Boolean(device?.companionBound);
-    const isOverlayGranted = Boolean(device?.overlayPermissionGranted);
+    const isShizukuReady = Boolean(device?.shizukuReady);
     const isFinding = findingLocal ?? Boolean(device?.findingRing);
 
     const measuringVitals = Boolean(device?.measuringHr || device?.measuringSpo2) || optimisticMeasuring.vitals;
@@ -782,7 +782,7 @@ export function createRinglyScreen(
       return computeDayHrSummary(pts);
     }, [health?.recentHeartRate]);
 
-    const gestureLabel = (id: SyncedSettings["holdAction"]) =>
+    const gestureLabel = (id: SyncedSettings["tap1Action"]) =>
       GESTURE_OPTIONS.find((g) => g.id === id)?.label ?? id;
 
     // --- Health Detail Overlay (1-to-1 with MainActivity.showHealthDetailDialog) ---
@@ -1474,8 +1474,7 @@ export function createRinglyScreen(
       } else if (picker.kind === "gesture") {
         title = picker.title;
         const slot = picker.slot;
-        const opts = slot === "holdAction" ? GESTURE_OPTIONS : TAP_GESTURE_OPTIONS;
-        items = opts.map((g) => ({
+        items = TAP_GESTURE_OPTIONS.map((g) => ({
           id: g.id,
           label: g.label,
           active: synced[slot] === g.id,
@@ -1991,17 +1990,16 @@ export function createRinglyScreen(
                       {plat === "phone_assistant" && (
                         <View style={{ marginTop: 8, gap: 10 }}>
                           <Text style={{ color: C_MUTED, fontSize: 12 }}>
-                            Launches your phone's default Assistant overlay (Gemini) via Activity.showAssist(). Uses
-                            earbuds or phone mic via Android/Google Voice settings and submits when you pause speaking.
-                            For Smart Ring mic + release-to-send, use Paseo Relay or Gemini API.
+                            Triggers your phone's Assistant (Gemini overlay) via Shizuku hardware KEYCODE_ASSIST (219)
+                            — works from any app or lock screen with zero overlay flash.
                           </Text>
                           <View style={{ flexDirection: "row", gap: 8 }}>
                             <Pressable
                               onPress={() =>
                                 showToast(
-                                  isOverlayGranted
-                                    ? "Overlay permission granted on phone"
-                                    : "Open Ringly on phone → Platforms → Overlay Perm to allow background Assistant launch",
+                                  isShizukuReady
+                                    ? "Shizuku running & authorized on phone (KEYCODE_ASSIST 219 ready)"
+                                    : "Open Ringly on phone → Platforms → Shizuku to authorize Assistant KEYCODE_ASSIST",
                                 )
                               }
                               style={({ pressed }) => ({
@@ -2009,21 +2007,21 @@ export function createRinglyScreen(
                                 paddingVertical: 11,
                                 borderRadius: 13,
                                 alignItems: "center",
-                                backgroundColor: isOverlayGranted ? C_EMERALD_SOFT : C_EMERALD,
-                                borderWidth: isOverlayGranted ? 1 : 0,
+                                backgroundColor: isShizukuReady ? C_EMERALD_SOFT : C_EMERALD,
+                                borderWidth: isShizukuReady ? 1 : 0,
                                 borderColor: C_EMERALD,
                                 opacity: pressed ? 0.82 : 1,
                               })}
                             >
                               <Text
                                 style={{
-                                  color: isOverlayGranted ? C_EMERALD : C_DARK_INK,
+                                  color: isShizukuReady ? C_EMERALD : C_DARK_INK,
                                   fontSize: 13,
                                   fontWeight: "700",
                                 }}
                                 numberOfLines={1}
                               >
-                                {isOverlayGranted ? "Overlay OK" : "Overlay Perm"}
+                                {isShizukuReady ? "Shizuku OK" : "Start Shizuku"}
                               </Text>
                             </Pressable>
                             <Pressable
@@ -2516,10 +2514,25 @@ export function createRinglyScreen(
                 {/* Ring Button & Tap Remapper Card */}
                 <View style={cardStyle}>
                   <SectionLabel text="RING BUTTON & TAP REMAPPER (SYNCED)" />
-                  <View style={{ gap: 8, marginTop: 2 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", marginTop: 2, marginBottom: 8, paddingVertical: 4 }}>
+                    <View style={{ flex: 1, marginRight: 10 }}>
+                      <Text style={{ color: C_TEXT, fontSize: 13.5 }}>Hold Button Voice Assistant</Text>
+                      <Text style={{ color: C_MUTED, fontSize: 11, marginTop: 2 }}>
+                        Always uses Platforms priority order
+                      </Text>
+                    </View>
+                    <Switch
+                      value={synced.holdVoiceEnabled}
+                      trackColor={{ false: C_SURFACE_BORDER, true: C_TEAL_DARK }}
+                      thumbColor={synced.holdVoiceEnabled ? C_EMERALD : C_GREY_OFF}
+                      onValueChange={(v) => patchSettings({ holdVoiceEnabled: v })}
+                    />
+                  </View>
+                  <View style={{ gap: 8 }}>
                     {(
                       [
-                        { slot: "holdAction", title: "Hold Button" },
+                        { slot: "holdStartAction", title: "Hold Start" },
+                        { slot: "holdEndAction", title: "Hold End" },
                         { slot: "tap1Action", title: "1x Single Tap" },
                         { slot: "tap2Action", title: "2x Double Tap" },
                         { slot: "tap3Action", title: "3x Triple Tap" },

@@ -158,11 +158,13 @@ data class PlatformSettings(
     val micInputOrder: List<MicSourceId> = MicSourceId.DEFAULT_ORDER,
     val outputPolicy: SpeakPolicy = SpeakPolicy.EARBUDS_ONLY,
 
-    // Ring gestures & Tasker
-    val holdAction: GestureAction = GestureAction.PASEO_PTT,
-    val tap1Action: GestureAction = GestureAction.MEDIA_PLAY_PAUSE,
-    val tap2Action: GestureAction = GestureAction.MEDIA_NEXT,
-    val tap3Action: GestureAction = GestureAction.MEDIA_PREV,
+    // Ring gestures & Tasker (Hold Voice always uses Platforms priority order; all gesture slots default to Tasker)
+    val holdVoiceEnabled: Boolean = true,
+    val holdStartAction: GestureAction = GestureAction.TASKER_ONLY,
+    val holdEndAction: GestureAction = GestureAction.TASKER_ONLY,
+    val tap1Action: GestureAction = GestureAction.TASKER_ONLY,
+    val tap2Action: GestureAction = GestureAction.TASKER_ONLY,
+    val tap3Action: GestureAction = GestureAction.TASKER_ONLY,
     val tap4Action: GestureAction = GestureAction.TASKER_ONLY,
     val tapsOnlyWhenLocked: Boolean = false,
     val taskerBroadcastsEnabled: Boolean = true,
@@ -267,18 +269,26 @@ class RinglySettingsStore(context: Context) {
             outputPolicy = SpeakPolicy.fromId(
                 plainPrefs.getString(KEY_OUTPUT_POLICY, plainPrefs.getString(KEY_PASEO_SPEAK, SpeakPolicy.EARBUDS_ONLY.id)),
             ),
-            holdAction = GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_HOLD, null), GestureAction.PASEO_PTT),
+            holdVoiceEnabled = plainPrefs.getBoolean(KEY_HOLD_VOICE_ENABLED, true),
+            holdStartAction = GestureAction.sanitizeTapAction(
+                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_HOLD_START, null), GestureAction.TASKER_ONLY),
+                GestureAction.TASKER_ONLY,
+            ),
+            holdEndAction = GestureAction.sanitizeTapAction(
+                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_HOLD_END, null), GestureAction.TASKER_ONLY),
+                GestureAction.TASKER_ONLY,
+            ),
             tap1Action = GestureAction.sanitizeTapAction(
-                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP1, null), GestureAction.MEDIA_PLAY_PAUSE),
-                GestureAction.MEDIA_PLAY_PAUSE,
+                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP1, null), GestureAction.TASKER_ONLY),
+                GestureAction.TASKER_ONLY,
             ),
             tap2Action = GestureAction.sanitizeTapAction(
-                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP2, null), GestureAction.MEDIA_NEXT),
-                GestureAction.MEDIA_NEXT,
+                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP2, null), GestureAction.TASKER_ONLY),
+                GestureAction.TASKER_ONLY,
             ),
             tap3Action = GestureAction.sanitizeTapAction(
-                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP3, null), GestureAction.MEDIA_PREV),
-                GestureAction.MEDIA_PREV,
+                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP3, null), GestureAction.TASKER_ONLY),
+                GestureAction.TASKER_ONLY,
             ),
             tap4Action = GestureAction.sanitizeTapAction(
                 GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP4, null), GestureAction.TASKER_ONLY),
@@ -321,7 +331,9 @@ class RinglySettingsStore(context: Context) {
             .putString(KEY_MIC_INPUT_ORDER, MicSourceId.toCsv(settings.micInputOrder))
             .putString(KEY_OUTPUT_POLICY, settings.outputPolicy.id)
             .putString(KEY_PASEO_SPEAK, settings.outputPolicy.id)
-            .putString(KEY_GESTURE_HOLD, settings.holdAction.id)
+            .putBoolean(KEY_HOLD_VOICE_ENABLED, settings.holdVoiceEnabled)
+            .putString(KEY_GESTURE_HOLD_START, settings.holdStartAction.id)
+            .putString(KEY_GESTURE_HOLD_END, settings.holdEndAction.id)
             .putString(KEY_GESTURE_TAP1, settings.tap1Action.id)
             .putString(KEY_GESTURE_TAP2, settings.tap2Action.id)
             .putString(KEY_GESTURE_TAP3, settings.tap3Action.id)
@@ -378,7 +390,9 @@ class RinglySettingsStore(context: Context) {
         private const val KEY_GEMINI_THINKING = "gemini_thinking_level"
         private const val KEY_MIC_INPUT_ORDER = "mic_input_order"
         private const val KEY_OUTPUT_POLICY = "output_policy"
-        private const val KEY_GESTURE_HOLD = "gesture_hold"
+        private const val KEY_HOLD_VOICE_ENABLED = "hold_voice_enabled"
+        private const val KEY_GESTURE_HOLD_START = "gesture_hold_start"
+        private const val KEY_GESTURE_HOLD_END = "gesture_hold_end"
         private const val KEY_GESTURE_TAP1 = "gesture_tap1"
         private const val KEY_GESTURE_TAP2 = "gesture_tap2"
         private const val KEY_GESTURE_TAP3 = "gesture_tap3"

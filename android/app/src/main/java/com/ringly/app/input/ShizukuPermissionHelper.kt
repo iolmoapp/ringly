@@ -33,6 +33,7 @@ object ShizukuPermissionHelper {
     const val SHIZUKU_WEBSITE = "https://shizuku.rikka.app/"
     const val ADB_GRANT_CMD = "adb shell pm grant com.ringly.app android.permission.READ_LOGS"
     const val REQUEST_CODE_SHIZUKU = 4107
+    const val KEYCODE_ASSIST = 219
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
@@ -51,6 +52,15 @@ object ShizukuPermissionHelper {
         return runCatching {
             context.startActivity(intent)
             true
+        }.getOrDefault(false)
+    }
+
+    fun isShizukuReady(): Boolean {
+        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (!binderAlive) return false
+        return runCatching {
+            !Shizuku.isPreV11() && Shizuku.getVersion() >= 11 &&
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
     }
 
@@ -159,11 +169,11 @@ object ShizukuPermissionHelper {
     }
 
     /**
-     * Dispatches hardware KEYCODE_ASSIST (219) or KEYCODE_VOICE_ASSIST (231) via Shizuku shell
-     * so PhoneWindowManager routes directly to the system VoiceInteractionService (Gemini overlay).
+     * Dispatches hardware KEYCODE_ASSIST (219) via Shizuku shell so PhoneWindowManager
+     * routes directly to the system VoiceInteractionService (Gemini overlay).
      */
     fun sendAssistKeyEventViaShizuku(
-        keyCode: Int,
+        keyCode: Int = KEYCODE_ASSIST,
         onComplete: (ok: Boolean, message: String) -> Unit,
     ) {
         val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)

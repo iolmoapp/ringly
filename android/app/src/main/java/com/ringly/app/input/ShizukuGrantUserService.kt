@@ -48,14 +48,14 @@ class ShizukuGrantUserService : IShizukuGrantService.Stub {
     }
 
     override fun sendAssistKeyEvent(keyCode: Int): String {
-        if (keyCode != KEYCODE_ASSIST && keyCode != KEYCODE_VOICE_ASSIST) {
+        if (keyCode != KEYCODE_ASSIST) {
             return "ERR: disallowed keycode $keyCode"
         }
         return try {
             val proc = ProcessBuilder(
                 "input",
                 "keyevent",
-                keyCode.toString(),
+                KEYCODE_ASSIST.toString(),
             ).redirectErrorStream(true).start()
             val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText().trim() }
             val code = proc.waitFor()
@@ -70,10 +70,9 @@ class ShizukuGrantUserService : IShizukuGrantService.Stub {
     }
 
     companion object {
-        // Hard-scoped to Ringly READ_LOGS + hardware assist keycodes so this UserService has zero arbitrary shell surface.
+        // Hard-scoped to Ringly READ_LOGS + KEYCODE_ASSIST (219) so this UserService has zero arbitrary shell surface.
         private const val TARGET_PACKAGE = "com.ringly.app"
         private const val TARGET_PERMISSION = "android.permission.READ_LOGS"
         private const val KEYCODE_ASSIST = 219
-        private const val KEYCODE_VOICE_ASSIST = 231
     }
 }

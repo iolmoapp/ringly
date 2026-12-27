@@ -116,7 +116,7 @@ class MainActivity : AppCompatActivity() {
     private var tvGeminiModelVal: TextView? = null
     private var tvGeminiThinkingVal: TextView? = null
     private var tvGeminiTestStatus: TextView? = null
-    private var btnAssistantOverlayPerm: Button? = null
+    private var btnAssistantShizuku: Button? = null
     private val platformSwitches = HashMap<VoicePlatformId, Switch>()
 
     // Tab 1: Orbit
@@ -152,7 +152,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnRingBind: Button
     private var shizukuGrantInFlight = false
     private var pendingShizukuAutoGrant = false
-    private lateinit var tvRowHoldVal: TextView
+    private lateinit var swHoldVoice: Switch
+    private lateinit var tvRowHoldStartVal: TextView
+    private lateinit var tvRowHoldEndVal: TextView
     private lateinit var tvRowTap1Val: TextView
     private lateinit var tvRowTap2Val: TextView
     private lateinit var tvRowTap3Val: TextView
@@ -339,6 +341,35 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             toast("Battery optimization already unrestricted")
+        }
+    }
+
+    private fun onAssistantShizukuButtonClicked() {
+        val shizukuOk = ShizukuPermissionHelper.isShizukuReady()
+        if (shizukuOk) {
+            toast("Shizuku ready — Assistant sends KEYCODE_ASSIST (219)")
+            return
+        }
+        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (binderAlive) {
+            runCatching {
+                Shizuku.requestPermission(ShizukuPermissionHelper.REQUEST_CODE_SHIZUKU)
+            }.onFailure { err ->
+                toast("Shizuku permission error: ${err.message ?: err.javaClass.simpleName}")
+            }
+            return
+        }
+        if (ShizukuPermissionHelper.isShizukuInstalled(this)) {
+            if (ShizukuPermissionHelper.launchShizukuApp(this)) {
+                toast("Start Shizuku, then return to Ringly")
+            } else {
+                toast("Open Shizuku app and start the service")
+            }
+        } else {
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ShizukuPermissionHelper.SHIZUKU_WEBSITE)))
+            }
+            toast("Install Shizuku to enable Assistant KEYCODE_ASSIST")
         }
     }
 
@@ -720,7 +751,7 @@ class MainActivity : AppCompatActivity() {
         tvGeminiModelVal = null
         tvGeminiThinkingVal = null
         tvGeminiTestStatus = null
-        btnAssistantOverlayPerm = null
+        btnAssistantShizuku = null
 
         normalized.forEachIndexed { idx, plat ->
             val card = makeCard(topMarginDp = 10)
@@ -899,7 +930,7 @@ class MainActivity : AppCompatActivity() {
                 VoicePlatformId.PHONE_ASSISTANT -> {
                     card.addView(
                         TextView(this).apply {
-                            text = "Launches your phone's default Assistant overlay (Gemini) via Activity.showAssist(). Uses earbuds or phone mic via Android/Google Voice settings and submits when you pause speaking. For Smart Ring mic + release-to-send, use Paseo Relay or Gemini API."
+                            text = "Triggers your phone's Assistant (Gemini overlay) via Shizuku hardware KEYCODE_ASSIST (219) — works from any app or lock screen with zero overlay flash."
                             textSize = 12f
                             setTextColor(COLOR_MUTED)
                             setPadding(0, dp(8), 0, dp(10))
@@ -909,77 +940,21 @@ class MainActivity : AppCompatActivity() {
                         orientation = LinearLayout.HORIZONTAL
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                     }
-                    val overlayBtn = makeGradientButton("Overlay Perm", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
-                        openOverlayPermissionSettings()
+                    val shizukuBtn = makeGradientButton("Shizuku", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+                        onAssistantShizukuButtonClicked()
                     }
-                    btnAssistantOverlayPerm = overlayBtn
-                    asstBtns.addView(overlayBtn, weightLp(1f, right = 6))
+                    btnAssistantShizuku = shizukuBtn
+                    asstBtns.addView(shizukuBtn, weightLp(1f, right = 6))
                     asstBtns.addView(
                         makeSecondaryButton("Test Assistant") {
-                            val summary = RingForegroundService.instance?.launchSystemGeminiAssistant(callerActivity = this)
-                                ?: "Service not ready"
+                            val summary = RingForegroundService.instance?.launchSystemGeminiAssistant { res ->
+                                toast(res)
+                            } ?: "Service not ready"
                             toast(summary)
                         },
                         weightLp(1f),
                     )
                     card.addView(asstBtns)
-
-                    // Reinserted 12 Round 2 Assistant test buttons from v1.2.17.
-                    card.addView(
-                        TextView(this).apply {
-                            text = "TEST TRIGGERS — ROUND 2 (TAP EACH)"
-                            textSize = 10.5f
-                            setTextColor(COLOR_CYAN)
-                            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                            letterSpacing = 0.08f
-                            setPadding(dp(2), dp(12), dp(2), dp(2))
-                        },
-                    )
-                    card.addView(
-                        TextView(this).apply {
-                            text = RingForegroundService.instance?.describeActiveAssistant()
-                                ?: run {
-                                    val v = runCatching {
-                                        Settings.Secure.getString(contentResolver, "voice_interaction_service")
-                                    }.getOrNull().orEmpty()
-                                    if (v.isBlank()) "VIS: checking…" else "VIS: ${v.substringBefore('/')} / ${v.substringAfterLast('.')}"
-                                }
-                            textSize = 11f
-                            setTextColor(COLOR_MUTED)
-                            setPadding(dp(2), 0, dp(2), dp(6))
-                        },
-                    )
-                    for (rowIdx in 0 until 6) {
-                        val r = LinearLayout(this).apply {
-                            orientation = LinearLayout.HORIZONTAL
-                            layoutParams = marginLp(top = if (rowIdx == 0) 2 else 6)
-                        }
-                        val leftNum = rowIdx * 2 + 1
-                        val rightNum = rowIdx * 2 + 2
-                        r.addView(
-                            makeSecondaryButton("Assistant $leftNum") {
-                                val res = RingForegroundService.instance?.launchAssistantTestVariant(
-                                    variant = leftNum,
-                                    callerActivity = this,
-                                    onAsyncResult = { toast(it) },
-                                ) ?: "Service not ready"
-                                toast(res)
-                            }.apply { textSize = 12.5f },
-                            weightLp(1f, right = 6),
-                        )
-                        r.addView(
-                            makeSecondaryButton("Assistant $rightNum") {
-                                val res = RingForegroundService.instance?.launchAssistantTestVariant(
-                                    variant = rightNum,
-                                    callerActivity = this,
-                                    onAsyncResult = { toast(it) },
-                                ) ?: "Service not ready"
-                                toast(res)
-                            }.apply { textSize = 12.5f },
-                            weightLp(1f),
-                        )
-                        card.addView(r)
-                    }
                 }
 
                 VoicePlatformId.TASKER_INTENT -> {
@@ -1311,22 +1286,65 @@ class MainActivity : AppCompatActivity() {
         // Ring Button & Tap Remapper Card
         val tapCard = makeCard(topMarginDp = 12)
         tapCard.addView(makeSectionLabel("RING BUTTON & TAP REMAPPER (SYNCED)"))
-        val (rowHold, holdVal) = makePickerRow("Hold Button", GestureAction.PASEO_PTT.label) {
-            showGesturePicker("Hold Button", GestureAction.entries) { act ->
-                RingForegroundService.instance?.updateSettings(latestState.settings.copy(holdAction = act))
+
+        val holdVoiceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(4), dp(2), dp(8))
+        }
+        val holdVoiceTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
             }
         }
-        val (row1, v1) = makePickerRow("1x Single Tap", GestureAction.MEDIA_PLAY_PAUSE.label) {
+        holdVoiceTextCol.addView(
+            TextView(this).apply {
+                text = "Hold Button Voice Assistant"
+                textSize = 13.5f
+                setTextColor(COLOR_TEXT)
+            },
+        )
+        holdVoiceTextCol.addView(
+            TextView(this).apply {
+                text = "Always uses Platforms priority order"
+                textSize = 11f
+                setTextColor(COLOR_MUTED)
+                setPadding(0, dp(2), 0, 0)
+            },
+        )
+        swHoldVoice = makeStyledSwitch { checked ->
+            if (!syncingControls) {
+                RingForegroundService.instance?.updateSettings(
+                    latestState.settings.copy(holdVoiceEnabled = checked),
+                )
+            }
+        }
+        holdVoiceRow.addView(holdVoiceTextCol)
+        holdVoiceRow.addView(swHoldVoice)
+        tapCard.addView(holdVoiceRow, marginLp(top = 2))
+
+        val (rowHoldStart, holdStartVal) = makePickerRow("Hold Start", GestureAction.TASKER_ONLY.label) {
+            showGesturePicker("Hold Start", GestureAction.TAP_ACTIONS) { act ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(holdStartAction = act))
+            }
+        }
+        val (rowHoldEnd, holdEndVal) = makePickerRow("Hold End", GestureAction.TASKER_ONLY.label) {
+            showGesturePicker("Hold End", GestureAction.TAP_ACTIONS) { act ->
+                RingForegroundService.instance?.updateSettings(latestState.settings.copy(holdEndAction = act))
+            }
+        }
+        val (row1, v1) = makePickerRow("1x Single Tap", GestureAction.TASKER_ONLY.label) {
             showGesturePicker("1x Single Tap", GestureAction.TAP_ACTIONS) { act ->
                 RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap1Action = act))
             }
         }
-        val (row2, v2) = makePickerRow("2x Double Tap", GestureAction.MEDIA_NEXT.label) {
+        val (row2, v2) = makePickerRow("2x Double Tap", GestureAction.TASKER_ONLY.label) {
             showGesturePicker("2x Double Tap", GestureAction.TAP_ACTIONS) { act ->
                 RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap2Action = act))
             }
         }
-        val (row3, v3) = makePickerRow("3x Triple Tap", GestureAction.MEDIA_PREV.label) {
+        val (row3, v3) = makePickerRow("3x Triple Tap", GestureAction.TASKER_ONLY.label) {
             showGesturePicker("3x Triple Tap", GestureAction.TAP_ACTIONS) { act ->
                 RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap3Action = act))
             }
@@ -1336,13 +1354,15 @@ class MainActivity : AppCompatActivity() {
                 RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap4Action = act))
             }
         }
-        tvRowHoldVal = holdVal
+        tvRowHoldStartVal = holdStartVal
+        tvRowHoldEndVal = holdEndVal
         tvRowTap1Val = v1
         tvRowTap2Val = v2
         tvRowTap3Val = v3
         tvRowTap4Val = v4
 
-        tapCard.addView(rowHold, marginLp(top = 4))
+        tapCard.addView(rowHoldStart, marginLp(top = 4))
+        tapCard.addView(rowHoldEnd, marginLp(top = 8))
         tapCard.addView(row1, marginLp(top = 8))
         tapCard.addView(row2, marginLp(top = 8))
         tapCard.addView(row3, marginLp(top = 8))
@@ -1949,10 +1969,17 @@ class MainActivity : AppCompatActivity() {
             platformSwitches[VoicePlatformId.GEMINI_API]?.isChecked = st.settings.geminiApiEnabled
             platformSwitches[VoicePlatformId.TASKER_INTENT]?.isChecked = st.settings.taskerInputEnabled
 
-            btnAssistantOverlayPerm?.let { btn ->
-                val overlayOk = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(st.overlayPermissionGranted)
-                btn.text = if (overlayOk) "Overlay OK" else "Overlay Perm"
-                styleConnectButton(btn, connected = overlayOk)
+            btnAssistantShizuku?.let { btn ->
+                val shizukuOk = ShizukuPermissionHelper.isShizukuReady()
+                val installed = ShizukuPermissionHelper.isShizukuInstalled(this)
+                val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+                btn.text = when {
+                    shizukuOk -> "Shizuku OK"
+                    binderAlive -> "Grant Shizuku"
+                    installed -> "Start Shizuku"
+                    else -> "Install Shizuku"
+                }
+                styleConnectButton(btn, connected = shizukuOk)
             }
 
             tvPaseoStatus?.apply {
@@ -2189,7 +2216,9 @@ class MainActivity : AppCompatActivity() {
             btnRingBind.text = "Bind Ring"
             styleConnectButton(btnRingBind, connected = companionOk)
 
-            tvRowHoldVal.text = st.settings.holdAction.label
+            swHoldVoice.isChecked = st.settings.holdVoiceEnabled
+            tvRowHoldStartVal.text = st.settings.holdStartAction.label
+            tvRowHoldEndVal.text = st.settings.holdEndAction.label
             tvRowTap1Val.text = st.settings.tap1Action.label
             tvRowTap2Val.text = st.settings.tap2Action.label
             tvRowTap3Val.text = st.settings.tap3Action.label

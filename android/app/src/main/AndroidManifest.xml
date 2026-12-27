@@ -88,14 +88,6 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".ui.AssistantTrampolineActivity"
-            android:exported="false"
-            android:excludeFromRecents="true"
-            android:launchMode="singleInstance"
-            android:taskAffinity=""
-            android:theme="@style/Theme.Ringly.Translucent" />
-
         <activity-alias
             android:name="ViewPermissionUsageActivity"
             android:exported="true"

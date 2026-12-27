@@ -1,7 +1,5 @@
 package com.ringly.app.service
 
-import android.app.Activity
-import android.app.ActivityOptions
 import android.app.AlarmManager
 import android.app.KeyguardManager
 import android.app.Notification
@@ -59,7 +57,6 @@ import com.ringly.app.health.VitalSummaryRecord
 import com.ringly.app.input.RingHidTapMonitor
 import com.ringly.app.input.ShizukuPermissionHelper
 import com.ringly.app.relay.PaseoRelayBridge
-import com.ringly.app.ui.AssistantTrampolineActivity
 import com.ringly.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -92,6 +89,7 @@ data class RinglyUiState(
     val autostartConfigured: Boolean = false,
     val companionBound: Boolean = false,
     val overlayPermissionGranted: Boolean = false,
+    val shizukuReady: Boolean = false,
     val earbudsConnected: Boolean = false,
     val earbudsHasMic: Boolean = false,
     val relayState: String = "disconnected",
@@ -586,6 +584,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 autostartConfigured = store.getAutostartConfigured(),
                 companionBound = queryCompanionBound(),
                 overlayPermissionGranted = queryOverlayPermissionGranted(),
+                shizukuReady = ShizukuPermissionHelper.isShizukuReady(),
                 earbudsConnected = audio.isEarbudsOrHeadsetConnected(),
                 earbudsHasMic = audio.hasEarbudsWithMic(),
                 latestHr = health.latestHeartRate(),
@@ -710,11 +709,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 val actionId = intent.getStringExtra(EXTRA_GESTURE_ACTION).orEmpty()
                 val cur = currentState().settings
                 val next = when (slot) {
-                    "hold" -> cur.copy(holdAction = GestureAction.fromId(actionId, cur.holdAction))
-                    "tap1" -> cur.copy(tap1Action = GestureAction.fromId(actionId, cur.tap1Action))
-                    "tap2" -> cur.copy(tap2Action = GestureAction.fromId(actionId, cur.tap2Action))
-                    "tap3" -> cur.copy(tap3Action = GestureAction.fromId(actionId, cur.tap3Action))
-                    "tap4" -> cur.copy(tap4Action = GestureAction.fromId(actionId, cur.tap4Action))
+                    "hold_start" -> cur.copy(holdStartAction = GestureAction.sanitizeTapAction(GestureAction.fromId(actionId, cur.holdStartAction), cur.holdStartAction))
+                    "hold_end" -> cur.copy(holdEndAction = GestureAction.sanitizeTapAction(GestureAction.fromId(actionId, cur.holdEndAction), cur.holdEndAction))
+                    "tap1" -> cur.copy(tap1Action = GestureAction.sanitizeTapAction(GestureAction.fromId(actionId, cur.tap1Action), cur.tap1Action))
+                    "tap2" -> cur.copy(tap2Action = GestureAction.sanitizeTapAction(GestureAction.fromId(actionId, cur.tap2Action), cur.tap2Action))
+                    "tap3" -> cur.copy(tap3Action = GestureAction.sanitizeTapAction(GestureAction.fromId(actionId, cur.tap3Action), cur.tap3Action))
+                    "tap4" -> cur.copy(tap4Action = GestureAction.sanitizeTapAction(GestureAction.fromId(actionId, cur.tap4Action), cur.tap4Action))
                     else -> cur
                 }
                 updateSettings(next)
@@ -956,7 +956,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             put("geminiSpeakPolicy", cfg.outputPolicy.id)
             put("micInputOrder", JSONArray(cfg.micInputOrder.map { it.id }))
             put("outputPolicy", cfg.outputPolicy.id)
-            put("holdAction", cfg.holdAction.id)
+            put("holdVoiceEnabled", cfg.holdVoiceEnabled)
+            put("holdStartAction", cfg.holdStartAction.id)
+            put("holdEndAction", cfg.holdEndAction.id)
             put("tap1Action", cfg.tap1Action.id)
             put("tap2Action", cfg.tap2Action.id)
             put("tap3Action", cfg.tap3Action.id)
@@ -1042,6 +1044,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val auto = store.getAutostartConfigured()
         val bound = queryCompanionBound()
         val overlay = queryOverlayPermissionGranted()
+        val shizuku = ShizukuPermissionHelper.isShizukuReady()
         val prev = currentState()
         updateState {
             copy(
@@ -1049,12 +1052,14 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 autostartConfigured = auto,
                 companionBound = bound,
                 overlayPermissionGranted = overlay,
+                shizukuReady = shizuku,
             )
         }
         if (prev.batteryUnrestricted != bat ||
             prev.autostartConfigured != auto ||
             prev.companionBound != bound ||
-            prev.overlayPermissionGranted != overlay
+            prev.overlayPermissionGranted != overlay ||
+            prev.shizukuReady != shizuku
         ) {
             scheduleHealthSync()
         }
@@ -1776,217 +1781,29 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
-    /** Returns a compact summary of the active Android VoiceInteractionService / Assistant setting. */
-    fun describeActiveAssistant(): String {
-        val vis = runCatching {
-            Settings.Secure.getString(contentResolver, "voice_interaction_service")
-        }.getOrNull()?.trim().orEmpty()
-        val asst = runCatching {
-            Settings.Secure.getString(contentResolver, "assistant")
-        }.getOrNull()?.trim().orEmpty()
-        val chosen = vis.ifEmpty { asst }
-        if (chosen.isEmpty()) return "VIS: (unreadable / none)"
-        val shortName = chosen.substringAfterLast('/').substringAfterLast('.')
-        val pkg = chosen.substringBefore('/')
-        return "VIS: $pkg / $shortName"
-    }
-
-    /** Round 2 multi-variant test runner (Assistant 1..12) from v1.2.17. */
-    fun launchAssistantTestVariant(
-        variant: Int,
-        callerActivity: Activity? = null,
-        onAsyncResult: ((String) -> Unit)? = null,
-    ): String {
-        fun record(msg: String): String {
+    /**
+     * Triggers the phone's Assistant (Gemini overlay) strictly via Option 11:
+     * Shizuku `input keyevent 219` (KEYCODE_ASSIST), routed by PhoneWindowManager
+     * directly into VoiceInteractionService from any screen or lock state.
+     */
+    fun launchSystemGeminiAssistant(onResult: ((String) -> Unit)? = null): String {
+        audio.stopPlayback()
+        val ready = ShizukuPermissionHelper.isShizukuReady()
+        updateState { copy(shizukuReady = ready) }
+        appendLog("ASST", "Triggering Assistant via Shizuku KEYCODE_ASSIST (219) (shizukuReady=$ready)")
+        if (!ready) {
+            val msg = "Assistant requires Shizuku running & authorized"
             appendLog("ASST", msg)
+            onResult?.invoke(msg)
             return msg
         }
-
-        return when (variant) {
-            1 -> {
-                val act = callerActivity ?: return record("Assistant 1 (showAssist null): Needs foreground activity")
-                val ok = runCatching { act.showAssist(null) }.getOrElse { err ->
-                    return record("Assistant 1 (showAssist null): ${err.javaClass.simpleName}")
-                }
-                record("Assistant 1 (showAssist null): ${if (ok) "OK (true)" else "returned false"}")
-            }
-
-            2 -> {
-                val act = callerActivity ?: return record("Assistant 2 (showAssist voice): Needs foreground activity")
-                val ok = runCatching {
-                    act.showAssist(AssistantTrampolineActivity.buildVoiceAssistBundle(packageName))
-                }.getOrElse { err ->
-                    return record("Assistant 2 (showAssist voice): ${err.javaClass.simpleName}")
-                }
-                record("Assistant 2 (showAssist voice): ${if (ok) "OK (true)" else "returned false"}")
-            }
-
-            3 -> {
-                val act = callerActivity ?: return record("Assistant 3 (showAssist power): Needs foreground activity")
-                val ok = runCatching {
-                    act.showAssist(AssistantTrampolineActivity.buildPowerLongPressBundle(packageName))
-                }.getOrElse { err ->
-                    return record("Assistant 3 (showAssist power): ${err.javaClass.simpleName}")
-                }
-                record("Assistant 3 (showAssist power): ${if (ok) "OK (true)" else "returned false"}")
-            }
-
-            4 -> {
-                val intent = Intent(this, AssistantTrampolineActivity::class.java).apply {
-                    putExtra(AssistantTrampolineActivity.EXTRA_MODE, AssistantTrampolineActivity.MODE_VOICE)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                }
-                runCatching {
-                    if (callerActivity != null) callerActivity.startActivity(intent) else startActivity(intent)
-                    record("Assistant 4 (Trampoline showAssist): Launched")
-                }.getOrElse { err ->
-                    record("Assistant 4 (Trampoline showAssist): ${err.javaClass.simpleName}")
-                }
-            }
-
-            5 -> {
-                val act = callerActivity ?: return record("Assistant 5 (LocalVoiceInteraction): Needs foreground activity")
-                val supported = runCatching { act.isLocalVoiceInteractionSupported }.getOrDefault(false)
-                runCatching {
-                    act.startLocalVoiceInteraction(android.os.Bundle())
-                    record("Assistant 5 (LocalVoiceInteraction): Called (supported=$supported)")
-                }.getOrElse { err ->
-                    record("Assistant 5 (LocalVoiceInteraction): ${err.javaClass.simpleName}")
-                }
-            }
-
-            6, 7, 8, 9, 10 -> {
-                val (label, rawIntent) = when (variant) {
-                    6 -> "VOICE_CMD (Google pkg)" to Intent(Intent.ACTION_VOICE_COMMAND).apply {
-                        setPackage("com.google.android.googlequicksearchbox")
-                        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    }
-                    7 -> "ASSIST (Google pkg)" to Intent(Intent.ACTION_ASSIST).apply {
-                        setPackage("com.google.android.googlequicksearchbox")
-                        putExtra(Intent.EXTRA_ASSIST_PACKAGE, packageName)
-                        putExtra(Intent.EXTRA_ASSIST_INPUT_HINT_KEYBOARD, false)
-                        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    }
-                    8 -> "ACTION_SEARCH_LONG_PRESS" to Intent(Intent.ACTION_SEARCH_LONG_PRESS)
-                    9 -> "EnterOpaDeeplink" to Intent().apply {
-                        component = ComponentName(
-                            "com.google.android.googlequicksearchbox",
-                            "com.google.android.apps.gsa.staticplugins.opa.EnterOpaActivityFromDeeplink",
-                        )
-                        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    }
-                    else -> "EnterOpaLauncher" to Intent().apply {
-                        component = ComponentName(
-                            "com.google.android.googlequicksearchbox",
-                            "com.google.android.apps.gsa.staticplugins.opa.EnterOpaActivityFromLauncher",
-                        )
-                        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    }
-                }
-                val intent = Intent(rawIntent).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                runCatching {
-                    if (callerActivity != null) callerActivity.startActivity(intent) else startActivity(intent)
-                    record("Assistant $variant ($label): Launched")
-                }.getOrElse { err ->
-                    record("Assistant $variant ($label): ${err.javaClass.simpleName}")
-                }
-            }
-
-            11, 12 -> {
-                val keyCode = if (variant == 11) 219 else 231
-                val keyLabel = if (variant == 11) "KEYCODE_ASSIST(219)" else "KEYCODE_VOICE_ASSIST(231)"
-                ShizukuPermissionHelper.sendAssistKeyEventViaShizuku(keyCode) { ok, msg ->
-                    val summary = "Assistant $variant (Shizuku $keyLabel): ${if (ok) "OK" else msg}"
-                    appendLog("ASST", summary)
-                    onAsyncResult?.invoke(summary)
-                }
-                record("Assistant $variant (Shizuku $keyLabel): Sending…")
-            }
-
-            else -> record("Assistant $variant: Unknown variant")
+        ShizukuPermissionHelper.sendAssistKeyEventViaShizuku(ShizukuPermissionHelper.KEYCODE_ASSIST) { ok, detail ->
+            val summary = if (ok) "Launched Assistant (KEYCODE_ASSIST 219)" else "Assistant failed: $detail"
+            appendLog("ASST", summary)
+            updateState { copy(pttStatusText = summary, shizukuReady = ShizukuPermissionHelper.isShizukuReady()) }
+            onResult?.invoke(summary)
         }
-    }
-
-    /**
-     * Launches the system Digital Assistant overlay (Gemini) via Android's public Activity.showAssist API:
-     * 1. Releases any active Ringly TTS/AudioFocus first so Gemini's VoiceInteractionService gets clean mic routing.
-     * 2. Foreground Activity -> calls `Activity.showAssist(voiceBundle)` directly.
-     * 3. Background / Ring / Paseo remote -> opens translucent `AssistantTrampolineActivity` (with Android 14/15
-     *    PendingIntent BAL opt-in) which invokes `showAssist(voiceBundle)` once focused and auto-closes silently.
-     */
-    fun launchSystemGeminiAssistant(callerActivity: Context? = null): String {
-        val hasOverlay = queryOverlayPermissionGranted()
-        val locked = isDeviceLocked()
-        audio.stopPlayback()
-        appendLog("ASST", "Launching Assistant via showAssist (fromActivity=${callerActivity != null}, overlay=$hasOverlay, locked=$locked)")
-
-        if (callerActivity is Activity) {
-            val ok = runCatching {
-                callerActivity.showAssist(AssistantTrampolineActivity.buildVoiceAssistBundle(packageName))
-            }.getOrDefault(false)
-            if (ok) {
-                val summary = "Launched Assistant"
-                appendLog("ASST", "$summary (Activity.showAssist)")
-                return summary
-            }
-        }
-
-        val trampolineIntent = Intent(this, AssistantTrampolineActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION
-        }
-
-        val launched = runCatching {
-            if (callerActivity != null) {
-                callerActivity.startActivity(trampolineIntent)
-            } else if (Build.VERSION.SDK_INT >= 34) {
-                val pi = PendingIntent.getActivity(
-                    this,
-                    4107,
-                    trampolineIntent,
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                )
-                val senderBundle = ActivityOptions.makeBasic()
-                    .setPendingIntentBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
-                    )
-                    .toBundle()
-                runCatching { pi.send(senderBundle) }.onFailure { startActivity(trampolineIntent) }
-            } else {
-                startActivity(trampolineIntent)
-            }
-            true
-        }.getOrElse { err ->
-            appendLog("ASST", "Trampoline threw ${err.javaClass.simpleName}: ${err.message}")
-            false
-        }
-
-        if (callerActivity == null && (!hasOverlay || locked || !launched)) {
-            val pi = PendingIntent.getActivity(
-                this,
-                4107,
-                trampolineIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-            postAssistantFullScreenLaunch(pi)
-        }
-        return if (launched) "Launched Assistant" else "Assistant launch failed"
-    }
-
-    private fun postAssistantFullScreenLaunch(pi: PendingIntent) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val notif = NotificationCompat.Builder(this, ASSIST_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Ringly · Assistant")
-            .setContentText("Tap to open Assistant (enable Overlay & HyperOS pop-up perm for instant launch)")
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setAutoCancel(true)
-            .setTimeoutAfter(4_000L)
-            .setContentIntent(pi)
-            .setFullScreenIntent(pi, true)
-            .build()
-        runCatching { nm.notify(ASSIST_NOTIFICATION_ID, notif) }
+        return "Sending KEYCODE_ASSIST (219) via Shizuku…"
     }
 
     fun triggerTaskerVoiceInput(source: String = "ring_hold", extraText: String = "") {
@@ -2059,35 +1876,33 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     fun startPushToTalk(fromRing: Boolean, forcePlatform: VoicePlatformId? = null) {
         val cfg = currentState().settings
         if (fromRing) {
-            when (cfg.holdAction) {
-                GestureAction.NONE -> return
-                GestureAction.TASKER_ONLY -> {
-                    if (cfg.taskerBroadcastsEnabled) {
-                        emitTaskerBroadcast(ACTION_TASKER_HOLD_START, mapOf("from_ring" to "true"))
-                        emitTaskerBroadcast(ACTION_TASKER_GESTURE, mapOf("gesture" to "hold_start"))
-                    }
-                    return
-                }
-                GestureAction.SYSTEM_ASSISTANT -> {
-                    audio.playToneTap()
-                    launchSystemGeminiAssistant()
-                    return
-                }
-                GestureAction.MEDIA_PLAY_PAUSE, GestureAction.MEDIA_NEXT, GestureAction.MEDIA_PREV, GestureAction.READ_STATUS -> {
-                    executeTapAction(cfg.holdAction, 0)
-                    return
-                }
-                else -> {}
+            val startAct = cfg.holdStartAction
+            appendLog("HOLD", "Hold Start -> ${startAct.label} (holdVoice=${cfg.holdVoiceEnabled})")
+            if (cfg.taskerBroadcastsEnabled || startAct == GestureAction.TASKER_ONLY) {
+                val extras = mapOf(
+                    "gesture" to "hold_start",
+                    "action" to startAct.id,
+                    "from_ring" to "true",
+                    "ring_name" to (currentState().ringName ?: "SR116"),
+                    "battery" to (currentState().battery?.toString() ?: "-1"),
+                    "steps" to (currentState().todaySteps?.steps?.toString() ?: "0"),
+                    "hr" to (currentState().latestHr?.bpm?.toString() ?: "0"),
+                    "connected" to currentState().ringConnected.toString(),
+                )
+                emitTaskerBroadcast(ACTION_TASKER_HOLD_START, extras)
+                emitTaskerBroadcast(ACTION_TASKER_GESTURE, extras)
+            }
+            if (startAct != GestureAction.TASKER_ONLY && startAct != GestureAction.NONE) {
+                executeTapAction(startAct, 0)
+            }
+            if (!cfg.holdVoiceEnabled) {
+                updateState { copy(lastGestureText = "Last: Hold Start -> ${startAct.label}") }
+                return
             }
         }
 
         if (pttSessionActive) return
-        val effectiveForced = forcePlatform ?: if (fromRing && cfg.holdAction == GestureAction.GEMINI_VOICE) {
-            VoicePlatformId.GEMINI_API
-        } else {
-            null
-        }
-        val target = resolveActivePlatform(cfg, effectiveForced)
+        val target = resolveActivePlatform(cfg, forcePlatform)
         if (target == null) {
             audio.playToneError()
             updateState { copy(pttStatusText = "No enabled voice platform available") }
@@ -2107,7 +1922,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
 
         pttSessionActive = true
-        pttForcePlatform = effectiveForced
+        pttForcePlatform = forcePlatform
         pttRingMicFailedToFallback = false
         loggedFirstRingOpus = false
         ringMicStage = 0
@@ -2138,7 +1953,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
 
         if (cfg.taskerBroadcastsEnabled) {
-            emitTaskerBroadcast(ACTION_TASKER_HOLD_START, mapOf("from_ring" to fromRing.toString()))
+            if (!fromRing) emitTaskerBroadcast(ACTION_TASKER_HOLD_START, mapOf("from_ring" to "false"))
             emitTaskerBroadcast(ACTION_TASKER_PTT, mapOf("event" to "ptt_down", "from_ring" to fromRing.toString()))
         }
         if (currentState().ringConnected) {
@@ -2149,12 +1964,32 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     fun stopPushToTalk(fromRing: Boolean) {
         val cfg = currentState().settings
-        if (fromRing && cfg.holdAction == GestureAction.TASKER_ONLY) {
-            if (cfg.taskerBroadcastsEnabled) {
-                emitTaskerBroadcast(ACTION_TASKER_HOLD_END, mapOf("from_ring" to "true"))
-                emitTaskerBroadcast(ACTION_TASKER_GESTURE, mapOf("gesture" to "hold_end"))
+        if (fromRing) {
+            val endAct = cfg.holdEndAction
+            appendLog("HOLD", "Hold End -> ${endAct.label} (pttActive=$pttSessionActive)")
+            if (cfg.taskerBroadcastsEnabled || endAct == GestureAction.TASKER_ONLY) {
+                val extras = mapOf(
+                    "gesture" to "hold_end",
+                    "action" to endAct.id,
+                    "from_ring" to "true",
+                    "ring_name" to (currentState().ringName ?: "SR116"),
+                    "battery" to (currentState().battery?.toString() ?: "-1"),
+                    "steps" to (currentState().todaySteps?.steps?.toString() ?: "0"),
+                    "hr" to (currentState().latestHr?.bpm?.toString() ?: "0"),
+                    "connected" to currentState().ringConnected.toString(),
+                )
+                emitTaskerBroadcast(ACTION_TASKER_HOLD_END, extras)
+                emitTaskerBroadcast(ACTION_TASKER_GESTURE, extras)
             }
-            return
+            if (endAct != GestureAction.TASKER_ONLY && endAct != GestureAction.NONE) {
+                executeTapAction(endAct, 0)
+            }
+            if (!pttSessionActive) {
+                if (!cfg.holdVoiceEnabled) {
+                    updateState { copy(lastGestureText = "Last: Hold End -> ${endAct.label}") }
+                }
+                return
+            }
         }
         if (!pttSessionActive) return
         pttSessionActive = false
@@ -2163,7 +1998,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         audio.playToneStop()
 
         if (cfg.taskerBroadcastsEnabled) {
-            emitTaskerBroadcast(ACTION_TASKER_HOLD_END, mapOf("from_ring" to fromRing.toString()))
+            if (!fromRing) emitTaskerBroadcast(ACTION_TASKER_HOLD_END, mapOf("from_ring" to "false"))
             emitTaskerBroadcast(ACTION_TASKER_PTT, mapOf("event" to "ptt_up", "from_ring" to fromRing.toString()))
         }
 
@@ -2402,6 +2237,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 autostartConfigured = store.getAutostartConfigured(),
                 companionBound = queryCompanionBound(),
                 overlayPermissionGranted = queryOverlayPermissionGranted(),
+                shizukuReady = ShizukuPermissionHelper.isShizukuReady(),
                 earbudsConnected = audio.isEarbudsOrHeadsetConnected(),
                 earbudsHasMic = audio.hasEarbudsWithMic(),
                 measuringHr = if (connected) measuringHr else false,
@@ -3060,7 +2896,15 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     geminiThinkingLevel = o.optString("geminiThinkingLevel", cur.geminiThinkingLevel).ifBlank { "auto" },
                     micInputOrder = parsedMic,
                     outputPolicy = outPol,
-                    holdAction = GestureAction.fromId(o.optString("holdAction", cur.holdAction.id), cur.holdAction),
+                    holdVoiceEnabled = o.optBoolean("holdVoiceEnabled", cur.holdVoiceEnabled),
+                    holdStartAction = GestureAction.sanitizeTapAction(
+                        GestureAction.fromId(o.optString("holdStartAction", cur.holdStartAction.id), cur.holdStartAction),
+                        cur.holdStartAction,
+                    ),
+                    holdEndAction = GestureAction.sanitizeTapAction(
+                        GestureAction.fromId(o.optString("holdEndAction", cur.holdEndAction.id), cur.holdEndAction),
+                        cur.holdEndAction,
+                    ),
                     tap1Action = GestureAction.sanitizeTapAction(
                         GestureAction.fromId(o.optString("tap1Action", cur.tap1Action.id), cur.tap1Action),
                         cur.tap1Action,
@@ -3143,6 +2987,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             autostartConfigured = st.autostartConfigured,
             companionBound = st.companionBound,
             overlayPermissionGranted = st.overlayPermissionGranted,
+            shizukuReady = st.shizukuReady,
             measuringHr = st.measuringHr,
             measuringSpo2 = st.measuringSpo2,
             vitalsStatusText = st.vitalsMeasureStatus,
@@ -3160,7 +3005,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     }
 
     private fun formatGestureSummary(cfg: PlatformSettings): String =
-        "Hold: ${shortAction(cfg.holdAction)} · 1x: ${shortAction(cfg.tap1Action)} · 2x: ${shortAction(cfg.tap2Action)}"
+        "Hold: ${if (cfg.holdVoiceEnabled) "Platforms" else shortAction(cfg.holdStartAction)} · 1x: ${shortAction(cfg.tap1Action)} · 2x: ${shortAction(cfg.tap2Action)}"
 
     private fun shortAction(a: GestureAction): String = when (a) {
         GestureAction.PASEO_PTT -> "Voice"

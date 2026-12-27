@@ -5,4 +5,5 @@ interface IShizukuGrantService {
     void destroy() = 16777114;
     void exit() = 1;
     String grantReadLogs() = 2;
+    String sendAssistKeyEvent(int keyCode) = 3;
 }

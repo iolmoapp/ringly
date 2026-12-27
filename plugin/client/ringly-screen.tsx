@@ -82,6 +82,10 @@ const GESTURE_OPTIONS: Array<{ id: SyncedSettings["holdAction"]; label: string }
   { id: "none", label: "Disabled" },
 ];
 
+const TAP_GESTURE_OPTIONS = GESTURE_OPTIONS.filter(
+  (g) => g.id !== "paseo_ptt" && g.id !== "gemini_voice" && g.id !== "system_assistant",
+);
+
 const OUTPUT_OPTIONS: Array<{ id: SyncedSettings["outputPolicy"]; label: string }> = [
   { id: "earbuds", label: "Earbuds Only" },
   { id: "always", label: "Always (Earbuds, Speaker fallback)" },
@@ -1470,7 +1474,8 @@ export function createRinglyScreen(
       } else if (picker.kind === "gesture") {
         title = picker.title;
         const slot = picker.slot;
-        items = GESTURE_OPTIONS.map((g) => ({
+        const opts = slot === "holdAction" ? GESTURE_OPTIONS : TAP_GESTURE_OPTIONS;
+        items = opts.map((g) => ({
           id: g.id,
           label: g.label,
           active: synced[slot] === g.id,

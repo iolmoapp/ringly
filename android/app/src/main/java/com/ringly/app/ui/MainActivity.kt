@@ -923,6 +923,63 @@ class MainActivity : AppCompatActivity() {
                         weightLp(1f),
                     )
                     card.addView(asstBtns)
+
+                    // Reinserted 12 Round 2 Assistant test buttons from v1.2.17.
+                    card.addView(
+                        TextView(this).apply {
+                            text = "TEST TRIGGERS — ROUND 2 (TAP EACH)"
+                            textSize = 10.5f
+                            setTextColor(COLOR_CYAN)
+                            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                            letterSpacing = 0.08f
+                            setPadding(dp(2), dp(12), dp(2), dp(2))
+                        },
+                    )
+                    card.addView(
+                        TextView(this).apply {
+                            text = RingForegroundService.instance?.describeActiveAssistant()
+                                ?: run {
+                                    val v = runCatching {
+                                        Settings.Secure.getString(contentResolver, "voice_interaction_service")
+                                    }.getOrNull().orEmpty()
+                                    if (v.isBlank()) "VIS: checking…" else "VIS: ${v.substringBefore('/')} / ${v.substringAfterLast('.')}"
+                                }
+                            textSize = 11f
+                            setTextColor(COLOR_MUTED)
+                            setPadding(dp(2), 0, dp(2), dp(6))
+                        },
+                    )
+                    for (rowIdx in 0 until 6) {
+                        val r = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            layoutParams = marginLp(top = if (rowIdx == 0) 2 else 6)
+                        }
+                        val leftNum = rowIdx * 2 + 1
+                        val rightNum = rowIdx * 2 + 2
+                        r.addView(
+                            makeSecondaryButton("Assistant $leftNum") {
+                                val res = RingForegroundService.instance?.launchAssistantTestVariant(
+                                    variant = leftNum,
+                                    callerActivity = this,
+                                    onAsyncResult = { toast(it) },
+                                ) ?: "Service not ready"
+                                toast(res)
+                            }.apply { textSize = 12.5f },
+                            weightLp(1f, right = 6),
+                        )
+                        r.addView(
+                            makeSecondaryButton("Assistant $rightNum") {
+                                val res = RingForegroundService.instance?.launchAssistantTestVariant(
+                                    variant = rightNum,
+                                    callerActivity = this,
+                                    onAsyncResult = { toast(it) },
+                                ) ?: "Service not ready"
+                                toast(res)
+                            }.apply { textSize = 12.5f },
+                            weightLp(1f),
+                        )
+                        card.addView(r)
+                    }
                 }
 
                 VoicePlatformId.TASKER_INTENT -> {
@@ -1255,27 +1312,27 @@ class MainActivity : AppCompatActivity() {
         val tapCard = makeCard(topMarginDp = 12)
         tapCard.addView(makeSectionLabel("RING BUTTON & TAP REMAPPER (SYNCED)"))
         val (rowHold, holdVal) = makePickerRow("Hold Button", GestureAction.PASEO_PTT.label) {
-            showGesturePicker("Hold Button") { act ->
+            showGesturePicker("Hold Button", GestureAction.entries) { act ->
                 RingForegroundService.instance?.updateSettings(latestState.settings.copy(holdAction = act))
             }
         }
         val (row1, v1) = makePickerRow("1x Single Tap", GestureAction.MEDIA_PLAY_PAUSE.label) {
-            showGesturePicker("1x Single Tap") { act ->
+            showGesturePicker("1x Single Tap", GestureAction.TAP_ACTIONS) { act ->
                 RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap1Action = act))
             }
         }
         val (row2, v2) = makePickerRow("2x Double Tap", GestureAction.MEDIA_NEXT.label) {
-            showGesturePicker("2x Double Tap") { act ->
+            showGesturePicker("2x Double Tap", GestureAction.TAP_ACTIONS) { act ->
                 RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap2Action = act))
             }
         }
-        val (row3, v3) = makePickerRow("3x Triple Tap", GestureAction.SYSTEM_ASSISTANT.label) {
-            showGesturePicker("3x Triple Tap") { act ->
+        val (row3, v3) = makePickerRow("3x Triple Tap", GestureAction.MEDIA_PREV.label) {
+            showGesturePicker("3x Triple Tap", GestureAction.TAP_ACTIONS) { act ->
                 RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap3Action = act))
             }
         }
         val (row4, v4) = makePickerRow("4x Quadruple Tap", GestureAction.TASKER_ONLY.label) {
-            showGesturePicker("4x Quadruple Tap") { act ->
+            showGesturePicker("4x Quadruple Tap", GestureAction.TAP_ACTIONS) { act ->
                 RingForegroundService.instance?.updateSettings(latestState.settings.copy(tap4Action = act))
             }
         }
@@ -2558,8 +2615,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showGesturePicker(title: String, onSelect: (GestureAction) -> Unit) {
-        val items = GestureAction.entries
+    private fun showGesturePicker(
+        title: String,
+        items: List<GestureAction> = GestureAction.entries,
+        onSelect: (GestureAction) -> Unit,
+    ) {
         showDarkPicker(title) {
             setItems(items.map { it.label }.toTypedArray()) { _, which -> onSelect(items[which]) }
         }

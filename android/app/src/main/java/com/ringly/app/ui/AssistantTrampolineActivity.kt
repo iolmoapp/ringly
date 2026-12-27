@@ -55,8 +55,14 @@ class AssistantTrampolineActivity : Activity() {
 
     private fun tryShowAssist() {
         if (isFinishing || isDestroyed || assistSucceeded) return
-        val ok = runCatching { showAssist(buildVoiceAssistBundle(packageName)) }.getOrElse { err ->
-            Log.w(TAG, "showAssist threw ${err.javaClass.simpleName}: ${err.message}")
+        val mode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_VOICE
+        val bundle = when (mode) {
+            MODE_NULL -> null
+            MODE_POWER -> buildPowerLongPressBundle(packageName)
+            else -> buildVoiceAssistBundle(packageName)
+        }
+        val ok = runCatching { showAssist(bundle) }.getOrElse { err ->
+            Log.w(TAG, "showAssist($mode) threw ${err.javaClass.simpleName}: ${err.message}")
             false
         }
         if (ok) {
@@ -68,7 +74,6 @@ class AssistantTrampolineActivity : Activity() {
         } else if (SystemClock.uptimeMillis() < deadlineMs) {
             handler.postDelayed({ tryShowAssist() }, RETRY_INTERVAL_MS)
         } else {
-            // Fallback for non-VIS assistants if showAssist fails.
             runCatching {
                 startActivity(Intent(Intent.ACTION_ASSIST).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
@@ -91,6 +96,11 @@ class AssistantTrampolineActivity : Activity() {
 
     companion object {
         private const val TAG = "RinglyAssistTrampoline"
+        const val EXTRA_MODE = "extra_mode"
+        const val MODE_NULL = "null"
+        const val MODE_VOICE = "voice"
+        const val MODE_POWER = "power"
+
         private const val INITIAL_DELAY_MS = 60L
         private const val RETRY_INTERVAL_MS = 35L
         private const val RETRY_TIMEOUT_MS = 1200L
@@ -110,6 +120,13 @@ class AssistantTrampolineActivity : Activity() {
             putInt("invocation_type", 1)
             putLong("invocation_time_ms", SystemClock.elapsedRealtime())
             putString("source", "voice_button")
+            putString(Intent.EXTRA_ASSIST_PACKAGE, pkg)
+        }
+
+        fun buildPowerLongPressBundle(pkg: String): Bundle = Bundle().apply {
+            putBoolean(Intent.EXTRA_ASSIST_INPUT_HINT_KEYBOARD, false)
+            putInt("invocation_type", 6)
+            putLong("invocation_time_ms", SystemClock.elapsedRealtime())
             putString(Intent.EXTRA_ASSIST_PACKAGE, pkg)
         }
     }

@@ -86,8 +86,20 @@ enum class GestureAction(val id: String, val label: String) {
     NONE("none", "Disabled");
 
     companion object {
+        val TAP_ACTIONS: List<GestureAction> = listOf(
+            MEDIA_PLAY_PAUSE,
+            MEDIA_NEXT,
+            MEDIA_PREV,
+            READ_STATUS,
+            TASKER_ONLY,
+            NONE,
+        )
+
         fun fromId(id: String?, fallback: GestureAction): GestureAction =
             entries.firstOrNull { it.id == id } ?: fallback
+
+        fun sanitizeTapAction(action: GestureAction, fallback: GestureAction): GestureAction =
+            if (action in TAP_ACTIONS) action else fallback
     }
 }
 
@@ -150,7 +162,7 @@ data class PlatformSettings(
     val holdAction: GestureAction = GestureAction.PASEO_PTT,
     val tap1Action: GestureAction = GestureAction.MEDIA_PLAY_PAUSE,
     val tap2Action: GestureAction = GestureAction.MEDIA_NEXT,
-    val tap3Action: GestureAction = GestureAction.SYSTEM_ASSISTANT,
+    val tap3Action: GestureAction = GestureAction.MEDIA_PREV,
     val tap4Action: GestureAction = GestureAction.TASKER_ONLY,
     val tapsOnlyWhenLocked: Boolean = false,
     val taskerBroadcastsEnabled: Boolean = true,
@@ -256,10 +268,22 @@ class RinglySettingsStore(context: Context) {
                 plainPrefs.getString(KEY_OUTPUT_POLICY, plainPrefs.getString(KEY_PASEO_SPEAK, SpeakPolicy.EARBUDS_ONLY.id)),
             ),
             holdAction = GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_HOLD, null), GestureAction.PASEO_PTT),
-            tap1Action = GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP1, null), GestureAction.MEDIA_PLAY_PAUSE),
-            tap2Action = GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP2, null), GestureAction.MEDIA_NEXT),
-            tap3Action = GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP3, null), GestureAction.SYSTEM_ASSISTANT),
-            tap4Action = GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP4, null), GestureAction.TASKER_ONLY),
+            tap1Action = GestureAction.sanitizeTapAction(
+                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP1, null), GestureAction.MEDIA_PLAY_PAUSE),
+                GestureAction.MEDIA_PLAY_PAUSE,
+            ),
+            tap2Action = GestureAction.sanitizeTapAction(
+                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP2, null), GestureAction.MEDIA_NEXT),
+                GestureAction.MEDIA_NEXT,
+            ),
+            tap3Action = GestureAction.sanitizeTapAction(
+                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP3, null), GestureAction.MEDIA_PREV),
+                GestureAction.MEDIA_PREV,
+            ),
+            tap4Action = GestureAction.sanitizeTapAction(
+                GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP4, null), GestureAction.TASKER_ONLY),
+                GestureAction.TASKER_ONLY,
+            ),
             tapsOnlyWhenLocked = plainPrefs.getBoolean(KEY_TAPS_ONLY_LOCKED, false),
             taskerBroadcastsEnabled = plainPrefs.getBoolean(KEY_TASKER_ENABLED, true),
             vitalsIntervalMin = unifiedVitalsInterval,

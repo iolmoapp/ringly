@@ -57,6 +57,7 @@ import com.ringly.app.health.Spo2Point
 import com.ringly.app.health.StepDayRecord
 import com.ringly.app.health.VitalSummaryRecord
 import com.ringly.app.input.RingHidTapMonitor
+import com.ringly.app.input.ShizukuPermissionHelper
 import com.ringly.app.relay.PaseoRelayBridge
 import com.ringly.app.ui.AssistantTrampolineActivity
 import com.ringly.app.ui.MainActivity
@@ -1775,6 +1776,137 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
+    /** Returns a compact summary of the active Android VoiceInteractionService / Assistant setting. */
+    fun describeActiveAssistant(): String {
+        val vis = runCatching {
+            Settings.Secure.getString(contentResolver, "voice_interaction_service")
+        }.getOrNull()?.trim().orEmpty()
+        val asst = runCatching {
+            Settings.Secure.getString(contentResolver, "assistant")
+        }.getOrNull()?.trim().orEmpty()
+        val chosen = vis.ifEmpty { asst }
+        if (chosen.isEmpty()) return "VIS: (unreadable / none)"
+        val shortName = chosen.substringAfterLast('/').substringAfterLast('.')
+        val pkg = chosen.substringBefore('/')
+        return "VIS: $pkg / $shortName"
+    }
+
+    /** Round 2 multi-variant test runner (Assistant 1..12) from v1.2.17. */
+    fun launchAssistantTestVariant(
+        variant: Int,
+        callerActivity: Activity? = null,
+        onAsyncResult: ((String) -> Unit)? = null,
+    ): String {
+        fun record(msg: String): String {
+            appendLog("ASST", msg)
+            return msg
+        }
+
+        return when (variant) {
+            1 -> {
+                val act = callerActivity ?: return record("Assistant 1 (showAssist null): Needs foreground activity")
+                val ok = runCatching { act.showAssist(null) }.getOrElse { err ->
+                    return record("Assistant 1 (showAssist null): ${err.javaClass.simpleName}")
+                }
+                record("Assistant 1 (showAssist null): ${if (ok) "OK (true)" else "returned false"}")
+            }
+
+            2 -> {
+                val act = callerActivity ?: return record("Assistant 2 (showAssist voice): Needs foreground activity")
+                val ok = runCatching {
+                    act.showAssist(AssistantTrampolineActivity.buildVoiceAssistBundle(packageName))
+                }.getOrElse { err ->
+                    return record("Assistant 2 (showAssist voice): ${err.javaClass.simpleName}")
+                }
+                record("Assistant 2 (showAssist voice): ${if (ok) "OK (true)" else "returned false"}")
+            }
+
+            3 -> {
+                val act = callerActivity ?: return record("Assistant 3 (showAssist power): Needs foreground activity")
+                val ok = runCatching {
+                    act.showAssist(AssistantTrampolineActivity.buildPowerLongPressBundle(packageName))
+                }.getOrElse { err ->
+                    return record("Assistant 3 (showAssist power): ${err.javaClass.simpleName}")
+                }
+                record("Assistant 3 (showAssist power): ${if (ok) "OK (true)" else "returned false"}")
+            }
+
+            4 -> {
+                val intent = Intent(this, AssistantTrampolineActivity::class.java).apply {
+                    putExtra(AssistantTrampolineActivity.EXTRA_MODE, AssistantTrampolineActivity.MODE_VOICE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                }
+                runCatching {
+                    if (callerActivity != null) callerActivity.startActivity(intent) else startActivity(intent)
+                    record("Assistant 4 (Trampoline showAssist): Launched")
+                }.getOrElse { err ->
+                    record("Assistant 4 (Trampoline showAssist): ${err.javaClass.simpleName}")
+                }
+            }
+
+            5 -> {
+                val act = callerActivity ?: return record("Assistant 5 (LocalVoiceInteraction): Needs foreground activity")
+                val supported = runCatching { act.isLocalVoiceInteractionSupported }.getOrDefault(false)
+                runCatching {
+                    act.startLocalVoiceInteraction(android.os.Bundle())
+                    record("Assistant 5 (LocalVoiceInteraction): Called (supported=$supported)")
+                }.getOrElse { err ->
+                    record("Assistant 5 (LocalVoiceInteraction): ${err.javaClass.simpleName}")
+                }
+            }
+
+            6, 7, 8, 9, 10 -> {
+                val (label, rawIntent) = when (variant) {
+                    6 -> "VOICE_CMD (Google pkg)" to Intent(Intent.ACTION_VOICE_COMMAND).apply {
+                        setPackage("com.google.android.googlequicksearchbox")
+                        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    }
+                    7 -> "ASSIST (Google pkg)" to Intent(Intent.ACTION_ASSIST).apply {
+                        setPackage("com.google.android.googlequicksearchbox")
+                        putExtra(Intent.EXTRA_ASSIST_PACKAGE, packageName)
+                        putExtra(Intent.EXTRA_ASSIST_INPUT_HINT_KEYBOARD, false)
+                        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    }
+                    8 -> "ACTION_SEARCH_LONG_PRESS" to Intent(Intent.ACTION_SEARCH_LONG_PRESS)
+                    9 -> "EnterOpaDeeplink" to Intent().apply {
+                        component = ComponentName(
+                            "com.google.android.googlequicksearchbox",
+                            "com.google.android.apps.gsa.staticplugins.opa.EnterOpaActivityFromDeeplink",
+                        )
+                        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    }
+                    else -> "EnterOpaLauncher" to Intent().apply {
+                        component = ComponentName(
+                            "com.google.android.googlequicksearchbox",
+                            "com.google.android.apps.gsa.staticplugins.opa.EnterOpaActivityFromLauncher",
+                        )
+                        addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    }
+                }
+                val intent = Intent(rawIntent).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                runCatching {
+                    if (callerActivity != null) callerActivity.startActivity(intent) else startActivity(intent)
+                    record("Assistant $variant ($label): Launched")
+                }.getOrElse { err ->
+                    record("Assistant $variant ($label): ${err.javaClass.simpleName}")
+                }
+            }
+
+            11, 12 -> {
+                val keyCode = if (variant == 11) 219 else 231
+                val keyLabel = if (variant == 11) "KEYCODE_ASSIST(219)" else "KEYCODE_VOICE_ASSIST(231)"
+                ShizukuPermissionHelper.sendAssistKeyEventViaShizuku(keyCode) { ok, msg ->
+                    val summary = "Assistant $variant (Shizuku $keyLabel): ${if (ok) "OK" else msg}"
+                    appendLog("ASST", summary)
+                    onAsyncResult?.invoke(summary)
+                }
+                record("Assistant $variant (Shizuku $keyLabel): Sending…")
+            }
+
+            else -> record("Assistant $variant: Unknown variant")
+        }
+    }
+
     /**
      * Launches the system Digital Assistant overlay (Gemini) via Android's public Activity.showAssist API:
      * 1. Releases any active Ringly TTS/AudioFocus first so Gemini's VoiceInteractionService gets clean mic routing.
@@ -2929,10 +3061,22 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     micInputOrder = parsedMic,
                     outputPolicy = outPol,
                     holdAction = GestureAction.fromId(o.optString("holdAction", cur.holdAction.id), cur.holdAction),
-                    tap1Action = GestureAction.fromId(o.optString("tap1Action", cur.tap1Action.id), cur.tap1Action),
-                    tap2Action = GestureAction.fromId(o.optString("tap2Action", cur.tap2Action.id), cur.tap2Action),
-                    tap3Action = GestureAction.fromId(o.optString("tap3Action", cur.tap3Action.id), cur.tap3Action),
-                    tap4Action = GestureAction.fromId(o.optString("tap4Action", cur.tap4Action.id), cur.tap4Action),
+                    tap1Action = GestureAction.sanitizeTapAction(
+                        GestureAction.fromId(o.optString("tap1Action", cur.tap1Action.id), cur.tap1Action),
+                        cur.tap1Action,
+                    ),
+                    tap2Action = GestureAction.sanitizeTapAction(
+                        GestureAction.fromId(o.optString("tap2Action", cur.tap2Action.id), cur.tap2Action),
+                        cur.tap2Action,
+                    ),
+                    tap3Action = GestureAction.sanitizeTapAction(
+                        GestureAction.fromId(o.optString("tap3Action", cur.tap3Action.id), cur.tap3Action),
+                        cur.tap3Action,
+                    ),
+                    tap4Action = GestureAction.sanitizeTapAction(
+                        GestureAction.fromId(o.optString("tap4Action", cur.tap4Action.id), cur.tap4Action),
+                        cur.tap4Action,
+                    ),
                     tapsOnlyWhenLocked = o.optBoolean("tapsOnlyWhenLocked", cur.tapsOnlyWhenLocked),
                     taskerBroadcastsEnabled = o.optBoolean("taskerBroadcastsEnabled", cur.taskerBroadcastsEnabled),
                     vitalsIntervalMin = o.optInt("vitalsIntervalMin", o.optInt("hrIntervalMin", cur.vitalsIntervalMin)),

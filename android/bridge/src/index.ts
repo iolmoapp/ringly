@@ -5,39 +5,22 @@ import { buildRelayWebSocketUrl, parseRelayConnectionUri } from "@getpaseo/proto
 declare global {
   interface Window {
     AndroidBridge?: {
-      onConnectionState(state: string, detail: string): void;
-      onPttStarted(turnId: string, transcript: string, status: string, error: string): void;
-      onPttCompleted(payloadJson: string): void;
-      onHealthSynced(payloadJson: string): void;
-      onPaseoModels(payloadJson: string): void;
-      onRemoteSettingsSynced(payloadJson: string, source: string): void;
-      onRingCommand(command: string): void;
-      onLog(level: string, message: string): void;
+      onConnectionState(
+        hostId: string,
+        state: string,
+        detail: string,
+        serverHostname: string,
+        serverId: string,
+      ): void;
+      onPttStarted(hostId: string, turnId: string, transcript: string, status: string, error: string): void;
+      onPttCompleted(hostId: string, payloadJson: string): void;
+      onHealthSynced(hostId: string, payloadJson: string): void;
+      onPaseoModels(hostId: string, payloadJson: string): void;
+      onRemoteSettingsSynced(hostId: string, payloadJson: string, source: string): void;
+      onRingCommand(hostId: string, command: string): void;
+      onLog(hostId: string, level: string, message: string): void;
     };
     RinglyBridge: typeof bridgeApi;
-  }
-}
-
-let client: DaemonClient | null = null;
-let eventSub: { release?: () => Promise<void> } | null = null;
-let resubTimer: ReturnType<typeof setTimeout> | null = null;
-let currentState = "disconnected";
-let currentTarget = "";
-
-function emitLog(level: string, message: string) {
-  try {
-    window.AndroidBridge?.onLog(level, message);
-  } catch {
-    // ignore outside Android
-  }
-}
-
-function emitState(state: string, detail = "") {
-  currentState = state;
-  try {
-    window.AndroidBridge?.onConnectionState(state, detail);
-  } catch {
-    // ignore outside Android
   }
 }
 
@@ -50,6 +33,54 @@ interface ParsedEndpoint {
     minimumSecurityMode?: "protected";
   };
   label: string;
+}
+
+interface HostConn {
+  hostId: string;
+  client: DaemonClient;
+  label: string;
+  target: string;
+  state: string;
+  eventSub: { release?: () => Promise<void> } | null;
+  resubTimer: ReturnType<typeof setTimeout> | null;
+  modelsRetryTimer: ReturnType<typeof setTimeout> | null;
+  closed: boolean;
+}
+
+const connections = new Map<string, HostConn>();
+
+function emitLog(hostId: string, level: string, message: string) {
+  try {
+    window.AndroidBridge?.onLog(hostId, level, message);
+  } catch {
+    // ignore outside Android
+  }
+}
+
+function readServerMeta(c: DaemonClient | null): { hostname: string; serverId: string } {
+  if (!c) return { hostname: "", serverId: "" };
+  try {
+    const info = (c as unknown as {
+      getLastServerInfoMessage?: () => { hostname?: string; serverId?: string } | null;
+    }).getLastServerInfoMessage?.();
+    return {
+      hostname: typeof info?.hostname === "string" ? info.hostname.trim() : "",
+      serverId: typeof info?.serverId === "string" ? info.serverId.trim() : "",
+    };
+  } catch {
+    return { hostname: "", serverId: "" };
+  }
+}
+
+function emitState(hostId: string, state: string, detail = "", c: DaemonClient | null = null) {
+  const conn = connections.get(hostId);
+  if (conn) conn.state = state;
+  const meta = state === "connected" ? readServerMeta(c ?? conn?.client ?? null) : { hostname: "", serverId: "" };
+  try {
+    window.AndroidBridge?.onConnectionState(hostId, state, detail, meta.hostname, meta.serverId);
+  } catch {
+    // ignore outside Android
+  }
 }
 
 function parseTarget(rawInput: string, passwordOverride?: string): ParsedEndpoint {
@@ -104,7 +135,7 @@ function parseTarget(rawInput: string, passwordOverride?: string): ParsedEndpoin
     };
   }
 
-  // 3. Direct ws:// or wss:// endpoint (LAN / adb reverse / Tailscale)
+  // 3. Direct ws:// or wss:// endpoint (Loopback / LAN / adb reverse / Tailscale)
   if (input.startsWith("ws://") || input.startsWith("wss://")) {
     const normalized = input.endsWith("/ws") ? input : `${input.replace(/\/+$/, "")}/ws`;
     return {
@@ -122,30 +153,31 @@ function parseTarget(rawInput: string, passwordOverride?: string): ParsedEndpoin
   };
 }
 
-function scheduleResubscribe(c: DaemonClient) {
-  if (resubTimer || client !== c) return;
-  resubTimer = setTimeout(() => {
-    resubTimer = null;
-    if (client === c && !eventSub) {
-      attachEvents(c);
+function scheduleResubscribe(conn: HostConn) {
+  if (conn.closed || conn.resubTimer || connections.get(conn.hostId) !== conn) return;
+  conn.resubTimer = setTimeout(() => {
+    conn.resubTimer = null;
+    if (!conn.closed && connections.get(conn.hostId) === conn && !conn.eventSub) {
+      attachEvents(conn);
     }
   }, 1500);
 }
 
-function attachEvents(c: DaemonClient) {
-  if (eventSub || client !== c) return;
+function attachEvents(conn: HostConn) {
+  if (conn.closed || conn.eventSub || connections.get(conn.hostId) !== conn) return;
   try {
-    const sub = c.observePluginRpc("ringly", "ringly.events", {});
-    eventSub = sub;
+    const sub = conn.client.observePluginRpc("ringly", "ringly.events", {});
+    conn.eventSub = sub;
     sub.subscribe({
       snapshot() {
-        emitLog("info", "Subscribed to ringly.events");
+        emitLog(conn.hostId, "info", "Subscribed to ringly.events");
       },
       update(msg: { type?: string; payload?: { event?: Record<string, unknown> } }) {
+        if (conn.closed || connections.get(conn.hostId) !== conn) return;
         if (msg?.type === "plugin.rpc.closed") {
-          eventSub = null;
-          emitLog("warn", "ringly.events closed (plugin reloaded) — resubscribing");
-          scheduleResubscribe(c);
+          conn.eventSub = null;
+          emitLog(conn.hostId, "warn", "ringly.events closed (plugin reloaded) — resubscribing");
+          scheduleResubscribe(conn);
           return;
         }
         if (msg?.type !== "plugin.rpc.event") return;
@@ -153,57 +185,77 @@ function attachEvents(c: DaemonClient) {
         if (!ev || typeof ev !== "object") return;
         if (ev.type === "ptt_completed") {
           try {
-            window.AndroidBridge?.onPttCompleted(JSON.stringify(ev));
+            window.AndroidBridge?.onPttCompleted(conn.hostId, JSON.stringify(ev));
           } catch (e) {
-            emitLog("error", `onPttCompleted bridge error: ${String(e)}`);
+            emitLog(conn.hostId, "error", `onPttCompleted bridge error: ${String(e)}`);
           }
         } else if (ev.type === "ptt_transcribed") {
-          emitLog("info", `Transcribed: ${String(ev.transcript ?? "")}`);
+          emitLog(conn.hostId, "info", `Transcribed: ${String(ev.transcript ?? "")}`);
         } else if (ev.type === "settings_synced" && ev.settings) {
           try {
             window.AndroidBridge?.onRemoteSettingsSynced(
+              conn.hostId,
               JSON.stringify(ev.settings),
               String(ev.source ?? "paseo"),
             );
           } catch (e) {
-            emitLog("error", `onRemoteSettingsSynced bridge error: ${String(e)}`);
+            emitLog(conn.hostId, "error", `onRemoteSettingsSynced bridge error: ${String(e)}`);
           }
         } else if (ev.type === "ring_command" && typeof ev.command === "string") {
           try {
-            window.AndroidBridge?.onRingCommand(ev.command);
+            window.AndroidBridge?.onRingCommand(conn.hostId, ev.command);
           } catch (e) {
-            emitLog("error", `onRingCommand bridge error: ${String(e)}`);
+            emitLog(conn.hostId, "error", `onRingCommand bridge error: ${String(e)}`);
           }
         }
       },
       error(err: unknown) {
-        eventSub = null;
-        emitLog("warn", `ringly.events error: ${String(err)} — resubscribing`);
-        scheduleResubscribe(c);
+        conn.eventSub = null;
+        emitLog(conn.hostId, "warn", `ringly.events error: ${String(err)} — resubscribing`);
+        scheduleResubscribe(conn);
       },
     });
   } catch (err) {
-    eventSub = null;
-    emitLog("error", `Failed to subscribe ringly.events: ${String(err)}`);
-    scheduleResubscribe(c);
+    conn.eventSub = null;
+    emitLog(conn.hostId, "error", `Failed to subscribe ringly.events: ${String(err)}`);
+    scheduleResubscribe(conn);
+  }
+}
+
+async function listModelsWithRetry(conn: HostConn, attempt = 0) {
+  if (conn.closed || connections.get(conn.hostId) !== conn) return;
+  try {
+    const res = await conn.client.invokePluginRpc("ringly", "ringly.providers.list", {});
+    if (conn.closed || connections.get(conn.hostId) !== conn) return;
+    window.AndroidBridge?.onPaseoModels(conn.hostId, JSON.stringify(res));
+  } catch (err) {
+    const msg = String(err);
+    emitLog(conn.hostId, "warn", `listModels failed (attempt ${attempt + 1}): ${msg}`);
+    // Local embedded daemon may still be compiling plugins right after port 6767 opens — retry cleanly.
+    if (attempt < 6 && !conn.closed && connections.get(conn.hostId) === conn) {
+      if (conn.modelsRetryTimer) clearTimeout(conn.modelsRetryTimer);
+      conn.modelsRetryTimer = setTimeout(() => {
+        conn.modelsRetryTimer = null;
+        void listModelsWithRetry(conn, attempt + 1);
+      }, 2500);
+    }
   }
 }
 
 const bridgeApi = {
-  async connect(rawTarget: string, clientId = "ringly-android", password = "") {
-    await this.disconnect();
-    currentTarget = rawTarget;
+  async connect(hostId: string, rawTarget: string, clientId = "ringly-android", password = "") {
+    await this.disconnect(hostId, false);
     let parsed: ParsedEndpoint;
     try {
       parsed = parseTarget(rawTarget, password);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      emitState("error", msg);
+      emitState(hostId, "error", msg);
       throw err;
     }
 
-    emitState("connecting", parsed.label);
-    emitLog("info", `Connecting to ${parsed.label}`);
+    emitState(hostId, "connecting", parsed.label);
+    emitLog(hostId, "info", `Connecting to ${parsed.label}`);
 
     const c = new DaemonClient({
       url: parsed.wsUrl,
@@ -213,55 +265,87 @@ const bridgeApi = {
       reconnect: { enabled: true, baseDelayMs: 1000, maxDelayMs: 15000 },
     } as ConstructorParameters<typeof DaemonClient>[0]);
 
+    const conn: HostConn = {
+      hostId,
+      client: c,
+      label: parsed.label,
+      target: rawTarget,
+      state: "connecting",
+      eventSub: null,
+      resubTimer: null,
+      modelsRetryTimer: null,
+      closed: false,
+    };
+    connections.set(hostId, conn);
+
     c.subscribeConnectionStatus((state: { status: string; reason?: string }) => {
-      emitState(state.status, state.reason ?? parsed.label);
+      if (conn.closed || connections.get(hostId) !== conn) return;
+      emitState(hostId, state.status, state.reason ?? parsed.label, c);
       if (state.status === "connected") {
-        attachEvents(c);
-        void this.listModels();
+        attachEvents(conn);
+        void listModelsWithRetry(conn, 0);
       }
     });
 
-    client = c;
     try {
       await c.connect();
-      emitState("connected", parsed.label);
-      attachEvents(c);
-      void this.listModels();
-      emitLog("info", `Connected (${parsed.label})`);
+      if (conn.closed || connections.get(hostId) !== conn) return false;
+      emitState(hostId, "connected", parsed.label, c);
+      attachEvents(conn);
+      void listModelsWithRetry(conn, 0);
+      const meta = readServerMeta(c);
+      emitLog(hostId, "info", `Connected (${parsed.label}, hostname=${meta.hostname || "?"})`);
       return true;
     } catch (err) {
+      if (conn.closed || connections.get(hostId) !== conn) return false;
       const msg = err instanceof Error ? err.message : String(err);
-      emitState("error", msg);
-      emitLog("error", `Connect failed: ${msg}`);
+      emitState(hostId, "error", msg, c);
+      emitLog(hostId, "error", `Connect failed: ${msg}`);
       return false;
     }
   },
 
-  async disconnect() {
-    if (resubTimer) {
-      clearTimeout(resubTimer);
-      resubTimer = null;
-    }
-    if (eventSub) {
+  async disconnect(hostId: string, notify = true) {
+    const conn = connections.get(hostId);
+    if (conn) {
+      conn.closed = true;
+      connections.delete(hostId);
+      if (conn.resubTimer) {
+        clearTimeout(conn.resubTimer);
+        conn.resubTimer = null;
+      }
+      if (conn.modelsRetryTimer) {
+        clearTimeout(conn.modelsRetryTimer);
+        conn.modelsRetryTimer = null;
+      }
+      if (conn.eventSub) {
+        try {
+          await conn.eventSub.release?.();
+        } catch {
+          // ignore
+        }
+        conn.eventSub = null;
+      }
       try {
-        await eventSub.release?.();
+        await conn.client.close();
       } catch {
         // ignore
       }
-      eventSub = null;
     }
-    if (client) {
-      try {
-        await client.close();
-      } catch {
-        // ignore
-      }
-      client = null;
+    if (notify) {
+      emitState(hostId, "disconnected", "");
     }
-    emitState("disconnected", "");
+  },
+
+  async disconnectAll() {
+    const ids = Array.from(connections.keys());
+    for (const id of ids) {
+      await this.disconnect(id, true);
+    }
   },
 
   async submitPtt(
+    hostId: string,
     audioBase64: string,
     format: "pcm16" | "wav" | "m4a" | "mp4" | "webm",
     sampleRate: number,
@@ -273,12 +357,13 @@ const bridgeApi = {
     language = "",
     accountOverride = "",
   ) {
-    if (!client) {
-      window.AndroidBridge?.onPttStarted("", "", "error", "Not connected to Paseo Relay");
+    const conn = connections.get(hostId);
+    if (!conn || conn.closed) {
+      window.AndroidBridge?.onPttStarted(hostId, "", "", "error", "Selected Paseo host is not connected");
       return;
     }
     try {
-      const res = (await client.invokePluginRpc("ringly", "ringly.ptt.start", {
+      const res = (await conn.client.invokePluginRpc("ringly", "ringly.ptt.start", {
         audioBase64: audioBase64 || undefined,
         format,
         sampleRate,
@@ -292,6 +377,7 @@ const bridgeApi = {
       })) as { turnId: string; transcript: string; status: string; error?: string };
 
       window.AndroidBridge?.onPttStarted(
+        hostId,
         res.turnId ?? "",
         res.transcript ?? "",
         res.status ?? "error",
@@ -300,65 +386,63 @@ const bridgeApi = {
 
       // Fallback poll in case a reconnect dropped the live ptt_completed push.
       if (res.status === "pending" && res.turnId) {
-        this.pollTurnFallback(res.turnId);
+        this.pollTurnFallback(conn, res.turnId);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      emitLog("error", `submitPtt failed: ${msg}`);
-      window.AndroidBridge?.onPttStarted("", "", "error", msg);
+      emitLog(hostId, "error", `submitPtt failed: ${msg}`);
+      window.AndroidBridge?.onPttStarted(hostId, "", "", "error", msg);
     }
   },
 
-  async listModels() {
-    if (!client) return;
-    try {
-      const res = await client.invokePluginRpc("ringly", "ringly.providers.list", {});
-      window.AndroidBridge?.onPaseoModels(JSON.stringify(res));
-    } catch (err) {
-      emitLog("warn", `listModels failed: ${String(err)}`);
-    }
+  async listModels(hostId: string) {
+    const conn = connections.get(hostId);
+    if (!conn || conn.closed) return;
+    await listModelsWithRetry(conn, 0);
   },
 
-  async pullSettings() {
-    if (!client) return;
+  async pullSettings(hostId: string) {
+    const conn = connections.get(hostId);
+    if (!conn || conn.closed) return;
     try {
-      const res = (await client.invokePluginRpc("ringly", "ringly.settings.get", {})) as {
+      const res = (await conn.client.invokePluginRpc("ringly", "ringly.settings.get", {})) as {
         settings?: Record<string, unknown>;
       };
       if (res?.settings) {
-        window.AndroidBridge?.onRemoteSettingsSynced(JSON.stringify(res.settings), "paseo_init");
+        window.AndroidBridge?.onRemoteSettingsSynced(hostId, JSON.stringify(res.settings), "paseo_init");
       }
     } catch (err) {
-      emitLog("warn", `pullSettings failed: ${String(err)}`);
+      emitLog(hostId, "warn", `pullSettings failed: ${String(err)}`);
     }
   },
 
-  async pushSettings(patchJson: string, updatedAt: number, force = false) {
-    if (!client) return;
+  async pushSettings(hostId: string, patchJson: string, updatedAt: number, force = false) {
+    const conn = connections.get(hostId);
+    if (!conn || conn.closed) return;
     try {
       const patch = JSON.parse(patchJson);
-      await client.invokePluginRpc("ringly", "ringly.settings.update", {
+      await conn.client.invokePluginRpc("ringly", "ringly.settings.update", {
         patch,
         source: "android",
         updatedAt,
         force: Boolean(force),
       });
     } catch (err) {
-      emitLog("warn", `pushSettings failed: ${String(err)}`);
+      emitLog(hostId, "warn", `pushSettings failed: ${String(err)}`);
     }
   },
 
-  pollTurnFallback(turnId: string) {
+  pollTurnFallback(conn: HostConn, turnId: string) {
     let attempts = 0;
     const timer = setInterval(async () => {
       attempts += 1;
-      if (attempts > 35 || !client) {
+      if (attempts > 35 || conn.closed || connections.get(conn.hostId) !== conn) {
         clearInterval(timer);
         return;
       }
       if (attempts < 4) return; // Give live event subscription 8s first.
       try {
-        const res = (await client.invokePluginRpc("ringly", "ringly.ptt.get_turn", { turnId })) as
+        const res = (await conn.client.invokePluginRpc("ringly", "ringly.ptt.get_turn", { turnId })) as
           | {
               status: string;
               turnId: string;
@@ -377,6 +461,7 @@ const bridgeApi = {
         if (res && res.status !== "pending") {
           clearInterval(timer);
           window.AndroidBridge?.onPttCompleted(
+            conn.hostId,
             JSON.stringify({
               type: "ptt_completed",
               turn: {
@@ -404,21 +489,26 @@ const bridgeApi = {
     }, 2500);
   },
 
-  async syncHealth(payloadJson: string) {
-    if (!client) return;
+  async syncHealth(hostId: string, payloadJson: string) {
+    const conn = connections.get(hostId);
+    if (!conn || conn.closed) return;
     try {
       const payload = JSON.parse(payloadJson);
-      const res = await client.invokePluginRpc("ringly", "ringly.health.sync", payload);
-      window.AndroidBridge?.onHealthSynced(JSON.stringify(res));
+      const res = await conn.client.invokePluginRpc("ringly", "ringly.health.sync", payload);
+      window.AndroidBridge?.onHealthSynced(hostId, JSON.stringify(res));
     } catch (err) {
-      emitLog("error", `syncHealth failed: ${String(err)}`);
+      emitLog(hostId, "error", `syncHealth failed: ${String(err)}`);
     }
   },
 
   getState() {
-    return JSON.stringify({ state: currentState, hasTarget: Boolean(currentTarget) });
+    const out: Record<string, { state: string; hasTarget: boolean }> = {};
+    for (const [id, conn] of connections.entries()) {
+      out[id] = { state: conn.state, hasTarget: Boolean(conn.target) };
+    }
+    return JSON.stringify(out);
   },
 };
 
 window.RinglyBridge = bridgeApi;
-emitLog("info", "Ringly Paseo Relay bridge loaded");
+emitLog("bridge", "info", "Ringly multi-host Paseo bridge loaded");

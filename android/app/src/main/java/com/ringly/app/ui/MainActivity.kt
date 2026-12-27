@@ -107,7 +107,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hostListContainer: LinearLayout
     private var lastHostListSig: String = ""
 
-    // Active Paseo host card dynamic references
+    // Active Paseo host card dynamic references + per-host live status badges
+    private val hostSubtitles = HashMap<String, TextView>()
+    private val hostConnBadges = HashMap<String, TextView>()
     private var tvPaseoStatus: TextView? = null
     private var etPaseoUrl: EditText? = null
     private var btnPaseoConnect: Button? = null
@@ -845,6 +847,8 @@ class MainActivity : AppCompatActivity() {
         val prevEditingUrl = etPaseoUrl?.takeIf { it.hasFocus() }?.text?.toString()
 
         hostListContainer.removeAllViews()
+        hostSubtitles.clear()
+        hostConnBadges.clear()
         tvPaseoStatus = null
         etPaseoUrl = null
         btnPaseoConnect = null
@@ -867,7 +871,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Header row: Select/Active badge + Host Name & Subtitle + Edit + Delete
+            // Header row: Select/Active badge + Host Name & Subtitle + Live Conn Pill + Edit + Delete
             val topRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -914,19 +918,44 @@ class MainActivity : AppCompatActivity() {
                     ellipsize = TextUtils.TruncateAt.END
                 },
             )
-            titleCol.addView(
-                TextView(this).apply {
-                    text = when {
-                        host.isLocalDaemon -> "On-Phone Paseo Daemon · ${LocalPaseoDaemonManager.LISTEN_ADDR}"
-                        host.pairingUrl.isNotBlank() -> "Paseo Relay / Direct · Configured"
-                        else -> "Paseo Relay / Direct · Not paired yet"
+            val subTv = TextView(this).apply {
+                text = if (host.isLocalDaemon) {
+                    "On-Phone Daemon · ${LocalPaseoDaemonManager.LISTEN_ADDR}"
+                } else if (host.pairingUrl.isNotBlank()) {
+                    "Paseo Relay / Direct"
+                } else {
+                    "Not paired yet"
+                }
+                textSize = 11.5f
+                setTextColor(COLOR_MUTED)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            hostSubtitles[host.id] = subTv
+            titleCol.addView(subTv)
+
+            val connBadge = TextView(this).apply {
+                text = "Offline"
+                textSize = 10.5f
+                setTextColor(COLOR_GREY_OFF)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = makeRippleSurface(COLOR_SURFACE, COLOR_SURFACE_BORDER, 99, COLOR_RIPPLE_CYAN)
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    val curSt = latestState.stateForHost(host.id).relayState
+                    if (curSt == "connected") {
+                        RingForegroundService.instance?.disconnectPaseoHost(host.id)
+                    } else {
+                        if (host.isLocalDaemon && !latestState.settings.localDaemonEnabled) {
+                            RingForegroundService.instance?.setLocalDaemonEnabled(true)
+                        }
+                        RingForegroundService.instance?.connectPaseoHost(host.id)
                     }
-                    textSize = 11.5f
-                    setTextColor(COLOR_MUTED)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                },
-            )
+                }
+                attachPressScale(this)
+            }
+            hostConnBadges[host.id] = connBadge
 
             val btnEdit = makeSmallIconButton("Edit", enabled = true) {
                 showAddOrEditPaseoHostDialog(host)
@@ -934,6 +963,9 @@ class MainActivity : AppCompatActivity() {
 
             topRow.addView(selectPill)
             topRow.addView(titleCol)
+            if (!isActive) {
+                topRow.addView(connBadge, wrapLp(right = 4))
+            }
             topRow.addView(btnEdit, wrapLp(right = if (!host.isLocalDaemon && hosts.size > 1) 4 else 0))
 
             if (!host.isLocalDaemon && hosts.size > 1) {
@@ -1096,8 +1128,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun showAddOrEditPaseoHostDialog(existing: PaseoHostProfile?) {
         val isLocal = existing?.isLocalDaemon == true
-        val etName = makeEditText("Host name (e.g. MacBook, Work Server)", password = false).apply {
-            setText(existing?.name.orEmpty())
+        val etName = makeEditText(
+            if (isLocal) {
+                "Host name (default: Local)"
+            } else {
+                "Host name (optional — auto-fills from Paseo)"
+            },
+            password = false,
+        ).apply {
+            if (existing != null && (isLocal || existing.userRenamed || existing.discoveredHostname.isNotBlank())) {
+                setText(existing.name)
+            }
         }
         val etUrl = makeEditText("Paseo pairing URL or ws://host:6767/ws", password = false).apply {
             setText(existing?.pairingUrl.orEmpty())
@@ -1115,7 +1156,7 @@ class MainActivity : AppCompatActivity() {
                 addView(etPass, marginLp(top = 8))
                 addView(
                     TextView(this@MainActivity).apply {
-                        text = "Credentials stay encrypted in Android Keystore. Add as many Paseo hosts as you like and cycle them with the Switch Paseo Host ring tap."
+                        text = "Leave Host name blank to automatically use the Paseo host's real hostname on connect. Multiple hosts stay connected simultaneously — selecting one chooses the ring Hold-to-Talk target."
                         textSize = 11.5f
                         setTextColor(COLOR_MUTED)
                         setPadding(dp(2), dp(8), dp(2), 0)
@@ -1124,7 +1165,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 addView(
                     TextView(this@MainActivity).apply {
-                        text = "This host connects automatically to Ringly's embedded on-phone Paseo daemon (127.0.0.1:6767)."
+                        text = "Defaults to Local and connects automatically to Ringly's embedded on-phone Paseo daemon (127.0.0.1:6767). Leave blank to reset to Local."
                         textSize = 11.5f
                         setTextColor(COLOR_MUTED)
                         setPadding(dp(2), dp(8), dp(2), 0)
@@ -1138,26 +1179,27 @@ class MainActivity : AppCompatActivity() {
             .setView(box)
             .setPositiveButton("Save") { _, _ ->
                 val name = etName.text.toString().trim()
-                if (name.isEmpty()) {
-                    toast("Enter a host name")
+                val url = etUrl.text.toString().trim()
+                if (existing == null && url.isEmpty()) {
+                    toast("Paste a Paseo pairing URL or endpoint")
                     return@setPositiveButton
                 }
                 if (existing == null) {
                     RingForegroundService.instance?.addPaseoHost(
                         name = name,
-                        pairingUrl = etUrl.text.toString().trim(),
+                        pairingUrl = url,
                         password = etPass.text.toString().trim(),
                         selectImmediately = true,
                     )
-                    toast("Added & selected $name")
+                    toast("Added ${name.ifBlank { "Paseo Host" }} — connecting…")
                 } else {
                     RingForegroundService.instance?.updatePaseoHost(
                         hostId = existing.id,
                         name = name,
-                        pairingUrl = etUrl.text.toString().trim(),
+                        pairingUrl = url,
                         password = etPass.text.toString().trim(),
                     )
-                    toast("Updated $name")
+                    toast("Updated ${name.ifBlank { if (isLocal) "Local" else existing.discoveredHostname.ifBlank { "Paseo Host" } }}")
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -2159,6 +2201,43 @@ class MainActivity : AppCompatActivity() {
 
             btnSwitchHostQuick.visibility = if (st.settings.paseoHosts.size > 1) View.VISIBLE else View.GONE
             rebuildHostCards(st.settings.paseoHosts, activeHost.id)
+
+            // Update live per-host connection badges & subtitles (so every host shows live status simultaneously)
+            st.settings.paseoHosts.forEach { host ->
+                val hs = st.stateForHost(host.id)
+                val conn = hs.relayState == "connected"
+                val connecting = hs.relayState == "connecting"
+                hostConnBadges[host.id]?.let { badge ->
+                    badge.text = when {
+                        conn -> "Connected"
+                        connecting -> "Connecting…"
+                        else -> "Connect"
+                    }
+                    val accent = when {
+                        conn -> COLOR_EMERALD
+                        connecting -> COLOR_CYAN
+                        else -> COLOR_GREY_OFF
+                    }
+                    badge.setTextColor(accent)
+                    badge.background = makeRippleSurface(
+                        withAlpha(accent, 0x20),
+                        withAlpha(accent, 0x77),
+                        99,
+                        COLOR_RIPPLE_CYAN,
+                    )
+                }
+                hostSubtitles[host.id]?.let { sub ->
+                    sub.text = when {
+                        host.isLocalDaemon && conn -> "On-Phone Daemon · Connected"
+                        host.isLocalDaemon -> "On-Phone Daemon · ${LocalPaseoDaemonManager.LISTEN_ADDR}"
+                        conn -> "Connected · ${hs.relayDetail.ifBlank { "Paseo" }}"
+                        connecting -> "Connecting…"
+                        host.pairingUrl.isNotBlank() -> "Offline · ${hs.relayDetail.ifBlank { "Tap Connect" }}"
+                        else -> "Not paired yet"
+                    }
+                    sub.setTextColor(if (conn) COLOR_EMERALD else COLOR_MUTED)
+                }
+            }
 
             tvPaseoStatus?.apply {
                 text = when (st.relayState) {

@@ -143,15 +143,17 @@ class LocalPaseoDaemonManager(
                     paseoHomeDir.absolutePath,
                 )
                 applyDaemonEnvironment(pb.environment())
-                pb.redirectErrorStream(true)
                 val p = pb.start()
                 val out = p.inputStream.bufferedReader().readText().trim()
+                val errOut = p.errorStream.bufferedReader().readText().trim()
                 p.waitFor()
                 val jsonStart = out.indexOf('{')
                 val jsonStr = if (jsonStart >= 0) out.substring(jsonStart) else out
                 val obj = JSONObject(jsonStr)
                 val url = obj.optString("url", "").ifBlank { obj.optString("connectionUri", "") }
-                if (url.isBlank()) throw IllegalStateException(obj.optString("message", out.take(180)))
+                if (url.isBlank()) {
+                    throw IllegalStateException(obj.optString("message", (out.ifBlank { errOut }).take(180)))
+                }
                 url
             }
             res.onSuccess { url ->
@@ -229,10 +231,10 @@ class LocalPaseoDaemonManager(
                     }
                 }
 
-                // Wait up to 25s for 127.0.0.1:6767 to start accepting connections.
+                // Wait up to 45s for 127.0.0.1:6767 to start accepting connections (first boot compiles plugins).
                 val startedAt = System.currentTimeMillis()
                 var listening = false
-                while (wantRunning && proc.isAlive && System.currentTimeMillis() - startedAt < 25_000L) {
+                while (wantRunning && proc.isAlive && System.currentTimeMillis() - startedAt < 45_000L) {
                     if (isPortOpen("127.0.0.1", LISTEN_PORT)) {
                         listening = true
                         break
@@ -345,15 +347,16 @@ class LocalPaseoDaemonManager(
         val env = pb.environment()
         applyDaemonEnvironment(env)
         env["RINGLY_PW"] = password
-        pb.redirectErrorStream(true)
         val p = pb.start()
         val out = p.inputStream.bufferedReader().readText().trim()
+        val errOut = p.errorStream.bufferedReader().readText().trim()
         val code = p.waitFor()
-        if (code != 0 || !out.startsWith("\$2")) {
-            throw IllegalStateException("bcrypt hash failed (code=$code): ${out.take(180)}")
+        val hash = Regex("\\$2[aby]\\$\\d{2}\\$[./A-Za-z0-9]{53}").find(out)?.value.orEmpty()
+        if (code != 0 || hash.isEmpty()) {
+            throw IllegalStateException("bcrypt hash failed (code=$code): ${(errOut.ifBlank { out }).take(180)}")
         }
-        store.saveLocalDaemonPasswordHash(out)
-        return out
+        store.saveLocalDaemonPasswordHash(hash)
+        return hash
     }
 
     private fun writeOrUpdateConfigJson(bcryptHash: String, relayEnabled: Boolean) {

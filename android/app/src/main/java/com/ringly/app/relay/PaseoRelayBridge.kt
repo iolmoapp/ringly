@@ -9,6 +9,8 @@ import android.util.Log
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.ringly.app.config.PaseoAccountOption
@@ -16,19 +18,33 @@ import com.ringly.app.config.PaseoModelOption
 import com.ringly.app.config.PaseoProjectOption
 import com.ringly.app.config.ThinkingOption
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Hosts Paseo's official @getpaseo/client + Noise NK E2EE Relay bundle inside a service-owned
- * headless Chromium WebView so pocket/screen-off PTT runs with full Relay E2EE.
+ * Hosts Paseo's official @getpaseo/client + Noise NK E2EE Relay bundle inside a single
+ * service-owned headless Chromium WebView supporting SIMULTANEOUS multi-host connections.
+ *
+ * Served from a virtual `http://127.0.0.1:6767/__ringly_bridge__/` origin intercepted locally
+ * from APK assets so Chromium sends `Origin: http://127.0.0.1:6767` (same-origin with the
+ * embedded local Paseo daemon — avoiding HTTP 403 `Origin not allowed` — while also permitting
+ * `wss://relay.paseo.sh` and direct LAN `ws://` hosts without mixed-content blocking).
  */
 class PaseoRelayBridge(
     private val context: Context,
     private val listener: Listener,
 ) {
     interface Listener {
-        fun onRelayState(state: String, detail: String)
-        fun onPttStarted(turnId: String, transcript: String, status: String, error: String)
+        fun onRelayState(
+            hostId: String,
+            state: String,
+            detail: String,
+            serverHostname: String,
+            serverId: String,
+        )
+
+        fun onPttStarted(hostId: String, turnId: String, transcript: String, status: String, error: String)
         fun onPttCompleted(
+            hostId: String,
             turnId: String,
             status: String,
             transcript: String,
@@ -41,30 +57,38 @@ class PaseoRelayBridge(
             error: String?,
         )
 
-        fun onHealthSynced(json: String)
+        fun onHealthSynced(hostId: String, json: String)
         fun onPaseoModels(
+            hostId: String,
             defaultProvider: String,
             models: List<PaseoModelOption>,
             accounts: List<PaseoAccountOption>,
             projects: List<PaseoProjectOption>,
         )
-        fun onRemoteSettingsSynced(settingsJson: String, source: String)
-        fun onRingCommand(command: String)
-        fun onBridgeLog(level: String, message: String)
+
+        fun onRemoteSettingsSynced(hostId: String, settingsJson: String, source: String)
+        fun onRingCommand(hostId: String, command: String)
+        fun onBridgeLog(hostId: String, level: String, message: String)
     }
+
+    private data class PendingConnect(
+        val target: String,
+        val clientId: String,
+        val password: String,
+    )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     private var wakeLock: PowerManager.WakeLock? = null
     private var webView: WebView? = null
     private var pageReady = false
-    private var pendingTarget: String? = null
-    private var pendingClientId: String = "ringly-android"
-    private var pendingPassword: String = ""
+    private val pendingConnects = LinkedHashMap<String, PendingConnect>()
     private val handledTurns = HashSet<String>()
-    @Volatile private var connectedFlag = false
+    private val connectedHosts = ConcurrentHashMap.newKeySet<String>()
 
-    fun isConnected(): Boolean = connectedFlag
+    fun isConnected(hostId: String): Boolean = connectedHosts.contains(hostId)
+    fun hasAnyConnected(): Boolean = connectedHosts.isNotEmpty()
+    fun connectedHostIds(): List<String> = connectedHosts.toList()
 
     @SuppressLint("SetJavaScriptEnabled")
     fun initialize() {
@@ -75,10 +99,6 @@ class PaseoRelayBridge(
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 allowFileAccess = true
-                @Suppress("DEPRECATION")
-                allowFileAccessFromFileURLs = true
-                @Suppress("DEPRECATION")
-                allowUniversalAccessFromFileURLs = true
             }
             wv.addJavascriptInterface(JsCallbackBridge(), "AndroidBridge")
             wv.webChromeClient = object : WebChromeClient() {
@@ -88,66 +108,116 @@ class PaseoRelayBridge(
                 }
             }
             wv.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): WebResourceResponse? {
+                    val uri = request?.url ?: return null
+                    if (uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port == 6767) {
+                        return when (uri.path) {
+                            BRIDGE_HTML_PATH -> runCatching {
+                                WebResourceResponse(
+                                    "text/html",
+                                    "UTF-8",
+                                    context.assets.open("paseo-bridge.html"),
+                                )
+                            }.getOrNull()
+                            BRIDGE_JS_PATH -> runCatching {
+                                WebResourceResponse(
+                                    "application/javascript",
+                                    "UTF-8",
+                                    context.assets.open("paseo-bridge.js"),
+                                )
+                            }.getOrNull()
+                            else -> null
+                        }
+                    }
+                    return null
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     pageReady = true
-                    Log.i(TAG, "Headless Paseo Relay bridge ready")
-                    pendingTarget?.let { target ->
-                        pendingTarget = null
-                        evalConnect(target, pendingClientId, pendingPassword)
+                    Log.i(TAG, "Headless multi-host Paseo bridge ready ($url)")
+                    val queued = pendingConnects.entries.toList()
+                    pendingConnects.clear()
+                    for ((hostId, req) in queued) {
+                        evalConnect(hostId, req.target, req.clientId, req.password)
                     }
                 }
             }
-            wv.loadUrl("file:///android_asset/paseo-bridge.html")
+            wv.loadUrl(BRIDGE_VIRTUAL_URL)
             webView = wv
         }
     }
 
-    fun connect(pairingUrlOrEndpoint: String, clientId: String = "ringly-android", password: String = "") {
+    fun connect(
+        hostId: String,
+        pairingUrlOrEndpoint: String,
+        clientId: String = "ringly-android",
+        password: String = "",
+    ) {
         val target = pairingUrlOrEndpoint.trim()
-        if (target.isEmpty()) return
+        if (hostId.isBlank() || target.isEmpty()) return
         mainHandler.post {
-            pendingClientId = clientId
-            pendingPassword = password
             if (!pageReady || webView == null) {
-                pendingTarget = target
+                pendingConnects[hostId] = PendingConnect(target, clientId, password)
                 initialize()
             } else {
-                evalConnect(target, clientId, password)
+                evalConnect(hostId, target, clientId, password)
             }
         }
     }
 
-    fun disconnect() {
-        connectedFlag = false
+    fun disconnect(hostId: String) {
+        connectedHosts.remove(hostId)
         mainHandler.post {
-            webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.disconnect();", null)
+            pendingConnects.remove(hostId)
+            webView?.evaluateJavascript(
+                "window.RinglyBridge && window.RinglyBridge.disconnect(${JSONObject.quote(hostId)});",
+                null,
+            )
         }
     }
 
-    fun refreshModels() {
+    fun disconnectAll() {
+        connectedHosts.clear()
         mainHandler.post {
-            webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.listModels();", null)
+            pendingConnects.clear()
+            webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.disconnectAll();", null)
         }
     }
 
-    fun pullSettings() {
+    fun refreshModels(hostId: String) {
         mainHandler.post {
-            webView?.evaluateJavascript("window.RinglyBridge && window.RinglyBridge.pullSettings();", null)
+            webView?.evaluateJavascript(
+                "window.RinglyBridge && window.RinglyBridge.listModels(${JSONObject.quote(hostId)});",
+                null,
+            )
         }
     }
 
-    fun pushSettings(patchJson: String, updatedAt: Long, force: Boolean = false) {
+    fun pullSettings(hostId: String) {
+        mainHandler.post {
+            webView?.evaluateJavascript(
+                "window.RinglyBridge && window.RinglyBridge.pullSettings(${JSONObject.quote(hostId)});",
+                null,
+            )
+        }
+    }
+
+    fun pushSettings(hostId: String, patchJson: String, updatedAt: Long, force: Boolean = false) {
         mainHandler.post {
             val wv = webView ?: return@post
             if (!pageReady) return@post
             wv.evaluateJavascript(
-                "window.RinglyBridge && window.RinglyBridge.pushSettings(${JSONObject.quote(patchJson)}, $updatedAt, ${if (force) "true" else "false"});",
+                "window.RinglyBridge && window.RinglyBridge.pushSettings(${JSONObject.quote(hostId)}, ${JSONObject.quote(patchJson)}, $updatedAt, ${if (force) "true" else "false"});",
                 null,
             )
         }
     }
 
     fun submitPtt(
+        hostId: String,
         audioBase64: String,
         format: String = "pcm16",
         sampleRate: Int = 16000,
@@ -163,11 +233,12 @@ class PaseoRelayBridge(
         mainHandler.post {
             val wv = webView
             if (wv == null || !pageReady) {
-                listener.onPttStarted("", "", "error", "Paseo Relay bridge not ready")
+                listener.onPttStarted(hostId, "", "", "error", "Paseo bridge not ready")
                 return@post
             }
             val js = buildString {
                 append("window.RinglyBridge.submitPtt(")
+                append(JSONObject.quote(hostId)).append(",")
                 append(JSONObject.quote(audioBase64)).append(",")
                 append(JSONObject.quote(format)).append(",")
                 append(sampleRate).append(",")
@@ -184,26 +255,30 @@ class PaseoRelayBridge(
         }
     }
 
-    fun syncHealth(payloadJson: String) {
+    fun syncHealth(hostId: String, payloadJson: String) {
         mainHandler.post {
             val wv = webView ?: return@post
             if (!pageReady) return@post
-            wv.evaluateJavascript("window.RinglyBridge.syncHealth(${JSONObject.quote(payloadJson)});", null)
+            wv.evaluateJavascript(
+                "window.RinglyBridge && window.RinglyBridge.syncHealth(${JSONObject.quote(hostId)}, ${JSONObject.quote(payloadJson)});",
+                null,
+            )
         }
     }
 
     fun release() {
         releaseTurnWakeLock()
-        connectedFlag = false
+        connectedHosts.clear()
         mainHandler.post {
+            pendingConnects.clear()
             runCatching { webView?.destroy() }
             webView = null
             pageReady = false
         }
     }
 
-    private fun evalConnect(target: String, clientId: String, password: String) {
-        val js = "window.RinglyBridge.connect(${JSONObject.quote(target)}, ${JSONObject.quote(clientId)}, ${JSONObject.quote(password)});"
+    private fun evalConnect(hostId: String, target: String, clientId: String, password: String) {
+        val js = "window.RinglyBridge.connect(${JSONObject.quote(hostId)}, ${JSONObject.quote(target)}, ${JSONObject.quote(clientId)}, ${JSONObject.quote(password)});"
         webView?.evaluateJavascript(js, null)
     }
 
@@ -226,19 +301,29 @@ class PaseoRelayBridge(
 
     private inner class JsCallbackBridge {
         @JavascriptInterface
-        fun onConnectionState(state: String, detail: String) {
-            connectedFlag = (state == "connected")
-            listener.onRelayState(state, detail)
+        fun onConnectionState(
+            hostId: String,
+            state: String,
+            detail: String,
+            serverHostname: String,
+            serverId: String,
+        ) {
+            if (state == "connected") {
+                connectedHosts.add(hostId)
+            } else {
+                connectedHosts.remove(hostId)
+            }
+            listener.onRelayState(hostId, state, detail, serverHostname, serverId)
         }
 
         @JavascriptInterface
-        fun onPttStarted(turnId: String, transcript: String, status: String, error: String) {
+        fun onPttStarted(hostId: String, turnId: String, transcript: String, status: String, error: String) {
             if (status != "pending") releaseTurnWakeLock()
-            listener.onPttStarted(turnId, transcript, status, error)
+            listener.onPttStarted(hostId, turnId, transcript, status, error)
         }
 
         @JavascriptInterface
-        fun onPttCompleted(payloadJson: String) {
+        fun onPttCompleted(hostId: String, payloadJson: String) {
             releaseTurnWakeLock()
             runCatching {
                 val ev = JSONObject(payloadJson)
@@ -252,6 +337,7 @@ class PaseoRelayBridge(
                 val spoken = turn.optString("spokenText", reply).ifBlank { reply }
                 val lang = ev.optString("detectedLanguage", "en").ifBlank { "en" }
                 listener.onPttCompleted(
+                    hostId = hostId,
                     turnId = turnId,
                     status = turn.optString("status", "ok"),
                     transcript = turn.optString("transcript", ""),
@@ -264,17 +350,17 @@ class PaseoRelayBridge(
                     error = if (turn.isNull("error")) null else turn.optString("error", "").ifBlank { null },
                 )
             }.onFailure { err ->
-                Log.e(TAG, "Failed parsing ptt_completed JSON", err)
+                Log.e(TAG, "Failed parsing ptt_completed JSON ($hostId)", err)
             }
         }
 
         @JavascriptInterface
-        fun onHealthSynced(payloadJson: String) {
-            listener.onHealthSynced(payloadJson)
+        fun onHealthSynced(hostId: String, payloadJson: String) {
+            listener.onHealthSynced(hostId, payloadJson)
         }
 
         @JavascriptInterface
-        fun onPaseoModels(payloadJson: String) {
+        fun onPaseoModels(hostId: String, payloadJson: String) {
             runCatching {
                 val root = JSONObject(payloadJson)
                 val defaultProv = root.optString("defaultProvider", "auto")
@@ -341,30 +427,33 @@ class PaseoRelayBridge(
                         )
                     }
                 }
-                listener.onPaseoModels(defaultProv, list, accounts, projects)
+                listener.onPaseoModels(hostId, defaultProv, list, accounts, projects)
             }.onFailure { err ->
-                Log.w(TAG, "Failed parsing Paseo models JSON: ${err.message}")
+                Log.w(TAG, "Failed parsing Paseo models JSON ($hostId): ${err.message}")
             }
         }
 
         @JavascriptInterface
-        fun onRemoteSettingsSynced(payloadJson: String, source: String) {
-            listener.onRemoteSettingsSynced(payloadJson, source)
+        fun onRemoteSettingsSynced(hostId: String, payloadJson: String, source: String) {
+            listener.onRemoteSettingsSynced(hostId, payloadJson, source)
         }
 
         @JavascriptInterface
-        fun onRingCommand(command: String) {
-            listener.onRingCommand(command)
+        fun onRingCommand(hostId: String, command: String) {
+            listener.onRingCommand(hostId, command)
         }
 
         @JavascriptInterface
-        fun onLog(level: String, message: String) {
-            Log.i(TAG, "[$level] $message")
-            listener.onBridgeLog(level, message)
+        fun onLog(hostId: String, level: String, message: String) {
+            Log.i(TAG, "[$hostId/$level] $message")
+            listener.onBridgeLog(hostId, level, message)
         }
     }
 
     companion object {
         private const val TAG = "PaseoRelayBridge"
+        const val BRIDGE_HTML_PATH = "/__ringly_bridge__/paseo-bridge.html"
+        const val BRIDGE_JS_PATH = "/__ringly_bridge__/paseo-bridge.js"
+        const val BRIDGE_VIRTUAL_URL = "http://127.0.0.1:6767$BRIDGE_HTML_PATH"
     }
 }

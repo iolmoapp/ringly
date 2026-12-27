@@ -116,6 +116,8 @@ data class PaseoHostProfile(
     val pairingUrl: String = "",
     val password: String = "",
     val isLocalDaemon: Boolean = false,
+    val userRenamed: Boolean = false,
+    val discoveredHostname: String = "",
     val paseoModel: String = "auto",
     val paseoAccountId: String = "auto",
     val paseoProjectPath: String = "/",
@@ -128,6 +130,8 @@ data class PaseoHostProfile(
         .put("id", id)
         .put("name", name)
         .put("isLocalDaemon", isLocalDaemon)
+        .put("userRenamed", userRenamed)
+        .put("discoveredHostname", discoveredHostname)
         .put("paseoModel", paseoModel)
         .put("paseoAccountId", paseoAccountId)
         .put("paseoProjectPath", paseoProjectPath)
@@ -148,6 +152,8 @@ data class PaseoHostProfile(
                 pairingUrl = if (isLocal) LocalPaseoDaemonManager.LOOPBACK_WS_URL else pairingUrl,
                 password = password,
                 isLocalDaemon = isLocal,
+                userRenamed = o.optBoolean("userRenamed", false),
+                discoveredHostname = o.optString("discoveredHostname", "").trim(),
                 paseoModel = o.optString("paseoModel", "auto").ifBlank { "auto" },
                 paseoAccountId = o.optString("paseoAccountId", "auto").ifBlank { "auto" },
                 paseoProjectPath = o.optString("paseoProjectPath", "/").ifBlank { "/" },
@@ -161,12 +167,12 @@ data class PaseoHostProfile(
 }
 
 data class PlatformSettings(
-    // Unlimited Paseo hosts + single active selection (no fallback priority chain)
+    // Unlimited Paseo hosts connected simultaneously; activePaseoHostId chooses which receives Hold-to-Talk.
     val paseoHosts: List<PaseoHostProfile> = listOf(
-        PaseoHostProfile(id = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID, name = "Mac"),
+        PaseoHostProfile(id = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID, name = "Paseo Host"),
         PaseoHostProfile(
             id = RinglySettingsStore.LOCAL_HOST_ID,
-            name = "This Phone",
+            name = RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME,
             pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
             isLocalDaemon = true,
         ),
@@ -206,13 +212,18 @@ data class PlatformSettings(
     fun activeHost(): PaseoHostProfile =
         paseoHosts.firstOrNull { it.id == activePaseoHostId }
             ?: paseoHosts.firstOrNull()
-            ?: PaseoHostProfile(id = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID, name = "Mac")
+            ?: PaseoHostProfile(id = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID, name = "Paseo Host")
 
-    fun withActiveHostUpdated(transform: (PaseoHostProfile) -> PaseoHostProfile): PlatformSettings {
-        val targetId = activeHost().id
-        val updated = paseoHosts.map { if (it.id == targetId) transform(it) else it }
+    fun hostById(hostId: String): PaseoHostProfile? =
+        paseoHosts.firstOrNull { it.id == hostId }
+
+    fun withHostUpdated(hostId: String, transform: (PaseoHostProfile) -> PaseoHostProfile): PlatformSettings {
+        val updated = paseoHosts.map { if (it.id == hostId) transform(it) else it }
         return copy(paseoHosts = updated)
     }
+
+    fun withActiveHostUpdated(transform: (PaseoHostProfile) -> PaseoHostProfile): PlatformSettings =
+        withHostUpdated(activeHost().id, transform)
 
     fun nextHostAfter(currentId: String = activeHost().id): PaseoHostProfile {
         if (paseoHosts.isEmpty()) return activeHost()
@@ -293,14 +304,15 @@ class RinglySettingsStore(private val context: Context) {
         val localPassword = getOrCreateLocalDaemonPassword()
         var hosts = loadHostsInternal(localPassword)
         if (hosts.isEmpty()) {
-            // Migrate legacy single-host Paseo settings into Host #1 + add built-in phone daemon as Host #2.
+            // Migrate legacy single-host Paseo settings into Host #1 + add built-in phone daemon ("Local") as Host #2.
             val legacyUrl = securePrefs.getString(KEY_PASEO_URL, "").orEmpty()
             val remote = PaseoHostProfile(
                 id = DEFAULT_REMOTE_HOST_ID,
-                name = "Mac",
+                name = "Paseo Host",
                 pairingUrl = legacyUrl,
                 password = "",
                 isLocalDaemon = false,
+                userRenamed = false,
                 paseoModel = plainPrefs.getString(KEY_PASEO_MODEL, "auto").orEmpty().ifBlank { "auto" },
                 paseoAccountId = plainPrefs.getString(KEY_PASEO_ACCOUNT, "auto").orEmpty().ifBlank { "auto" },
                 paseoProjectPath = plainPrefs.getString(KEY_PASEO_PROJECT_PATH, "/").orEmpty().ifBlank { "/" },
@@ -312,22 +324,37 @@ class RinglySettingsStore(private val context: Context) {
             )
             val local = PaseoHostProfile(
                 id = LOCAL_HOST_ID,
-                name = defaultPhoneHostName(),
+                name = DEFAULT_LOCAL_HOST_NAME,
                 pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
                 password = localPassword,
                 isLocalDaemon = true,
+                userRenamed = false,
                 paseoTtsMode = TtsEngineMode.PHONE_NEURAL,
             )
             hosts = listOf(remote, local)
-        } else if (hosts.none { it.isLocalDaemon }) {
-            hosts = hosts + PaseoHostProfile(
-                id = LOCAL_HOST_ID,
-                name = defaultPhoneHostName(),
-                pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
-                password = localPassword,
-                isLocalDaemon = true,
-                paseoTtsMode = TtsEngineMode.PHONE_NEURAL,
-            )
+        } else {
+            // Migrate auto-generated v2.0.0 local device names ("This Phone" / device model) to "Local" unless user renamed.
+            val legacyDeviceName = defaultPhoneHostName()
+            hosts = hosts.map { h ->
+                if (h.isLocalDaemon && !h.userRenamed &&
+                    (h.name == "This Phone" || h.name.equals(legacyDeviceName, ignoreCase = true) || h.name == Build.MODEL)
+                ) {
+                    h.copy(name = DEFAULT_LOCAL_HOST_NAME)
+                } else {
+                    h
+                }
+            }
+            if (hosts.none { it.isLocalDaemon }) {
+                hosts = hosts + PaseoHostProfile(
+                    id = LOCAL_HOST_ID,
+                    name = DEFAULT_LOCAL_HOST_NAME,
+                    pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
+                    password = localPassword,
+                    isLocalDaemon = true,
+                    userRenamed = false,
+                    paseoTtsMode = TtsEngineMode.PHONE_NEURAL,
+                )
+            }
         }
 
         val savedActiveId = plainPrefs.getString(KEY_ACTIVE_HOST_ID, "").orEmpty()
@@ -487,6 +514,7 @@ class RinglySettingsStore(private val context: Context) {
 
         const val DEFAULT_REMOTE_HOST_ID = "primary_remote"
         const val LOCAL_HOST_ID = "local_phone"
+        const val DEFAULT_LOCAL_HOST_NAME = "Local"
 
         fun newHostId(): String = "host_${UUID.randomUUID().toString().replace("-", "").take(10)}"
 

@@ -83,6 +83,19 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+data class HostRuntimeState(
+    val relayState: String = "disconnected",
+    val relayDetail: String = "",
+    val serverHostname: String = "",
+    val serverId: String = "",
+    val defaultProvider: String = "",
+    val models: List<PaseoModelOption> = listOf(
+        PaseoModelOption("auto", "Auto (Paseo default)", "auto", RinglySettingsStore.DEFAULT_THINKING_OPTIONS),
+    ),
+    val accounts: List<PaseoAccountOption> = emptyList(),
+    val projects: List<PaseoProjectOption> = listOf(PaseoProjectOption("root", "/", "/")),
+)
+
 data class RinglyUiState(
     val ringConnected: Boolean = false,
     val ringName: String? = null,
@@ -99,6 +112,7 @@ data class RinglyUiState(
     val companionBound: Boolean = false,
     val earbudsConnected: Boolean = false,
     val earbudsHasMic: Boolean = false,
+    val hostStates: Map<String, HostRuntimeState> = emptyMap(),
     val relayState: String = "disconnected",
     val relayDetail: String = "",
     val paseoDefaultProvider: String = "",
@@ -124,7 +138,22 @@ data class RinglyUiState(
     val syncingSleep: Boolean = false,
     val healthRevision: Long = 0L,
     val lastSyncText: String = "",
-)
+) {
+    fun stateForHost(hostId: String): HostRuntimeState = hostStates[hostId] ?: HostRuntimeState()
+
+    fun withProjectedActiveHost(): RinglyUiState {
+        val activeId = settings.activeHost().id
+        val hs = stateForHost(activeId)
+        return copy(
+            relayState = hs.relayState,
+            relayDetail = hs.relayDetail,
+            paseoDefaultProvider = hs.defaultProvider,
+            paseoModels = hs.models,
+            paseoAccounts = hs.accounts,
+            paseoProjects = hs.projects,
+        )
+    }
+}
 
 /**
  * Persistent pocket/screen-off foreground service owning SR116 BLE GATT, prioritized 3-mic capture
@@ -578,9 +607,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             updateState { copy(localDaemonStatus = daemonStatus) }
             refreshNotification()
             if (daemonStatus.state == LocalDaemonState.RUNNING && prevState != LocalDaemonState.RUNNING) {
-                val active = currentState().settings.activeHost()
-                if (active.isLocalDaemon && !relay.isConnected()) {
-                    mainHandler.post { connectToActiveHost() }
+                val localHost = currentState().settings.paseoHosts.firstOrNull { it.isLocalDaemon }
+                if (localHost != null && !relay.isConnected(localHost.id)) {
+                    mainHandler.post { connectHost(localHost) }
                 }
             }
         }
@@ -666,7 +695,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         if (loaded.localDaemonEnabled) {
             localDaemon.start(loaded.localDaemonRelayEnabled)
         }
-        connectToActiveHost()
+        connectAllConfiguredHosts()
         ble.connectBestRing(savedAddr)
         reschedulePeriodicMonitors()
         mainHandler.postDelayed(hourlyAutoExportRunnable, 45_000L)
@@ -906,10 +935,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
-    fun updateSettings(next: PlatformSettings, reconnectRelay: Boolean = false, syncToPaseo: Boolean = true) {
+    fun updateSettings(
+        next: PlatformSettings,
+        reconnectRelay: Boolean = false,
+        syncToPaseo: Boolean = true,
+        reconnectHostIds: Set<String>? = null,
+    ) {
         val prev = currentState().settings
-        val prevActive = prev.activeHost()
-        val nextActive = next.activeHost()
         val unifiedInterval = when {
             next.vitalsIntervalMin != prev.vitalsIntervalMin -> next.vitalsIntervalMin
             next.hrIntervalMin != prev.hrIntervalMin -> next.hrIntervalMin
@@ -924,42 +956,61 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val stamped = if (syncToPaseo) normalized.copy(syncedUpdatedAt = System.currentTimeMillis()) else normalized
         store.save(stamped)
 
-        val hostChanged = nextActive.id != prevActive.id ||
-            nextActive.pairingUrl != prevActive.pairingUrl ||
-            nextActive.password != prevActive.password
+        val prevById = prev.paseoHosts.associateBy { it.id }
+        val nextIds = stamped.paseoHosts.map { it.id }.toSet()
+        val removedIds = prevById.keys - nextIds
+        val endpointChangedIds = HashSet<String>()
+        for (h in stamped.paseoHosts) {
+            val old = prevById[h.id]
+            if (old == null || old.pairingUrl != h.pairingUrl || old.password != h.password) {
+                endpointChangedIds.add(h.id)
+            }
+        }
+        if (reconnectRelay) {
+            endpointChangedIds.add(stamped.activeHost().id)
+        }
+        reconnectHostIds?.let { endpointChangedIds.addAll(it) }
+
+        for (rid in removedIds) {
+            relay.disconnect(rid)
+        }
 
         updateState {
+            val cleanedStates = hostStates.toMutableMap()
+            removedIds.forEach { cleanedStates.remove(it) }
             copy(
                 settings = stamped,
-                paseoModels = if (hostChanged) {
-                    listOf(PaseoModelOption("auto", "Auto (Paseo default)", "auto", RinglySettingsStore.DEFAULT_THINKING_OPTIONS))
-                } else {
-                    paseoModels
-                },
-                paseoAccounts = if (hostChanged) emptyList() else paseoAccounts,
-                paseoProjects = if (hostChanged) listOf(PaseoProjectOption("root", "/", "/")) else paseoProjects,
+                hostStates = cleanedStates,
                 lastGestureText = formatGestureSummary(stamped),
                 earbudsConnected = audio.isEarbudsOrHeadsetConnected(),
                 earbudsHasMic = audio.hasEarbudsWithMic(),
-            )
+            ).withProjectedActiveHost()
         }
 
         if (stamped.localDaemonEnabled != prev.localDaemonEnabled) {
+            val localHost = stamped.paseoHosts.firstOrNull { it.isLocalDaemon }
             if (stamped.localDaemonEnabled) {
                 localDaemon.start(stamped.localDaemonRelayEnabled)
+                if (localHost != null) endpointChangedIds.add(localHost.id)
             } else {
                 localDaemon.stop()
+                if (localHost != null) {
+                    relay.disconnect(localHost.id)
+                    updateHostRuntimeState(localHost.id) {
+                        copy(relayState = "disconnected", relayDetail = "Local Paseo daemon is stopped")
+                    }
+                }
             }
         } else if (stamped.localDaemonRelayEnabled != prev.localDaemonRelayEnabled) {
             localDaemon.setRelayEnabled(stamped.localDaemonRelayEnabled)
         }
 
-        if (syncToPaseo && relay.isConnected() && !hostChanged) {
-            pushSettingsToPaseo(stamped, force = false)
+        if (syncToPaseo) {
+            pushSettingsToAllConnectedHosts(stamped, excludeHostIds = endpointChangedIds, force = false)
         }
 
-        if (reconnectRelay || hostChanged) {
-            connectToActiveHost()
+        for (hid in endpointChangedIds) {
+            stamped.hostById(hid)?.let { connectHost(it) }
         }
 
         if (stamped.vitalsIntervalMin != prev.vitalsIntervalMin) {
@@ -976,18 +1027,19 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         refreshNotification()
     }
 
-    private fun pushSettingsToPaseo(cfg: PlatformSettings, force: Boolean) {
-        val active = cfg.activeHost()
+    private fun pushSettingsToPaseo(cfg: PlatformSettings, hostId: String, force: Boolean) {
+        val host = cfg.hostById(hostId) ?: return
+        if (!relay.isConnected(hostId)) return
         val patch = JSONObject().apply {
             put("paseoEnabled", true)
-            put("paseoModel", active.paseoModel)
-            put("paseoAccountId", active.paseoAccountId)
-            put("paseoProjectPath", active.paseoProjectPath)
-            put("paseoAutoArchiveMin", active.paseoAutoArchiveMin)
-            put("paseoAutoArchiveAction", active.paseoAutoArchiveAction)
-            put("paseoThinkingLevel", active.paseoThinkingLevel)
+            put("paseoModel", host.paseoModel)
+            put("paseoAccountId", host.paseoAccountId)
+            put("paseoProjectPath", host.paseoProjectPath)
+            put("paseoAutoArchiveMin", host.paseoAutoArchiveMin)
+            put("paseoAutoArchiveAction", host.paseoAutoArchiveAction)
+            put("paseoThinkingLevel", host.paseoThinkingLevel)
             put("paseoSpeakPolicy", cfg.outputPolicy.id)
-            put("paseoTtsMode", active.paseoTtsMode.id)
+            put("paseoTtsMode", host.paseoTtsMode.id)
             put("voiceLanguage", cfg.voiceLanguage)
             put("micInputOrder", JSONArray(cfg.micInputOrder.map { it.id }))
             put("outputPolicy", cfg.outputPolicy.id)
@@ -1007,42 +1059,97 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             put("autoHealthExportDaily", cfg.autoHealthExportDaily)
         }
         val ts = if (cfg.syncedUpdatedAt > 0L) cfg.syncedUpdatedAt else System.currentTimeMillis()
-        relay.pushSettings(patch.toString(), ts, force = force)
+        relay.pushSettings(hostId, patch.toString(), ts, force = force)
     }
 
-    private fun connectToActiveHost() {
+    private fun pushSettingsToAllConnectedHosts(
+        cfg: PlatformSettings,
+        excludeHostIds: Set<String> = emptySet(),
+        force: Boolean = false,
+    ) {
+        for (hid in relay.connectedHostIds()) {
+            if (hid in excludeHostIds) continue
+            pushSettingsToPaseo(cfg, hid, force = force)
+        }
+    }
+
+    private fun updateHostRuntimeState(hostId: String, transform: HostRuntimeState.() -> HostRuntimeState) {
+        updateState {
+            val nextMap = hostStates.toMutableMap()
+            val cur = nextMap[hostId] ?: HostRuntimeState()
+            nextMap[hostId] = cur.transform()
+            copy(hostStates = nextMap).withProjectedActiveHost()
+        }
+    }
+
+    private fun connectAllConfiguredHosts() {
+        val hosts = currentState().settings.paseoHosts
+        for (host in hosts) {
+            connectHost(host)
+        }
+    }
+
+    private fun connectHost(host: PaseoHostProfile) {
         val cfg = currentState().settings
-        val active = cfg.activeHost()
-        if (active.isLocalDaemon) {
+        if (host.isLocalDaemon) {
             if (!cfg.localDaemonEnabled) {
-                relay.disconnect()
-                updateState { copy(relayState = "disconnected", relayDetail = "Local Paseo daemon is stopped") }
+                relay.disconnect(host.id)
+                updateHostRuntimeState(host.id) {
+                    copy(relayState = "disconnected", relayDetail = "Local Paseo daemon is stopped")
+                }
                 return
             }
             if (!localDaemon.isRunning()) {
                 localDaemon.start(cfg.localDaemonRelayEnabled)
-                updateState { copy(relayState = "connecting", relayDetail = "Starting local Paseo daemon…") }
+                updateHostRuntimeState(host.id) {
+                    copy(relayState = "connecting", relayDetail = "Starting local Paseo daemon…")
+                }
                 return
             }
             val pw = store.getOrCreateLocalDaemonPassword()
-            relay.connect(LocalPaseoDaemonManager.LOOPBACK_WS_URL, password = pw)
+            relay.connect(
+                hostId = host.id,
+                pairingUrlOrEndpoint = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
+                clientId = "ringly-android-local",
+                password = pw,
+            )
         } else {
-            val url = active.pairingUrl.trim()
+            val url = host.pairingUrl.trim()
             if (url.isBlank()) {
-                relay.disconnect()
-                updateState { copy(relayState = "disconnected", relayDetail = "Paste pairing URL for ${active.name}") }
+                relay.disconnect(host.id)
+                updateHostRuntimeState(host.id) {
+                    copy(relayState = "disconnected", relayDetail = "Paste pairing URL")
+                }
             } else {
-                relay.connect(url, password = active.password)
+                relay.connect(
+                    hostId = host.id,
+                    pairingUrlOrEndpoint = url,
+                    clientId = "ringly-android-${host.id}",
+                    password = host.password.trim(),
+                )
             }
         }
     }
 
-    fun disconnectRelay() = relay.disconnect()
-    fun reconnectRelay() = connectToActiveHost()
-    fun refreshPaseoModels() = relay.refreshModels()
+    fun connectPaseoHost(hostId: String) {
+        val host = currentState().settings.hostById(hostId) ?: return
+        connectHost(host)
+    }
+
+    fun disconnectPaseoHost(hostId: String) {
+        relay.disconnect(hostId)
+    }
+
+    fun disconnectRelay() = disconnectPaseoHost(currentState().settings.activeHost().id)
+    fun reconnectRelay() = connectPaseoHost(currentState().settings.activeHost().id)
+    fun refreshPaseoModels(hostId: String = currentState().settings.activeHost().id) = relay.refreshModels(hostId)
 
     // --- Multi-Host Paseo Management & Embedded Phone Daemon Controls ---
 
+    /**
+     * Selects the active Paseo host for Hold-to-Talk WITHOUT disconnecting any other host.
+     * Multiple Paseo hosts stay connected simultaneously so switching is instant.
+     */
     fun selectPaseoHost(hostId: String, announce: Boolean = false) {
         val cur = currentState().settings
         val target = cur.paseoHosts.firstOrNull { it.id == hostId } ?: return
@@ -1050,7 +1157,16 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         if (target.isLocalDaemon && !next.localDaemonEnabled) {
             next = next.copy(localDaemonEnabled = true)
         }
-        updateSettings(next, reconnectRelay = true, syncToPaseo = false)
+        val needConnect = !relay.isConnected(target.id) &&
+            currentState().stateForHost(target.id).relayState != "connecting" &&
+            (target.isLocalDaemon || target.pairingUrl.isNotBlank())
+        updateSettings(
+            next = next,
+            reconnectRelay = false,
+            syncToPaseo = false,
+            reconnectHostIds = if (needConnect) setOf(target.id) else emptySet(),
+        )
+        scheduleHealthSync()
         if (announce) announceHostSwitch(target)
     }
 
@@ -1062,55 +1178,81 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     }
 
     fun addPaseoHost(name: String, pairingUrl: String, password: String, selectImmediately: Boolean = true) {
-        val cleanName = name.trim().ifBlank { "Paseo Host" }
+        val trimmedName = name.trim()
+        val hasCustomName = trimmedName.isNotEmpty()
         val newHost = PaseoHostProfile(
             id = RinglySettingsStore.newHostId(),
-            name = cleanName,
+            name = if (hasCustomName) trimmedName else "Paseo Host",
             pairingUrl = pairingUrl.trim(),
             password = password.trim(),
             isLocalDaemon = false,
+            userRenamed = hasCustomName,
         )
         val cur = currentState().settings
         val next = cur.copy(
             paseoHosts = cur.paseoHosts + newHost,
             activePaseoHostId = if (selectImmediately) newHost.id else cur.activePaseoHostId,
         )
-        updateSettings(next, reconnectRelay = selectImmediately, syncToPaseo = false)
+        updateSettings(
+            next = next,
+            reconnectRelay = false,
+            syncToPaseo = false,
+            reconnectHostIds = setOf(newHost.id),
+        )
     }
 
     fun updatePaseoHost(hostId: String, name: String, pairingUrl: String, password: String) {
         val cur = currentState().settings
-        val cleanName = name.trim().ifBlank { "Paseo Host" }
+        val trimmedName = name.trim()
+        var endpointChanged = false
         val updated = cur.paseoHosts.map { h ->
             if (h.id != hostId) {
                 h
             } else if (h.isLocalDaemon) {
-                h.copy(name = cleanName)
-            } else {
+                val resolvedName = trimmedName.ifBlank { RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME }
                 h.copy(
-                    name = cleanName,
-                    pairingUrl = pairingUrl.trim(),
-                    password = password.trim(),
+                    name = resolvedName,
+                    userRenamed = trimmedName.isNotBlank() && resolvedName != RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME,
+                )
+            } else {
+                val cleanUrl = pairingUrl.trim()
+                val cleanPw = password.trim()
+                if (cleanUrl != h.pairingUrl || cleanPw != h.password) endpointChanged = true
+                val resolvedName = trimmedName.ifBlank { h.discoveredHostname.ifBlank { "Paseo Host" } }
+                val renamed = trimmedName.isNotBlank() &&
+                    !trimmedName.equals(h.discoveredHostname, ignoreCase = true)
+                h.copy(
+                    name = resolvedName,
+                    userRenamed = renamed,
+                    pairingUrl = cleanUrl,
+                    password = cleanPw,
                 )
             }
         }
-        val isTargetActive = cur.activeHost().id == hostId
-        updateSettings(cur.copy(paseoHosts = updated), reconnectRelay = isTargetActive, syncToPaseo = false)
+        updateSettings(
+            next = cur.copy(paseoHosts = updated),
+            reconnectRelay = false,
+            syncToPaseo = false,
+            reconnectHostIds = if (endpointChanged) setOf(hostId) else emptySet(),
+        )
+        scheduleHealthSync()
     }
 
     fun deletePaseoHost(hostId: String): Boolean {
         val cur = currentState().settings
         val target = cur.paseoHosts.firstOrNull { it.id == hostId } ?: return false
         if (target.isLocalDaemon || cur.paseoHosts.size <= 1) return false
+        relay.disconnect(hostId)
         store.deleteHostSecrets(hostId)
         val remaining = cur.paseoHosts.filterNot { it.id == hostId }
         val nextActive = if (cur.activePaseoHostId == hostId) remaining.first().id else cur.activePaseoHostId
-        val switched = nextActive != cur.activePaseoHostId
         updateSettings(
-            cur.copy(paseoHosts = remaining, activePaseoHostId = nextActive),
-            reconnectRelay = switched,
+            next = cur.copy(paseoHosts = remaining, activePaseoHostId = nextActive),
+            reconnectRelay = false,
             syncToPaseo = false,
+            reconnectHostIds = emptySet(),
         )
+        scheduleHealthSync()
         return true
     }
 
@@ -2036,8 +2178,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
         if (pttSessionActive) return
         val activeHost = cfg.activeHost()
-        if (!relay.isConnected()) {
-            connectToActiveHost()
+        if (!relay.isConnected(activeHost.id)) {
+            connectHost(activeHost)
             audio.playToneError()
             updateState { copy(pttStatusText = "${activeHost.name} is offline — reconnecting…") }
             return
@@ -2205,6 +2347,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
         updateState { copy(pttActive = false, pttStatusText = "Asking ${activeHost.name}…") }
         relay.submitPtt(
+            hostId = activeHost.id,
             audioBase64 = b64,
             format = "pcm16",
             sampleRate = 16000,
@@ -2807,50 +2950,86 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         appendLog(direction, hex.take(64))
     }
 
-    // --- PaseoRelayBridge.Listener ---
+    // --- PaseoRelayBridge.Listener (Simultaneous Multi-Host) ---
 
-    override fun onRelayState(state: String, detail: String) {
-        updateState {
+    override fun onRelayState(
+        hostId: String,
+        state: String,
+        detail: String,
+        serverHostname: String,
+        serverId: String,
+    ) {
+        updateHostRuntimeState(hostId) {
             copy(
                 relayState = state,
                 relayDetail = detail,
+                serverHostname = serverHostname.ifBlank { this.serverHostname },
+                serverId = serverId.ifBlank { this.serverId },
             )
         }
-        refreshNotification()
         if (state == "connected") {
+            val cleanHost = serverHostname.trim()
+            if (cleanHost.isNotEmpty()) {
+                val cur = currentState().settings
+                val existing = cur.hostById(hostId)
+                if (existing != null) {
+                    val shouldAutoName = !existing.isLocalDaemon && !existing.userRenamed && existing.name != cleanHost
+                    val hostMetaChanged = shouldAutoName || existing.discoveredHostname != cleanHost
+                    if (hostMetaChanged) {
+                        val updated = cur.withHostUpdated(hostId) { h ->
+                            h.copy(
+                                name = if (shouldAutoName) cleanHost else h.name,
+                                discoveredHostname = cleanHost,
+                            )
+                        }
+                        store.save(updated)
+                        updateState {
+                            copy(
+                                settings = updated,
+                                lastGestureText = formatGestureSummary(updated),
+                            ).withProjectedActiveHost()
+                        }
+                        if (shouldAutoName) {
+                            appendLog("HOST", "Auto-named remote Paseo host $hostId -> $cleanHost")
+                        }
+                    }
+                }
+            }
             // Ringly is ALWAYS the authoritative source of truth at the moment of connecting.
-            pushSettingsToPaseo(currentState().settings, force = true)
-            scheduleHealthSync()
+            pushSettingsToPaseo(currentState().settings, hostId, force = true)
+            pushHealthToRingly(targetHostId = hostId)
         }
+        refreshNotification()
     }
 
     override fun onPaseoModels(
+        hostId: String,
         defaultProvider: String,
         models: List<PaseoModelOption>,
         accounts: List<PaseoAccountOption>,
         projects: List<PaseoProjectOption>,
     ) {
-        updateState {
+        updateHostRuntimeState(hostId) {
             copy(
-                paseoDefaultProvider = defaultProvider.ifBlank { paseoDefaultProvider },
-                paseoModels = if (models.isNotEmpty()) models else paseoModels,
-                paseoAccounts = if (accounts.isNotEmpty()) accounts else paseoAccounts,
-                paseoProjects = if (projects.isNotEmpty()) projects else paseoProjects,
+                defaultProvider = defaultProvider.ifBlank { this.defaultProvider },
+                models = if (models.isNotEmpty()) models else this.models,
+                accounts = if (accounts.isNotEmpty()) accounts else this.accounts,
+                projects = if (projects.isNotEmpty()) projects else this.projects,
             )
         }
         appendLog(
             "RELAY",
-            "Loaded ${models.size} Paseo models, ${accounts.size} accounts, ${projects.size} projects",
+            "[$hostId] Loaded ${models.size} Paseo models, ${accounts.size} accounts, ${projects.size} projects",
         )
     }
 
-    override fun onPttStarted(turnId: String, transcript: String, status: String, error: String) {
-        val activeHost = currentState().settings.activeHost()
+    override fun onPttStarted(hostId: String, turnId: String, transcript: String, status: String, error: String) {
+        val hostName = currentState().settings.hostById(hostId)?.name ?: currentState().settings.activeHost().name
         when (status) {
             "pending" -> {
                 lastCapturedPcmForSttFallback = null
-                updateState { copy(pttStatusText = "Heard: \"$transcript\" — asking ${activeHost.name}…") }
-                appendLog("STT", "\"$transcript\"")
+                updateState { copy(pttStatusText = "Heard: \"$transcript\" — asking $hostName…") }
+                appendLog("STT", "[$hostName] \"$transcript\"")
             }
             "empty_speech" -> {
                 lastCapturedPcmForSttFallback = null
@@ -2863,19 +3042,20 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     error.contains("stt", ignoreCase = true) ||
                     error.contains("transcrib", ignoreCase = true)
                 if (pcmFallback != null && sttUnavailable) {
-                    appendLog("STT", "${activeHost.name} has no server STT ($error) — falling back to on-device Neural STT")
+                    appendLog("STT", "$hostName has no server STT ($error) — falling back to on-device Neural STT")
                     transcribeLocallyAndSendToPaseo(pcmFallback, lastCapturedSourceForSttFallback)
                 } else {
                     lastCapturedPcmForSttFallback = null
                     audio.playToneError()
-                    updateState { copy(pttStatusText = "${activeHost.name} error: $error") }
-                    appendLog("ERR", "PTT start failed: $error")
+                    updateState { copy(pttStatusText = "$hostName error: $error") }
+                    appendLog("ERR", "[$hostName] PTT start failed: $error")
                 }
             }
         }
     }
 
     override fun onPttCompleted(
+        hostId: String,
         turnId: String,
         status: String,
         transcript: String,
@@ -2888,7 +3068,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         error: String?,
     ) {
         val cfg = currentState().settings
-        val activeHost = cfg.activeHost()
+        val targetHost = cfg.hostById(hostId) ?: cfg.activeHost()
         lastCapturedPcmForSttFallback = null
 
         updateState {
@@ -2900,16 +3080,16 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 },
             )
         }
-        appendLog("REPLY", if (status == "ok") "[$detectedLanguage] ${replyText.take(120)}" else "$status: $error")
+        appendLog("REPLY", "[${targetHost.name}] " + if (status == "ok") "[$detectedLanguage] ${replyText.take(120)}" else "$status: $error")
 
         if (status == "ok") {
             val lang = if (cfg.voiceLanguage == "it" || cfg.voiceLanguage == "en") cfg.voiceLanguage else detectedLanguage
             deliverSpokenReply(
-                platformLabel = activeHost.name,
+                platformLabel = targetHost.name,
                 replyText = spokenText.ifBlank { replyText },
                 language = lang,
                 policy = cfg.outputPolicy,
-                serverAudioBase64 = if (!activeHost.isLocalDaemon && activeHost.paseoTtsMode == TtsEngineMode.PASEO_SERVER) audioBase64 else "",
+                serverAudioBase64 = if (!targetHost.isLocalDaemon && targetHost.paseoTtsMode == TtsEngineMode.PASEO_SERVER) audioBase64 else "",
                 serverMimeType = mimeType,
             )
         } else {
@@ -2918,11 +3098,11 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         refreshNotification()
     }
 
-    override fun onHealthSynced(json: String) {
-        appendLog("SYNC", json.take(100))
+    override fun onHealthSynced(hostId: String, json: String) {
+        appendLog("SYNC", "[$hostId] ${json.take(100)}")
     }
 
-    override fun onRemoteSettingsSynced(settingsJson: String, source: String) {
+    override fun onRemoteSettingsSynced(hostId: String, settingsJson: String, source: String) {
         if (source == "android") return
         mainHandler.post {
             runCatching {
@@ -2938,7 +3118,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     o.optString("outputPolicy", o.optString("paseoSpeakPolicy", cur.outputPolicy.id)),
                 )
 
-                val next = cur.withActiveHostUpdated { h ->
+                val next = cur.withHostUpdated(hostId) { h ->
                     h.copy(
                         paseoModel = o.optString("paseoModel", h.paseoModel).ifBlank { h.paseoModel },
                         paseoAccountId = o.optString("paseoAccountId", h.paseoAccountId).ifBlank { "auto" },
@@ -2987,16 +3167,18 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     autoHealthExportDaily = o.optBoolean("autoHealthExportDaily", cur.autoHealthExportDaily),
                     syncedUpdatedAt = maxOf(remoteTs, cur.syncedUpdatedAt),
                 )
-                updateSettings(next, reconnectRelay = false, syncToPaseo = false)
-                appendLog("SYNC", "Applied live 2-way settings from Paseo ($source)")
+                updateSettings(next, reconnectRelay = false, syncToPaseo = false, reconnectHostIds = emptySet())
+                // Propagate shared ring/audio setting changes to all other connected Paseo hosts.
+                pushSettingsToAllConnectedHosts(next, excludeHostIds = setOf(hostId), force = false)
+                appendLog("SYNC", "[$hostId] Applied live 2-way settings from Paseo ($source)")
             }.onFailure { err ->
-                Log.w(TAG, "Failed applying remote settings: ${err.message}")
+                Log.w(TAG, "Failed applying remote settings ($hostId): ${err.message}")
             }
         }
     }
 
-    override fun onRingCommand(command: String) {
-        appendLog("CMD", "Remote Paseo command: $command")
+    override fun onRingCommand(hostId: String, command: String) {
+        appendLog("CMD", "[$hostId] Remote Paseo command: $command")
         mainHandler.post {
             when (command) {
                 "sync_health" -> syncAllHealthHistory()
@@ -3011,8 +3193,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
-    override fun onBridgeLog(level: String, message: String) {
-        appendLog("RELAY", message)
+    override fun onBridgeLog(hostId: String, level: String, message: String) {
+        appendLog("RELAY:$hostId", message)
     }
 
     // --- Internals ---
@@ -3023,9 +3205,14 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         mainHandler.postDelayed(syncDebounceRunnable, 350L)
     }
 
-    private fun pushHealthToRingly() {
+    private fun pushHealthToRingly(targetHostId: String? = null) {
         val st = currentState()
-        if (st.relayState != "connected") return
+        val targetIds = if (targetHostId != null) {
+            if (relay.isConnected(targetHostId)) listOf(targetHostId) else emptyList()
+        } else {
+            relay.connectedHostIds()
+        }
+        if (targetIds.isEmpty()) return
         val topMic = if (st.settings.micInputOrder.firstOrNull() == MicSourceId.RING) "ring_mic" else "phone_mic"
         val activeHost = st.settings.activeHost()
         val payload = health.buildRinglySyncJson(
@@ -3052,7 +3239,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             syncingSteps = st.syncingSteps,
             syncingSleep = st.syncingSleep,
         )
-        relay.syncHealth(payload)
+        for (hid in targetIds) {
+            relay.syncHealth(hid, payload)
+        }
     }
 
     private fun emitTaskerBroadcast(action: String, extras: Map<String, String>) {

@@ -13,6 +13,7 @@ import com.ringly.app.health.HealthRepository
 import com.ringly.app.health.VitalSummaryRecord
 import com.ringly.app.input.RingHidTapMonitor
 import com.ringly.app.input.ShizukuPermissionHelper
+import com.ringly.app.relay.PaseoRelayBridge
 import com.ringly.app.service.RingForegroundService
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -68,12 +69,15 @@ class Sr116ProtocolTest {
     fun defaultsMatchMultiHostPaseoOnlySpec() {
         val defaults = PlatformSettings()
         assertEquals(2, defaults.paseoHosts.size)
-        assertEquals("Mac", defaults.activeHost().name)
+        assertEquals("Paseo Host", defaults.activeHost().name)
         assertFalse(defaults.activeHost().isLocalDaemon)
+        assertFalse(defaults.activeHost().userRenamed)
         assertTrue(defaults.paseoHosts[1].isLocalDaemon)
+        assertEquals("Local", defaults.paseoHosts[1].name)
         assertEquals(LocalPaseoDaemonManager.LOOPBACK_WS_URL, defaults.paseoHosts[1].pairingUrl)
         assertTrue(defaults.localDaemonEnabled)
         assertFalse(defaults.localDaemonRelayEnabled)
+        assertEquals("http://127.0.0.1:6767/__ringly_bridge__/paseo-bridge.html", PaseoRelayBridge.BRIDGE_VIRTUAL_URL)
 
         assertEquals(
             listOf(MicSourceId.RING, MicSourceId.EARBUDS, MicSourceId.PHONE),
@@ -103,32 +107,44 @@ class Sr116ProtocolTest {
 
     @Test
     fun cyclesUnlimitedPaseoHostsAndSerializesMetaWithoutSecrets() {
-        val h1 = PaseoHostProfile(id = "mac", name = "Mac", pairingUrl = "https://relay.example/1", password = "s1")
-        val h2 = PaseoHostProfile(id = RinglySettingsStore.LOCAL_HOST_ID, name = "POCO F7", isLocalDaemon = true)
-        val h3 = PaseoHostProfile(id = "vps", name = "Work VPS", pairingUrl = "ws://10.0.0.5:6767/ws", password = "s3")
+        val h1 = PaseoHostProfile(
+            id = "mac",
+            name = "MacBook Pro",
+            pairingUrl = "https://relay.example/1",
+            password = "s1",
+            userRenamed = false,
+            discoveredHostname = "MacBook Pro",
+        )
+        val h2 = PaseoHostProfile(id = RinglySettingsStore.LOCAL_HOST_ID, name = "Local", isLocalDaemon = true)
+        val h3 = PaseoHostProfile(id = "vps", name = "Work VPS", pairingUrl = "ws://10.0.0.5:6767/ws", password = "s3", userRenamed = true)
         val cfg = PlatformSettings(paseoHosts = listOf(h1, h2, h3), activePaseoHostId = "mac")
 
-        assertEquals("POCO F7", cfg.nextHostAfter("mac").name)
+        assertEquals("Local", cfg.nextHostAfter("mac").name)
         assertEquals("Work VPS", cfg.nextHostAfter(RinglySettingsStore.LOCAL_HOST_ID).name)
-        assertEquals("Mac", cfg.nextHostAfter("vps").name)
+        assertEquals("MacBook Pro", cfg.nextHostAfter("vps").name)
 
-        // Updating active host modifies only the selected host
+        // Updating active host or non-active host modifies only that host
         val updated = cfg.withActiveHostUpdated { it.copy(paseoModel = "gemini/auto") }
+            .withHostUpdated("vps") { it.copy(paseoModel = "claude/sonnet") }
         assertEquals("gemini/auto", updated.activeHost().paseoModel)
         assertEquals("auto", updated.paseoHosts[1].paseoModel)
+        assertEquals("claude/sonnet", updated.hostById("vps")?.paseoModel)
 
         // Meta JSON omits pairingUrl and password; local daemon always resolves loopback URL
         val meta1 = h1.toMetaJson()
         assertFalse(meta1.has("pairingUrl"))
         assertFalse(meta1.has("password"))
         val round1 = PaseoHostProfile.fromMetaJson(meta1, "https://relay.example/1", "s1")!!
-        assertEquals("Mac", round1.name)
+        assertEquals("MacBook Pro", round1.name)
+        assertEquals("MacBook Pro", round1.discoveredHostname)
+        assertFalse(round1.userRenamed)
         assertEquals("https://relay.example/1", round1.pairingUrl)
         assertEquals("s1", round1.password)
 
         val metaLocal = h2.toMetaJson()
         val roundLocal = PaseoHostProfile.fromMetaJson(metaLocal, "ws://wrong", "localpw")!!
         assertTrue(roundLocal.isLocalDaemon)
+        assertEquals("Local", roundLocal.name)
         assertEquals(LocalPaseoDaemonManager.LOOPBACK_WS_URL, roundLocal.pairingUrl)
         assertEquals("localpw", roundLocal.password)
     }

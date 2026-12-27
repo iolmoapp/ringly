@@ -416,12 +416,21 @@ for deb in sorted(glob.glob(os.path.join(deb_dir, "*.deb"))):
     );
   }
 
-  // Copy node_modules and prune desktop-only / non-runtime bloat while KEEPING builtin-plugins/*.ts!
+  // Copy node_modules and prune desktop-only / non-runtime bloat while KEEPING builtin-plugins/*.ts and typescript runtime!
   const dstNm = path.join(stageDir, "node_modules");
   run("cp", ["-a", path.join(nmCache, "node_modules"), dstNm]);
-  for (const drop of ["node-pty", "sherpa-onnx-node", "typescript"]) {
+  for (const drop of ["node-pty", "sherpa-onnx-node"]) {
     fs.rmSync(path.join(dstNm, drop), { recursive: true, force: true });
   }
+  // Prune large unused TypeScript server/locale files while keeping typescript/lib/typescript.js (required by Paseo's plugin compiler).
+  const tsLibDir = path.join(dstNm, "typescript/lib");
+  if (fs.existsSync(tsLibDir)) {
+    for (const entry of fs.readdirSync(tsLibDir)) {
+      if (entry === "typescript.js") continue;
+      fs.rmSync(path.join(tsLibDir, entry), { recursive: true, force: true });
+    }
+  }
+  fs.rmSync(path.join(dstNm, "typescript/bin"), { recursive: true, force: true });
   // Remove .d.ts, .map, .md, and standalone .ts OUTSIDE builtin-plugins/
   run("python3", [
     "-c",

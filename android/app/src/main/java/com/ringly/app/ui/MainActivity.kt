@@ -932,7 +932,7 @@ class MainActivity : AppCompatActivity() {
                 VoicePlatformId.PHONE_ASSISTANT -> {
                     card.addView(
                         TextView(this).apply {
-                            text = "Records from your ring/earbuds/phone mic while holding, stops on release, transcribes with Phone Neural STT (IT / EN), opens Gemini via Shizuku KEYCODE_ASSIST (219), and submits directly into the focused textbar."
+                            text = "Fires Shizuku KEYCODE_ASSIST (219) immediately on hold, composes live text into Gemini's focused textbar as you speak (following Ringly Mic Priority: Ring → Earbuds → Phone), and presses Enter on release."
                             textSize = 12f
                             setTextColor(COLOR_MUTED)
                             setPadding(0, dp(8), 0, dp(10))
@@ -962,7 +962,7 @@ class MainActivity : AppCompatActivity() {
                 VoicePlatformId.ASSISTANT_AUDIO -> {
                     card.addView(
                         TextView(this).apply {
-                            text = "Opens Gemini's live voice-listening overlay via Activity.showAssist() (v1.2.18 method). Android routes live mic audio from earbuds or phone mic and submits when you pause speaking (for Smart Ring mic + release-to-send, use Assistant above)."
+                            text = "Opens Gemini's live voice overlay via Activity.showAssist() (v1.2.18), follows Ringly's Earbuds/Phone mic priority fallback (Android blocks BLE ring mic injection into Gemini), and taps the on-screen mic button via Shizuku when you release to terminate & send."
                             textSize = 12f
                             setTextColor(COLOR_MUTED)
                             setPadding(0, dp(8), 0, dp(10))

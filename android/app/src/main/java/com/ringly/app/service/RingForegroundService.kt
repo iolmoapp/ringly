@@ -33,6 +33,7 @@ import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.ringly.app.ai.GeminiClient
 import com.ringly.app.audio.AudioController
@@ -156,9 +157,18 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     private var pttSessionActive = false
     private var pttForcePlatform: VoicePlatformId? = null
+    private var pttTargetPlatform: VoicePlatformId? = null
     private var pttActiveMicSource: MicSourceId = MicSourceId.PHONE
     private var pttRingMicFailedToFallback = false
     private var pttStartedAtMs = 0L
+    private var liveSttSession: PhoneSpeechTranscriber.LiveStreamSession? = null
+    private var liveAssistSession: ShizukuPermissionHelper.LiveAssistSession? = null
+    private var liveAssistantReleaseReached = false
+    private var liveAssistantFinalReady = false
+    private var liveAssistantFinalText: String? = null
+    private var liveAssistantFinalErr: String? = null
+    private var assistantAudioSessionActive = false
+    private var assistantAudioStartedAtMs = 0L
     private var ringMicStage = 0
     private var ringAudioRejectedForConn = false
     private var loggedFirstRingOpus = false
@@ -1973,6 +1983,68 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         updateState { copy(pttStatusText = "Listening (${nextMic.label})…") }
     }
 
+    /** Computes screen coordinates of Gemini's circular blue mic button (ratio measured from live overlay). */
+    private fun computeGeminiAudioMicButtonCoords(): Pair<Int, Int> {
+        val (w, h) = runCatching {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = wm.maximumWindowMetrics.bounds
+                b.width() to b.height()
+            } else {
+                val dm = resources.displayMetrics
+                dm.widthPixels to dm.heightPixels
+            }
+        }.getOrElse {
+            val dm = resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
+        }
+        val x = (w * GEMINI_MIC_BTN_X_RATIO).roundToInt()
+        val y = (h * GEMINI_MIC_BTN_Y_RATIO).roundToInt()
+        return x to y
+    }
+
+    private fun stopAssistantAudioOnRelease() {
+        val elapsed = System.currentTimeMillis() - assistantAudioStartedAtMs
+        val delayMs = if (elapsed < 450L) (500L - elapsed).coerceAtLeast(50L) else 0L
+        val tapBlock = {
+            val (micX, micY) = computeGeminiAudioMicButtonCoords()
+            appendLog("ASST", "Assistant Audio release -> tapping mic stop button at ($micX,$micY)")
+            ShizukuPermissionHelper.tapScreenViaShizuku(micX, micY) { ok, msg ->
+                appendLog("ASST", msg)
+                if (ok) updateState { copy(pttStatusText = "Sent Assistant Audio") }
+            }
+        }
+        if (delayMs > 0L) mainHandler.postDelayed(tapBlock, delayMs) else tapBlock()
+    }
+
+    private fun maybeCommitLiveAssistant() {
+        if (!liveAssistantReleaseReached || !liveAssistantFinalReady) return
+        val assist = liveAssistSession ?: return
+        val finalText = liveAssistantFinalText
+        val finalErr = liveAssistantFinalErr
+        liveAssistSession = null
+        liveSttSession = null
+        liveAssistantReleaseReached = false
+        liveAssistantFinalReady = false
+        liveAssistantFinalText = null
+        liveAssistantFinalErr = null
+
+        if (!finalText.isNullOrBlank() || assist.hasTypedAnything()) {
+            updateState { copy(pttStatusText = "Submitting to Assistant…") }
+            assist.commitAndClose(finalText) { ok, msg ->
+                if (!ok) audio.playToneError()
+                appendLog("ASST", msg)
+                updateState { copy(pttStatusText = msg, shizukuReady = ShizukuPermissionHelper.isShizukuReady()) }
+            }
+        } else {
+            assist.cancel()
+            audio.playToneError()
+            val msg = "Assistant STT: ${finalErr ?: "no speech detected"}"
+            appendLog("ASST", msg)
+            updateState { copy(pttStatusText = msg) }
+        }
+    }
+
     // --- Push-To-Talk Voice Engine ---
 
     fun startPushToTalk(fromRing: Boolean, forcePlatform: VoicePlatformId? = null) {
@@ -2003,7 +2075,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             }
         }
 
-        if (pttSessionActive) return
+        if (pttSessionActive || assistantAudioSessionActive) return
         val target = resolveActivePlatform(cfg, forcePlatform)
         if (target == null) {
             audio.playToneError()
@@ -2011,17 +2083,72 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             return
         }
 
-        // Assistant Audio (v1.2.18 showAssist live voice overlay) launches immediately on hold start.
-        // Assistant (Option 11), Paseo Relay, and Gemini API all record via Ringly Mic Priority and submit on release!
+        // Assistant Audio (v1.2.18 showAssist live voice overlay): follows Ringly mic priority fallback
+        // (Earbuds -> Phone since Android blocks BLE ring mic injection into GsaVoiceInteractionService),
+        // opens Gemini listening immediately, and taps Gemini's on-screen mic button via Shizuku on release.
         if (target == VoicePlatformId.ASSISTANT_AUDIO) {
+            val sysMic = pickMicSource(cfg, allowRingMic = false)
+            audio.prepareSystemMicPreference(preferEarbuds = (sysMic == MicSourceId.EARBUDS))
             audio.playToneTap()
-            updateState { copy(pttActive = false, pttStatusText = "Launched Assistant Audio") }
+            assistantAudioSessionActive = true
+            assistantAudioStartedAtMs = System.currentTimeMillis()
+            updateState { copy(pttActive = true, pttStatusText = "Assistant Audio (${sysMic.label})…") }
+            appendLog("ASST", "Assistant Audio start (micFallback=${sysMic.id}, fromRing=$fromRing)")
             launchAssistantAudioOverlay()
             return
         }
 
+        // Assistant (Option 11 live): fires KEYCODE_ASSIST (219) IMMEDIATELY on hold start, then streams
+        // Ring/Earbuds/Phone PCM16 through Phone Neural STT directly into Gemini's focused textbar in real time!
+        if (target == VoicePlatformId.PHONE_ASSISTANT) {
+            if (!ShizukuPermissionHelper.isShizukuReady()) {
+                audio.playToneError()
+                val msg = "Assistant requires Shizuku running & authorized"
+                appendLog("ASST", msg)
+                updateState { copy(pttActive = false, pttStatusText = msg, shizukuReady = false) }
+                return
+            }
+            liveSttSession?.cancel()
+            liveAssistSession?.cancel()
+            liveAssistantReleaseReached = false
+            liveAssistantFinalReady = false
+            liveAssistantFinalText = null
+            liveAssistantFinalErr = null
+
+            val assistSess = ShizukuPermissionHelper.startLiveAssistSession { err ->
+                appendLog("ASST", "Live Assistant open error: $err")
+                updateState { copy(pttStatusText = err) }
+            }
+            if (assistSess == null) {
+                audio.playToneError()
+                updateState { copy(pttActive = false, pttStatusText = "Assistant Shizuku unavailable") }
+                return
+            }
+            liveAssistSession = assistSess
+            val sttSess = PhoneSpeechTranscriber.startLiveStream(
+                context = this,
+                voiceLanguage = cfg.voiceLanguage,
+                onPartial = { partial ->
+                    assistSess.updateLiveText(partial)
+                    updateState { copy(pttStatusText = "Assistant: \"$partial\"") }
+                },
+                onFinal = { finalText, err ->
+                    appendLog("ASST", "Live STT final: text=${finalText ?: "null"} err=${err ?: "none"}")
+                    liveAssistantFinalText = finalText
+                    liveAssistantFinalErr = err
+                    liveAssistantFinalReady = true
+                    maybeCommitLiveAssistant()
+                },
+            )
+            liveSttSession = sttSess
+            audio.setLivePcmListener { chunk, len -> sttSess.feedPcm(chunk, len) }
+        } else {
+            audio.setLivePcmListener(null)
+        }
+
         pttSessionActive = true
         pttForcePlatform = forcePlatform
+        pttTargetPlatform = target
         pttRingMicFailedToFallback = false
         loggedFirstRingOpus = false
         ringMicStage = 0
@@ -2041,7 +2168,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     ble.sendImmediate(Sr116Protocol.cmdControlAudioMode(Sr116Protocol.AUDIO_ONLINE_RECORDING))
                 }
             }, 60L)
-            updateState { copy(pttActive = true, pttStatusText = "Listening (Smart Ring Mic)…") }
+            updateState { copy(pttActive = true, pttStatusText = "Listening (Smart Ring Mic -> ${target.label})…") }
             appendLog("PTT", "Start (ring -> ${target.label}, fromRing=$fromRing)")
             mainHandler.removeCallbacks(ringMicFallbackRunnable)
             mainHandler.postDelayed(ringMicFallbackRunnable, 750L)
@@ -2065,7 +2192,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val cfg = currentState().settings
         if (fromRing) {
             val endAct = cfg.holdEndAction
-            appendLog("HOLD", "Hold End -> ${endAct.label} (pttActive=$pttSessionActive)")
+            appendLog("HOLD", "Hold End -> ${endAct.label} (pttActive=$pttSessionActive, assistAudio=$assistantAudioSessionActive)")
             if (cfg.taskerBroadcastsEnabled || endAct == GestureAction.TASKER_ONLY) {
                 val extras = mapOf(
                     "gesture" to "hold_end",
@@ -2083,15 +2210,24 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             if (endAct != GestureAction.TASKER_ONLY && endAct != GestureAction.NONE) {
                 executeTapAction(endAct, 0)
             }
-            if (!pttSessionActive) {
-                if (!cfg.holdVoiceEnabled) {
-                    updateState { copy(lastGestureText = "Last: Hold End -> ${endAct.label}") }
-                }
-                return
-            }
         }
-        if (!pttSessionActive) return
+
+        if (assistantAudioSessionActive) {
+            assistantAudioSessionActive = false
+            updateState { copy(pttActive = false, pttStatusText = "Stopping Assistant Audio…") }
+            stopAssistantAudioOnRelease()
+            return
+        }
+
+        if (!pttSessionActive) {
+            if (fromRing && !cfg.holdVoiceEnabled) {
+                updateState { copy(lastGestureText = "Last: Hold End -> ${cfg.holdEndAction.label}") }
+            }
+            return
+        }
         pttSessionActive = false
+        val activeTarget = pttTargetPlatform
+        pttTargetPlatform = null
         ringMicStage = 0
         mainHandler.removeCallbacks(ringMicFallbackRunnable)
         audio.playToneStop()
@@ -2102,6 +2238,35 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
 
         val holdDurationMs = System.currentTimeMillis() - pttStartedAtMs
+
+        if (activeTarget == VoicePlatformId.PHONE_ASSISTANT) {
+            val finishLive = {
+                audio.setLivePcmListener(null)
+                liveAssistantReleaseReached = true
+                liveSttSession?.finishAudio()
+                maybeCommitLiveAssistant()
+            }
+            if (pttActiveMicSource == MicSourceId.RING && !pttRingMicFailedToFallback) {
+                ble.sendImmediate(Sr116Protocol.cmdControlAudioMode(Sr116Protocol.AUDIO_STOP))
+                updateState { copy(pttActive = false, pttStatusText = "Sending to Assistant…") }
+                mainHandler.postDelayed({
+                    audio.finishRingMicCapture()
+                    finishLive()
+                }, 180L)
+            } else {
+                if (ble.isConnected() && !ringAudioRejectedForConn && pttRingMicFailedToFallback) {
+                    ble.sendImmediate(Sr116Protocol.cmdControlAudioMode(Sr116Protocol.AUDIO_STOP))
+                    audio.finishRingMicCapture()
+                }
+                audio.finishPhoneMicCapture()
+                updateState { copy(pttActive = false, pttStatusText = "Sending to Assistant…") }
+                finishLive()
+            }
+            refreshNotification()
+            return
+        }
+
+        audio.setLivePcmListener(null)
         if (pttActiveMicSource == MicSourceId.RING && !pttRingMicFailedToFallback) {
             ble.sendImmediate(Sr116Protocol.cmdControlAudioMode(Sr116Protocol.AUDIO_STOP))
             mainHandler.postDelayed({
@@ -3420,6 +3585,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             val ox = spo2Percent?.let { "SpO2 $it%" } ?: "SpO2 --%"
             return "$hr · $st · $ox"
         }
+
+        // Exact normalized center of Gemini overlay's circular blue mic button (measured 735.8/924, 1840.1/2000).
+        private const val GEMINI_MIC_BTN_X_RATIO = 0.7964f
+        private const val GEMINI_MIC_BTN_Y_RATIO = 0.9201f
 
         // Tasker Event Intents
         const val ACTION_TASKER_GESTURE = "com.ringly.GESTURE"

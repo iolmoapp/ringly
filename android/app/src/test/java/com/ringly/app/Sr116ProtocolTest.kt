@@ -87,6 +87,20 @@ class Sr116ProtocolTest {
             "perche'%scosi'%se'%spiu'%sveloce",
             com.ringly.app.input.ShizukuGrantUserService.encodeForInputText("perché così è più veloce"),
         )
+        assertEquals(
+            "%sstai",
+            com.ringly.app.input.ShizukuGrantUserService.encodeForInputText(" stai", preserveLeadingSpace = true),
+        )
+        assertEquals(
+            0 to " stai",
+            com.ringly.app.input.ShizukuGrantUserService.computeLiveDiff("ciao come", "ciao come stai"),
+        )
+        assertEquals(
+            2 to "me stai",
+            com.ringly.app.input.ShizukuGrantUserService.computeLiveDiff("ciao co", "ciao come stai").let {
+                com.ringly.app.input.ShizukuGrantUserService.computeLiveDiff("ciao cosa", "ciao come stai")
+            },
+        )
         assertEquals("it-IT", com.ringly.app.audio.PhoneSpeechTranscriber.resolveLanguageTag("it"))
         assertEquals("en-US", com.ringly.app.audio.PhoneSpeechTranscriber.resolveLanguageTag("en"))
         assertEquals(

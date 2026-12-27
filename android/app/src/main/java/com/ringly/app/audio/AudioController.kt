@@ -48,6 +48,19 @@ class AudioController(private val context: Context) {
     @Volatile private var ttsReady = false
     private var pendingSpeech: Pair<String, String>? = null
     private var onTtsComplete: (() -> Unit)? = null
+    @Volatile private var livePcmListener: ((ByteArray, Int) -> Unit)? = null
+
+    fun setLivePcmListener(listener: ((ByteArray, Int) -> Unit)?) {
+        livePcmListener = listener
+    }
+
+    /** Stops active playback and clears any stale Ringly BT SCO lock before handing off to Android's Assistant Audio. */
+    fun prepareSystemMicPreference(preferEarbuds: Boolean) {
+        stopPlayback()
+        if (!preferEarbuds) {
+            clearBluetoothScoMic()
+        }
+    }
 
     init {
         initTextToSpeech()
@@ -187,6 +200,7 @@ class AudioController(private val context: Context) {
         val pcm = runCatching { opusDecoder.decodeFrames(frames) }.getOrNull()
         if (pcm != null && pcm.isNotEmpty()) {
             ringPcmBuffer.write(pcm)
+            livePcmListener?.invoke(pcm, pcm.size)
         }
     }
 
@@ -198,6 +212,7 @@ class AudioController(private val context: Context) {
         val tail = runCatching { opusDecoder.flush() }.getOrNull()
         if (tail != null && tail.isNotEmpty()) {
             ringPcmBuffer.write(tail)
+            livePcmListener?.invoke(tail, tail.size)
         }
         opusDecoder.release()
         val data = ringPcmBuffer.toByteArray()
@@ -262,6 +277,7 @@ class AudioController(private val context: Context) {
                         synchronized(phonePcmBuffer) {
                             phonePcmBuffer.write(chunk, 0, read)
                         }
+                        livePcmListener?.invoke(chunk.copyOf(read), read)
                     }
                 }
             } catch (t: Throwable) {

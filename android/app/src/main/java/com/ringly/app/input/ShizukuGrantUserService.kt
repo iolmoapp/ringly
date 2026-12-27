@@ -7,8 +7,11 @@ import java.io.InputStreamReader
 import kotlin.system.exitProcess
 
 /**
- * Ephemeral Shizuku UserService running in shell (uid 2000) context strictly to grant
- * android.permission.READ_LOGS to com.ringly.app once (persists across reboots & in-place updates).
+ * Ephemeral Shizuku UserService running in shell (uid 2000) context strictly scoped to:
+ * - Granting android.permission.READ_LOGS to com.ringly.app
+ * - Dispatching allowlisted Assistant keyevents (219 ASSIST, 66 ENTER, 67 DEL)
+ * - Streaming sanitized ASCII text into Gemini's focused textbar
+ * - Tapping Gemini's on-screen audio mic stop button on release
  */
 @Keep
 class ShizukuGrantUserService : IShizukuGrantService.Stub {
@@ -37,40 +40,26 @@ class ShizukuGrantUserService : IShizukuGrantService.Stub {
             ).redirectErrorStream(true).start()
             val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText().trim() }
             val code = proc.waitFor()
-            if (code == 0) {
-                "OK"
-            } else {
-                "ERR($code): ${out.ifBlank { "pm grant failed" }}"
-            }
+            if (code == 0) "OK" else "ERR($code): ${out.ifBlank { "pm grant failed" }}"
         } catch (err: Throwable) {
             "ERR: ${err.message ?: err.javaClass.simpleName}"
         }
     }
 
     override fun sendAssistKeyEvent(keyCode: Int): String {
-        if (keyCode != KEYCODE_ASSIST) {
+        if (keyCode != KEYCODE_ASSIST && keyCode != KEYCODE_ENTER) {
             return "ERR: disallowed keycode $keyCode"
         }
         return try {
-            val proc = ProcessBuilder(
-                "input",
-                "keyevent",
-                KEYCODE_ASSIST.toString(),
-            ).redirectErrorStream(true).start()
-            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText().trim() }
-            val code = proc.waitFor()
-            if (code == 0) {
-                "OK"
-            } else {
-                "ERR($code): ${out.ifBlank { "input keyevent failed" }}"
-            }
+            val code = runInput("keyevent", keyCode.toString())
+            if (code == 0) "OK" else "ERR($code): input keyevent failed"
         } catch (err: Throwable) {
             "ERR: ${err.message ?: err.javaClass.simpleName}"
         }
     }
 
     override fun submitAssistText(text: String?): String {
-        val encoded = encodeForInputText(text.orEmpty())
+        val encoded = encodeForInputText(text.orEmpty(), preserveLeadingSpace = false)
         if (encoded.isEmpty()) return "ERR: empty text"
         return try {
             val openCode = runInput("keyevent", KEYCODE_ASSIST.toString())
@@ -88,6 +77,39 @@ class ShizukuGrantUserService : IShizukuGrantService.Stub {
         }
     }
 
+    override fun sendInputText(text: String?): String {
+        val encoded = encodeForInputText(text.orEmpty(), preserveLeadingSpace = true)
+        if (encoded.isEmpty()) return "OK"
+        return try {
+            val code = runInput("text", encoded)
+            if (code == 0) "OK" else "ERR($code): input text failed"
+        } catch (err: Throwable) {
+            "ERR: ${err.message ?: err.javaClass.simpleName}"
+        }
+    }
+
+    override fun sendDeleteKeys(count: Int): String {
+        val clamped = count.coerceIn(0, 64)
+        if (clamped == 0) return "OK"
+        return try {
+            val args = Array(clamped + 1) { idx -> if (idx == 0) "keyevent" else KEYCODE_DEL.toString() }
+            val code = runInput(*args)
+            if (code == 0) "OK" else "ERR($code): delete keys failed"
+        } catch (err: Throwable) {
+            "ERR: ${err.message ?: err.javaClass.simpleName}"
+        }
+    }
+
+    override fun tapScreen(x: Int, y: Int): String {
+        if (x !in 0..8000 || y !in 0..8000) return "ERR: out-of-range coordinates ($x,$y)"
+        return try {
+            val code = runInput("tap", x.toString(), y.toString())
+            if (code == 0) "OK" else "ERR($code): input tap failed"
+        } catch (err: Throwable) {
+            "ERR: ${err.message ?: err.javaClass.simpleName}"
+        }
+    }
+
     private fun runInput(vararg args: String): Int {
         val cmd = ArrayList<String>(args.size + 1).apply {
             add("input")
@@ -99,27 +121,29 @@ class ShizukuGrantUserService : IShizukuGrantService.Stub {
     }
 
     companion object {
-        // Hard-scoped to Ringly READ_LOGS + KEYCODE_ASSIST (219) text submission so this UserService has zero arbitrary shell surface.
+        // Hard-scoped to Ringly READ_LOGS + Assistant input primitives; zero arbitrary shell execution.
         private const val TARGET_PACKAGE = "com.ringly.app"
         private const val TARGET_PERMISSION = "android.permission.READ_LOGS"
         private const val KEYCODE_ASSIST = 219
         private const val KEYCODE_ENTER = 66
+        private const val KEYCODE_DEL = 67
         private const val ASSIST_FOCUS_WAIT_MS = 650L
         private const val SUBMIT_WAIT_MS = 220L
 
         /**
-         * Encodes UTF-8 Italian/English text for Android `input text` (ASCII key-event safe,
-         * preserving Italian accents as standard apostrophe forms like e', perche', piu',
-         * replacing spaces with %s, and stripping non-ASCII/control characters).
+         * Normalizes UTF-8 Italian/English text to plain printable ASCII with single spaces
+         * (preserving Italian accents as standard apostrophe forms like e', perche', piu')
+         * so live diffing knows the exact character count inside Gemini's EditText.
          */
-        fun encodeForInputText(raw: String): String {
-            val sb = StringBuilder(raw.length + 16)
-            var prevSpace = true
-            for (ch in raw.trim()) {
+        fun normalizeForLiveTyping(raw: String, preserveLeadingSpace: Boolean = false): String {
+            val input = if (preserveLeadingSpace) raw else raw.trim()
+            val sb = StringBuilder(input.length + 12)
+            var prevSpace = !preserveLeadingSpace
+            for (ch in input) {
                 when (ch) {
                     ' ', '\t', '\n', '\r' -> {
                         if (!prevSpace) {
-                            sb.append("%s")
+                            sb.append(' ')
                             prevSpace = true
                         }
                     }
@@ -146,8 +170,25 @@ class ShizukuGrantUserService : IShizukuGrantService.Stub {
                 }
             }
             var res = sb.toString()
-            while (res.endsWith("%s")) res = res.dropLast(2)
+            if (!preserveLeadingSpace) res = res.trimEnd()
             return res
+        }
+
+        /** Encodes normalized text for Android `input text`, mapping spaces to `%s`. */
+        fun encodeForInputText(raw: String, preserveLeadingSpace: Boolean = false): String {
+            val norm = normalizeForLiveTyping(raw, preserveLeadingSpace = preserveLeadingSpace)
+            if (norm.isEmpty()) return ""
+            return norm.replace(" ", "%s")
+        }
+
+        /** Computes minimal (deleteCount, appendText) to transform [previous] into [next] in an EditText. */
+        fun computeLiveDiff(previous: String, next: String): Pair<Int, String> {
+            val maxLen = minOf(previous.length, next.length)
+            var common = 0
+            while (common < maxLen && previous[common] == next[common]) common++
+            val deleteCount = previous.length - common
+            val appendText = next.substring(common)
+            return deleteCount to appendText
         }
     }
 }

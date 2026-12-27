@@ -7,4 +7,7 @@ interface IShizukuGrantService {
     String grantReadLogs() = 2;
     String sendAssistKeyEvent(int keyCode) = 3;
     String submitAssistText(String text) = 4;
+    String sendInputText(String text) = 5;
+    String sendDeleteKeys(int count) = 6;
+    String tapScreen(int x, int y) = 7;
 }

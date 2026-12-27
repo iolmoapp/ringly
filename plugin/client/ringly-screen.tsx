@@ -1991,9 +1991,9 @@ export function createRinglyScreen(
                       {plat === "phone_assistant" && (
                         <View style={{ marginTop: 8, gap: 10 }}>
                           <Text style={{ color: C_MUTED, fontSize: 12 }}>
-                            Records from your ring/earbuds/phone mic while holding, stops on release, transcribes with
-                            Phone Neural STT (IT / EN), opens Gemini via Shizuku KEYCODE_ASSIST (219), and submits
-                            directly into the focused textbar.
+                            Fires Shizuku KEYCODE_ASSIST (219) immediately on hold, composes live text into Gemini's
+                            focused textbar as you speak (following Ringly Mic Priority: Ring → Earbuds → Phone), and
+                            presses Enter on release.
                           </Text>
                           <View style={{ flexDirection: "row", gap: 8 }}>
                             <Pressable
@@ -2050,9 +2050,9 @@ export function createRinglyScreen(
                       {plat === "assistant_audio" && (
                         <View style={{ marginTop: 8, gap: 10 }}>
                           <Text style={{ color: C_MUTED, fontSize: 12 }}>
-                            Opens Gemini's live voice-listening overlay via Activity.showAssist() (v1.2.18 method).
-                            Android routes live mic audio from earbuds or phone mic and submits when you pause speaking
-                            (for Smart Ring mic + release-to-send, use Assistant above).
+                            Opens Gemini's live voice overlay via Activity.showAssist() (v1.2.18), follows Ringly's
+                            Earbuds/Phone mic priority fallback (Android blocks BLE ring mic injection into Gemini),
+                            and taps the on-screen mic button via Shizuku when you release to terminate &amp; send.
                           </Text>
                           <View style={{ flexDirection: "row", gap: 8 }}>
                             <Pressable

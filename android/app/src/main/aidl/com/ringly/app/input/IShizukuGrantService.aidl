@@ -5,9 +5,5 @@ interface IShizukuGrantService {
     void destroy() = 16777114;
     void exit() = 1;
     String grantReadLogs() = 2;
-    String sendAssistKeyEvent(int keyCode) = 3;
-    String submitAssistText(String text) = 4;
-    String sendInputText(String text) = 5;
-    String sendDeleteKeys(int count) = 6;
-    String tapScreen(int x, int y) = 7;
+    String tapGeminiMicButton(int fallbackX, int fallbackY) = 3;
 }

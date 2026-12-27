@@ -11,8 +11,8 @@ android {
         applicationId = "com.ringly.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 42
-        versionName = "1.2.22"
+        versionCode = 43
+        versionName = "1.2.23"
     }
 
     buildFeatures {

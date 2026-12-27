@@ -3,15 +3,16 @@ package com.ringly.app.input
 import android.content.Context
 import androidx.annotation.Keep
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 
 /**
  * Ephemeral Shizuku UserService running in shell (uid 2000) context strictly scoped to:
  * - Granting android.permission.READ_LOGS to com.ringly.app
- * - Dispatching allowlisted Assistant keyevents (219 ASSIST, 66 ENTER, 67 DEL)
- * - Streaming sanitized ASCII text into Gemini's focused textbar
- * - Tapping Gemini's on-screen audio mic stop button on release
+ * - Locating Gemini's active blue-slate circular mic button in the bottom overlay bar
+ *   and tapping its exact center on ring-button release (never tapping the white Live icon)
  */
 @Keep
 class ShizukuGrantUserService : IShizukuGrantService.Stub {
@@ -46,149 +47,139 @@ class ShizukuGrantUserService : IShizukuGrantService.Stub {
         }
     }
 
-    override fun sendAssistKeyEvent(keyCode: Int): String {
-        if (keyCode != KEYCODE_ASSIST && keyCode != KEYCODE_ENTER) {
-            return "ERR: disallowed keycode $keyCode"
-        }
+    override fun tapGeminiMicButton(fallbackX: Int, fallbackY: Int): String {
         return try {
-            val code = runInput("keyevent", keyCode.toString())
-            if (code == 0) "OK" else "ERR($code): input keyevent failed"
+            val raw = captureRawScreen()
+            if (raw != null && raw.size >= 16) {
+                val found = findGeminiMicCircle(raw)
+                if (found != null) {
+                    val (cx, cy) = found
+                    val code = runTap(cx, cy)
+                    return if (code == 0) "OK: tapped mic ($cx,$cy)" else "ERR($code): tap failed"
+                }
+                // Screen captured cleanly and no active blue mic circle is visible — avoid tapping Live or underlying app.
+                return "NO_MIC"
+            }
+            if (fallbackX !in 0..8000 || fallbackY !in 0..8000) {
+                return "ERR: screencap unavailable"
+            }
+            val code = runTap(fallbackX, fallbackY)
+            if (code == 0) "OK: fallback tap ($fallbackX,$fallbackY)" else "ERR($code): fallback tap failed"
         } catch (err: Throwable) {
             "ERR: ${err.message ?: err.javaClass.simpleName}"
         }
     }
 
-    override fun submitAssistText(text: String?): String {
-        val encoded = encodeForInputText(text.orEmpty(), preserveLeadingSpace = false)
-        if (encoded.isEmpty()) return "ERR: empty text"
+    private fun captureRawScreen(): ByteArray? {
         return try {
-            val openCode = runInput("keyevent", KEYCODE_ASSIST.toString())
-            if (openCode != 0) return "ERR($openCode): KEYCODE_ASSIST failed"
-            Thread.sleep(ASSIST_FOCUS_WAIT_MS)
-
-            val textCode = runInput("text", encoded)
-            if (textCode != 0) return "ERR($textCode): input text failed"
-            Thread.sleep(SUBMIT_WAIT_MS)
-
-            val enterCode = runInput("keyevent", KEYCODE_ENTER.toString())
-            if (enterCode == 0) "OK" else "ERR($enterCode): KEYCODE_ENTER failed"
-        } catch (err: Throwable) {
-            "ERR: ${err.message ?: err.javaClass.simpleName}"
+            val proc = ProcessBuilder("screencap").start()
+            val baos = ByteArrayOutputStream(8 * 1024 * 1024)
+            val buf = ByteArray(65536)
+            proc.inputStream.use { inp ->
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    baos.write(buf, 0, n)
+                }
+            }
+            val code = proc.waitFor()
+            if (code == 0 && baos.size() >= 16) baos.toByteArray() else null
+        } catch (_: Throwable) {
+            null
         }
     }
 
-    override fun sendInputText(text: String?): String {
-        val encoded = encodeForInputText(text.orEmpty(), preserveLeadingSpace = true)
-        if (encoded.isEmpty()) return "OK"
-        return try {
-            val code = runInput("text", encoded)
-            if (code == 0) "OK" else "ERR($code): input text failed"
-        } catch (err: Throwable) {
-            "ERR: ${err.message ?: err.javaClass.simpleName}"
-        }
-    }
-
-    override fun sendDeleteKeys(count: Int): String {
-        val clamped = count.coerceIn(0, 64)
-        if (clamped == 0) return "OK"
-        return try {
-            val args = Array(clamped + 1) { idx -> if (idx == 0) "keyevent" else KEYCODE_DEL.toString() }
-            val code = runInput(*args)
-            if (code == 0) "OK" else "ERR($code): delete keys failed"
-        } catch (err: Throwable) {
-            "ERR: ${err.message ?: err.javaClass.simpleName}"
-        }
-    }
-
-    override fun tapScreen(x: Int, y: Int): String {
-        if (x !in 0..8000 || y !in 0..8000) return "ERR: out-of-range coordinates ($x,$y)"
-        return try {
-            val code = runInput("tap", x.toString(), y.toString())
-            if (code == 0) "OK" else "ERR($code): input tap failed"
-        } catch (err: Throwable) {
-            "ERR: ${err.message ?: err.javaClass.simpleName}"
-        }
-    }
-
-    private fun runInput(vararg args: String): Int {
-        val cmd = ArrayList<String>(args.size + 1).apply {
-            add("input")
-            addAll(args)
-        }
-        val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+    private fun runTap(x: Int, y: Int): Int {
+        val proc = ProcessBuilder("input", "tap", x.toString(), y.toString())
+            .redirectErrorStream(true)
+            .start()
         BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
         return proc.waitFor()
     }
 
     companion object {
-        // Hard-scoped to Ringly READ_LOGS + Assistant input primitives; zero arbitrary shell execution.
         private const val TARGET_PACKAGE = "com.ringly.app"
         private const val TARGET_PERMISSION = "android.permission.READ_LOGS"
-        private const val KEYCODE_ASSIST = 219
-        private const val KEYCODE_ENTER = 66
-        private const val KEYCODE_DEL = 67
-        private const val ASSIST_FOCUS_WAIT_MS = 650L
-        private const val SUBMIT_WAIT_MS = 220L
+
+        private fun readUInt32LE(b: ByteArray, off: Int): Int =
+            (b[off].toInt() and 0xFF) or
+                ((b[off + 1].toInt() and 0xFF) shl 8) or
+                ((b[off + 2].toInt() and 0xFF) shl 16) or
+                ((b[off + 3].toInt() and 0xFF) shl 24)
 
         /**
-         * Normalizes UTF-8 Italian/English text to plain printable ASCII with single spaces
-         * (preserving Italian accents as standard apostrophe forms like e', perche', piu')
-         * so live diffing knows the exact character count inside Gemini's EditText.
+         * Scans raw Android `screencap` bytes (auto-detecting 12-byte vs 16-byte header and RGBA/BGRA)
+         * in the bottom Gemini overlay strip (y: 87%..96.5%, x: 50%..90%) for Gemini's exact
+         * active blue-slate circular mic button (~RGB 67,82,115), distinguishing it cleanly from
+         * the white Gemini Live icon and Ringly's dark emerald UI.
          */
-        fun normalizeForLiveTyping(raw: String, preserveLeadingSpace: Boolean = false): String {
-            val input = if (preserveLeadingSpace) raw else raw.trim()
-            val sb = StringBuilder(input.length + 12)
-            var prevSpace = !preserveLeadingSpace
-            for (ch in input) {
-                when (ch) {
-                    ' ', '\t', '\n', '\r' -> {
-                        if (!prevSpace) {
-                            sb.append(' ')
-                            prevSpace = true
-                        }
-                    }
-                    'à' -> { sb.append("a'"); prevSpace = false }
-                    'À' -> { sb.append("A'"); prevSpace = false }
-                    'è', 'é' -> { sb.append("e'"); prevSpace = false }
-                    'È', 'É' -> { sb.append("E'"); prevSpace = false }
-                    'ì', 'í' -> { sb.append("i'"); prevSpace = false }
-                    'Ì', 'Í' -> { sb.append("I'"); prevSpace = false }
-                    'ò', 'ó' -> { sb.append("o'"); prevSpace = false }
-                    'Ò', 'Ó' -> { sb.append("O'"); prevSpace = false }
-                    'ù', 'ú' -> { sb.append("u'"); prevSpace = false }
-                    'Ù', 'Ú' -> { sb.append("U'"); prevSpace = false }
-                    '’', '‘' -> { sb.append('\''); prevSpace = false }
-                    '“', '”' -> { sb.append('"'); prevSpace = false }
-                    '–', '—' -> { sb.append('-'); prevSpace = false }
-                    '%' -> { /* strip raw % so Android input text never misparses %s tokens */ }
-                    else -> {
-                        if (ch.code in 0x21..0x7E) {
-                            sb.append(ch)
-                            prevSpace = false
-                        }
-                    }
-                }
+        fun findGeminiMicCircle(raw: ByteArray): Pair<Int, Int>? {
+            if (raw.size < 16) return null
+            val w = readUInt32LE(raw, 0)
+            val h = readUInt32LE(raw, 4)
+            val fmt = readUInt32LE(raw, 8)
+            if (w !in 200..6000 || h !in 200..8000) return null
+            val bpp = when (fmt) {
+                1, 2, 5 -> 4
+                3 -> 3
+                else -> return null
             }
-            var res = sb.toString()
-            if (!preserveLeadingSpace) res = res.trimEnd()
-            return res
-        }
+            val pixelBytes = w.toLong() * h.toLong() * bpp.toLong()
+            val headerBytes = when (raw.size.toLong() - pixelBytes) {
+                16L -> 16
+                12L -> 12
+                else -> if (raw.size.toLong() >= pixelBytes + 16L) 16 else if (raw.size.toLong() >= pixelBytes + 12L) 12 else return null
+            }
+            val bgra = (fmt == 5)
 
-        /** Encodes normalized text for Android `input text`, mapping spaces to `%s`. */
-        fun encodeForInputText(raw: String, preserveLeadingSpace: Boolean = false): String {
-            val norm = normalizeForLiveTyping(raw, preserveLeadingSpace = preserveLeadingSpace)
-            if (norm.isEmpty()) return ""
-            return norm.replace(" ", "%s")
-        }
+            val yStart = (h * 0.87f).roundToInt().coerceIn(0, h - 1)
+            val yEnd = (h * 0.965f).roundToInt().coerceIn(yStart + 1, h)
+            val xStart = (w * 0.50f).roundToInt().coerceIn(0, w - 1)
+            val xEnd = (w * 0.90f).roundToInt().coerceIn(xStart + 1, w)
+            val step = if (w >= 900) 2 else 1
 
-        /** Computes minimal (deleteCount, appendText) to transform [previous] into [next] in an EditText. */
-        fun computeLiveDiff(previous: String, next: String): Pair<Int, String> {
-            val maxLen = minOf(previous.length, next.length)
-            var common = 0
-            while (common < maxLen && previous[common] == next[common]) common++
-            val deleteCount = previous.length - common
-            val appendText = next.substring(common)
-            return deleteCount to appendText
+            var sumX = 0L
+            var sumY = 0L
+            var cnt = 0
+            var minX = w
+            var maxX = 0
+            var minY = h
+            var maxY = 0
+
+            var y = yStart
+            while (y < yEnd) {
+                val rowOff = headerBytes + y * w * bpp
+                var x = xStart
+                while (x < xEnd) {
+                    val off = rowOff + x * bpp
+                    val c0 = raw[off].toInt() and 0xFF
+                    val g = raw[off + 1].toInt() and 0xFF
+                    val c2 = raw[off + 2].toInt() and 0xFF
+                    val r = if (bgra) c2 else c0
+                    val b = if (bgra) c0 else c2
+
+                    // Gemini active listening mic circle signature: blue-slate #435273 (B-R ~ +48, B-G ~ +33).
+                    if (b in 95..185 && r in 40..135 && g in 55..150 && (b - r) >= 24 && (b - g) >= 16) {
+                        sumX += x
+                        sumY += y
+                        cnt++
+                        if (x < minX) minX = x
+                        if (x > maxX) maxX = x
+                        if (y < minY) minY = y
+                        if (y > maxY) maxY = y
+                    }
+                    x += step
+                }
+                y += step
+            }
+
+            // Require a real button-sized circle (scaled by sampling stride) and reject wide wallpapers.
+            val minPixels = if (step == 2) 120 else 350
+            if (cnt < minPixels) return null
+            val boxW = maxX - minX
+            val boxH = maxY - minY
+            if (boxW <= 0 || boxH <= 0 || boxW > (w * 0.24f).roundToInt()) return null
+            return (sumX / cnt).toInt() to (sumY / cnt).toInt()
         }
     }
 }

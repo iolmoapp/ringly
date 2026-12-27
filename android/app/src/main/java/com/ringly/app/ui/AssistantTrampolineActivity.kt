@@ -13,7 +13,7 @@ import android.util.Log
 import android.view.WindowManager
 
 /**
- * Invisible 0-animation trampoline activity for the "Assistant Audio" platform (v1.2.18 method):
+ * Invisible 0-animation trampoline activity for the "Assistant" platform (Activity.showAssist):
  * summons Gemini's live voice-listening overlay via Android's public Activity.showAssist(Bundle) API.
  */
 class AssistantTrampolineActivity : Activity() {

@@ -18,7 +18,7 @@ import {
 
 type TabId = "platforms" | "orbit" | "settings";
 type HealthMetricId = "vitals" | "steps" | "sleep";
-type VoicePlatformId = "paseo" | "phone_assistant" | "assistant_audio" | "gemini_api";
+type VoicePlatformId = "paseo" | "phone_assistant" | "gemini_api";
 type MicSourceId = "ring" | "earbuds" | "phone";
 type GestureSlotId = "holdStartAction" | "holdEndAction" | "tap1Action" | "tap2Action" | "tap3Action" | "tap4Action";
 
@@ -155,8 +155,7 @@ function formatAutoArchive(mins: number): string {
 
 const PLATFORM_META: Record<VoicePlatformId, { label: string; subtitle: string }> = {
   paseo: { label: "Paseo Relay", subtitle: "Mac agents + native tools via E2EE" },
-  phone_assistant: { label: "Assistant", subtitle: "Ring mic + phone STT -> Gemini textbar (Shizuku)" },
-  assistant_audio: { label: "Assistant Audio", subtitle: "Live Gemini voice overlay (Activity.showAssist)" },
+  phone_assistant: { label: "Assistant", subtitle: "Live Gemini voice overlay (Activity.showAssist)" },
   gemini_api: { label: "Gemini API", subtitle: "Direct multimodal API + Phone Neural TTS" },
 };
 
@@ -594,8 +593,7 @@ export function createRinglyScreen(
           | "reconnect_ring"
           | "disconnect_ring"
           | "export_health_connect"
-          | "test_assistant"
-          | "test_assistant_audio",
+          | "test_assistant",
       ) => {
         await sendCommandRpc({ command });
         return command;
@@ -623,7 +621,6 @@ export function createRinglyScreen(
           disconnect_ring: "Disconnected ring",
           export_health_connect: "Exporting vitals to Health Connect…",
           test_assistant: "Launching Assistant on phone…",
-          test_assistant_audio: "Launching Assistant Audio on phone…",
         };
         showToast(labels[cmd] ?? "Sent to Ringly Android");
       },
@@ -641,7 +638,6 @@ export function createRinglyScreen(
     const isBatteryUnrestricted = Boolean(device?.batteryUnrestricted);
     const isAutostartConfigured = Boolean(device?.autostartConfigured);
     const isCompanionBound = Boolean(device?.companionBound);
-    const isShizukuReady = Boolean(device?.shizukuReady);
     const isOverlayGranted = Boolean(device?.overlayPermissionGranted);
     const isFinding = findingLocal ?? Boolean(device?.findingRing);
 
@@ -671,7 +667,6 @@ export function createRinglyScreen(
         normalizePriority<VoicePlatformId>(synced.platformPriority as VoicePlatformId[], [
           "paseo",
           "phone_assistant",
-          "assistant_audio",
           "gemini_api",
         ]),
       [synced.platformPriority],
@@ -1842,9 +1837,7 @@ export function createRinglyScreen(
                       ? synced.paseoEnabled
                       : plat === "phone_assistant"
                         ? synced.phoneAssistantEnabled
-                        : plat === "assistant_audio"
-                          ? synced.assistantAudioEnabled
-                          : synced.geminiApiEnabled;
+                        : synced.geminiApiEnabled;
                   return (
                     <View key={plat} style={cardStyle}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1885,7 +1878,6 @@ export function createRinglyScreen(
                           onValueChange={(v) => {
                             if (plat === "paseo") patchSettings({ paseoEnabled: v });
                             else if (plat === "phone_assistant") patchSettings({ phoneAssistantEnabled: v });
-                            else if (plat === "assistant_audio") patchSettings({ assistantAudioEnabled: v });
                             else patchSettings({ geminiApiEnabled: v });
                           }}
                         />
@@ -1991,68 +1983,9 @@ export function createRinglyScreen(
                       {plat === "phone_assistant" && (
                         <View style={{ marginTop: 8, gap: 10 }}>
                           <Text style={{ color: C_MUTED, fontSize: 12 }}>
-                            Fires Shizuku KEYCODE_ASSIST (219) immediately on hold, composes live text into Gemini's
-                            focused textbar as you speak (following Ringly Mic Priority: Ring → Earbuds → Phone), and
-                            presses Enter on release.
-                          </Text>
-                          <View style={{ flexDirection: "row", gap: 8 }}>
-                            <Pressable
-                              onPress={() =>
-                                showToast(
-                                  isShizukuReady
-                                    ? "Shizuku running & authorized on phone (KEYCODE_ASSIST 219 ready)"
-                                    : "Open Ringly on phone → Platforms → Shizuku to authorize Assistant KEYCODE_ASSIST",
-                                )
-                              }
-                              style={({ pressed }) => ({
-                                flex: 1,
-                                paddingVertical: 11,
-                                borderRadius: 13,
-                                alignItems: "center",
-                                backgroundColor: isShizukuReady ? C_EMERALD_SOFT : C_EMERALD,
-                                borderWidth: isShizukuReady ? 1 : 0,
-                                borderColor: C_EMERALD,
-                                opacity: pressed ? 0.82 : 1,
-                              })}
-                            >
-                              <Text
-                                style={{
-                                  color: isShizukuReady ? C_EMERALD : C_DARK_INK,
-                                  fontSize: 13,
-                                  fontWeight: "700",
-                                }}
-                                numberOfLines={1}
-                              >
-                                {isShizukuReady ? "Shizuku OK" : "Start Shizuku"}
-                              </Text>
-                            </Pressable>
-                            <Pressable
-                              onPress={() => commandMutation.mutate("test_assistant")}
-                              style={({ pressed }) => ({
-                                flex: 1,
-                                paddingVertical: 11,
-                                borderRadius: 13,
-                                alignItems: "center",
-                                backgroundColor: C_SURFACE,
-                                borderWidth: 1,
-                                borderColor: C_SURFACE_BORDER,
-                                opacity: pressed ? 0.82 : 1,
-                              })}
-                            >
-                              <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
-                                Test Assistant
-                              </Text>
-                            </Pressable>
-                          </View>
-                        </View>
-                      )}
-
-                      {plat === "assistant_audio" && (
-                        <View style={{ marginTop: 8, gap: 10 }}>
-                          <Text style={{ color: C_MUTED, fontSize: 12 }}>
-                            Opens Gemini's live voice overlay via Activity.showAssist() (v1.2.18), follows Ringly's
-                            Earbuds/Phone mic priority fallback (Android blocks BLE ring mic injection into Gemini),
-                            and taps the on-screen mic button via Shizuku when you release to terminate &amp; send.
+                            Opens Gemini's live voice overlay on hold via Activity.showAssist(), and detects &amp; taps
+                            the blue mic button via Shizuku when you release to stop and send (never hits Live). Audio
+                            input uses Android's active earbuds or phone mic.
                           </Text>
                           <View style={{ flexDirection: "row", gap: 8 }}>
                             <Pressable
@@ -2060,7 +1993,7 @@ export function createRinglyScreen(
                                 showToast(
                                   isOverlayGranted
                                     ? "Overlay permission granted on phone"
-                                    : "Open Ringly on phone → Platforms → Overlay Perm to allow background Assistant Audio launch",
+                                    : "Open Ringly on phone → Platforms → Overlay Perm to allow background Assistant launch",
                                 )
                               }
                               style={({ pressed }) => ({
@@ -2086,7 +2019,7 @@ export function createRinglyScreen(
                               </Text>
                             </Pressable>
                             <Pressable
-                              onPress={() => commandMutation.mutate("test_assistant_audio")}
+                              onPress={() => commandMutation.mutate("test_assistant")}
                               style={({ pressed }) => ({
                                 flex: 1,
                                 paddingVertical: 11,
@@ -2099,7 +2032,7 @@ export function createRinglyScreen(
                               })}
                             >
                               <Text style={{ color: C_TEXT, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
-                                Test Assistant Audio
+                                Test Assistant
                               </Text>
                             </Pressable>
                           </View>

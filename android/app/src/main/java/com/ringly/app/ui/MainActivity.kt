@@ -116,8 +116,7 @@ class MainActivity : AppCompatActivity() {
     private var tvGeminiModelVal: TextView? = null
     private var tvGeminiThinkingVal: TextView? = null
     private var tvGeminiTestStatus: TextView? = null
-    private var btnAssistantShizuku: Button? = null
-    private var btnAssistantAudioOverlay: Button? = null
+    private var btnAssistantOverlayPerm: Button? = null
     private val platformSwitches = HashMap<VoicePlatformId, Switch>()
 
     // Tab 1: Orbit
@@ -342,35 +341,6 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             toast("Battery optimization already unrestricted")
-        }
-    }
-
-    private fun onAssistantShizukuButtonClicked() {
-        val shizukuOk = ShizukuPermissionHelper.isShizukuReady()
-        if (shizukuOk) {
-            toast("Shizuku ready — Assistant sends KEYCODE_ASSIST (219)")
-            return
-        }
-        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
-        if (binderAlive) {
-            runCatching {
-                Shizuku.requestPermission(ShizukuPermissionHelper.REQUEST_CODE_SHIZUKU)
-            }.onFailure { err ->
-                toast("Shizuku permission error: ${err.message ?: err.javaClass.simpleName}")
-            }
-            return
-        }
-        if (ShizukuPermissionHelper.isShizukuInstalled(this)) {
-            if (ShizukuPermissionHelper.launchShizukuApp(this)) {
-                toast("Start Shizuku, then return to Ringly")
-            } else {
-                toast("Open Shizuku app and start the service")
-            }
-        } else {
-            runCatching {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ShizukuPermissionHelper.SHIZUKU_WEBSITE)))
-            }
-            toast("Install Shizuku to enable Assistant KEYCODE_ASSIST")
         }
     }
 
@@ -752,8 +722,7 @@ class MainActivity : AppCompatActivity() {
         tvGeminiModelVal = null
         tvGeminiThinkingVal = null
         tvGeminiTestStatus = null
-        btnAssistantShizuku = null
-        btnAssistantAudioOverlay = null
+        btnAssistantOverlayPerm = null
 
         normalized.forEachIndexed { idx, plat ->
             val card = makeCard(topMarginDp = 10)
@@ -808,7 +777,6 @@ class MainActivity : AppCompatActivity() {
                     val updated = when (plat) {
                         VoicePlatformId.PASEO -> cur.copy(paseoEnabled = checked)
                         VoicePlatformId.PHONE_ASSISTANT -> cur.copy(phoneAssistantEnabled = checked)
-                        VoicePlatformId.ASSISTANT_AUDIO -> cur.copy(assistantAudioEnabled = checked)
                         VoicePlatformId.GEMINI_API -> cur.copy(geminiApiEnabled = checked)
                     }
                     RingForegroundService.instance?.updateSettings(updated)
@@ -932,7 +900,7 @@ class MainActivity : AppCompatActivity() {
                 VoicePlatformId.PHONE_ASSISTANT -> {
                     card.addView(
                         TextView(this).apply {
-                            text = "Fires Shizuku KEYCODE_ASSIST (219) immediately on hold, composes live text into Gemini's focused textbar as you speak (following Ringly Mic Priority: Ring → Earbuds → Phone), and presses Enter on release."
+                            text = "Opens Gemini's live voice overlay on hold via Activity.showAssist(), and detects & taps the blue mic button via Shizuku when you release to stop and send (never hits Live). Audio input uses Android's active earbuds or phone mic."
                             textSize = 12f
                             setTextColor(COLOR_MUTED)
                             setPadding(0, dp(8), 0, dp(10))
@@ -942,50 +910,20 @@ class MainActivity : AppCompatActivity() {
                         orientation = LinearLayout.HORIZONTAL
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                     }
-                    val shizukuBtn = makeGradientButton("Shizuku", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
-                        onAssistantShizukuButtonClicked()
-                    }
-                    btnAssistantShizuku = shizukuBtn
-                    asstBtns.addView(shizukuBtn, weightLp(1f, right = 6))
-                    asstBtns.addView(
-                        makeSecondaryButton("Test Assistant") {
-                            val summary = RingForegroundService.instance?.launchSystemGeminiAssistant { res ->
-                                toast(res)
-                            } ?: "Service not ready"
-                            toast(summary)
-                        },
-                        weightLp(1f),
-                    )
-                    card.addView(asstBtns)
-                }
-
-                VoicePlatformId.ASSISTANT_AUDIO -> {
-                    card.addView(
-                        TextView(this).apply {
-                            text = "Opens Gemini's live voice overlay via Activity.showAssist() (v1.2.18), follows Ringly's Earbuds/Phone mic priority fallback (Android blocks BLE ring mic injection into Gemini), and taps the on-screen mic button via Shizuku when you release to terminate & send."
-                            textSize = 12f
-                            setTextColor(COLOR_MUTED)
-                            setPadding(0, dp(8), 0, dp(10))
-                        },
-                    )
-                    val audioAsstBtns = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                    }
                     val overlayBtn = makeGradientButton("Overlay Perm", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
                         openOverlayPermissionSettings()
                     }
-                    btnAssistantAudioOverlay = overlayBtn
-                    audioAsstBtns.addView(overlayBtn, weightLp(1f, right = 6))
-                    audioAsstBtns.addView(
-                        makeSecondaryButton("Test Assistant Audio") {
-                            val summary = RingForegroundService.instance?.launchAssistantAudioOverlay(callerActivity = this)
+                    btnAssistantOverlayPerm = overlayBtn
+                    asstBtns.addView(overlayBtn, weightLp(1f, right = 6))
+                    asstBtns.addView(
+                        makeSecondaryButton("Test Assistant") {
+                            val summary = RingForegroundService.instance?.launchSystemGeminiAssistant(callerActivity = this)
                                 ?: "Service not ready"
                             toast(summary)
                         },
                         weightLp(1f),
                     )
-                    card.addView(audioAsstBtns)
+                    card.addView(asstBtns)
                 }
 
                 VoicePlatformId.GEMINI_API -> {
@@ -1961,22 +1899,9 @@ class MainActivity : AppCompatActivity() {
 
             platformSwitches[VoicePlatformId.PASEO]?.isChecked = st.settings.paseoEnabled
             platformSwitches[VoicePlatformId.PHONE_ASSISTANT]?.isChecked = st.settings.phoneAssistantEnabled
-            platformSwitches[VoicePlatformId.ASSISTANT_AUDIO]?.isChecked = st.settings.assistantAudioEnabled
             platformSwitches[VoicePlatformId.GEMINI_API]?.isChecked = st.settings.geminiApiEnabled
 
-            btnAssistantShizuku?.let { btn ->
-                val shizukuOk = ShizukuPermissionHelper.isShizukuReady()
-                val installed = ShizukuPermissionHelper.isShizukuInstalled(this)
-                val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
-                btn.text = when {
-                    shizukuOk -> "Shizuku OK"
-                    binderAlive -> "Grant Shizuku"
-                    installed -> "Start Shizuku"
-                    else -> "Install Shizuku"
-                }
-                styleConnectButton(btn, connected = shizukuOk)
-            }
-            btnAssistantAudioOverlay?.let { btn ->
+            btnAssistantOverlayPerm?.let { btn ->
                 val overlayOk = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(st.overlayPermissionGranted)
                 btn.text = if (overlayOk) "Overlay OK" else "Overlay Perm"
                 styleConnectButton(btn, connected = overlayOk)

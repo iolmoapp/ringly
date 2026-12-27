@@ -79,30 +79,64 @@ class Sr116ProtocolTest {
     fun defaultsMatchUserPriorityAndRoutingSpec() {
         val defaults = PlatformSettings()
         assertEquals(
-            listOf(VoicePlatformId.PASEO, VoicePlatformId.PHONE_ASSISTANT, VoicePlatformId.ASSISTANT_AUDIO, VoicePlatformId.GEMINI_API),
+            listOf(VoicePlatformId.PASEO, VoicePlatformId.PHONE_ASSISTANT, VoicePlatformId.GEMINI_API),
             defaults.platformPriority,
         )
-        assertFalse(defaults.assistantAudioEnabled)
-        assertEquals(
-            "perche'%scosi'%se'%spiu'%sveloce",
-            com.ringly.app.input.ShizukuGrantUserService.encodeForInputText("perché così è più veloce"),
-        )
-        assertEquals(
-            "%sstai",
-            com.ringly.app.input.ShizukuGrantUserService.encodeForInputText(" stai", preserveLeadingSpace = true),
-        )
-        assertEquals(
-            0 to " stai",
-            com.ringly.app.input.ShizukuGrantUserService.computeLiveDiff("ciao come", "ciao come stai"),
-        )
-        assertEquals(
-            2 to "me stai",
-            com.ringly.app.input.ShizukuGrantUserService.computeLiveDiff("ciao co", "ciao come stai").let {
-                com.ringly.app.input.ShizukuGrantUserService.computeLiveDiff("ciao cosa", "ciao come stai")
-            },
-        )
-        assertEquals("it-IT", com.ringly.app.audio.PhoneSpeechTranscriber.resolveLanguageTag("it"))
-        assertEquals("en-US", com.ringly.app.audio.PhoneSpeechTranscriber.resolveLanguageTag("en"))
+
+        // Verify Gemini active blue-slate mic circle detection on BOTH overlay layouts (with & without Live icon)
+        // and verify zero false positive on Ringly's dark emerald UI, across 12-byte & 16-byte raw screencap headers.
+        fun makeRawFrame(w: Int, h: Int, headerLen: Int, draw: (Int, Int) -> Triple<Int, Int, Int>): ByteArray {
+            val buf = ByteArray(headerLen + w * h * 4)
+            fun putInt(off: Int, v: Int) {
+                buf[off] = (v and 0xFF).toByte()
+                buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+                buf[off + 2] = ((v ushr 16) and 0xFF).toByte()
+                buf[off + 3] = ((v ushr 24) and 0xFF).toByte()
+            }
+            putInt(0, w)
+            putInt(4, h)
+            putInt(8, 1) // RGBA_8888
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val (r, g, b) = draw(x, y)
+                    val off = headerLen + (y * w + x) * 4
+                    buf[off] = r.toByte()
+                    buf[off + 1] = g.toByte()
+                    buf[off + 2] = b.toByte()
+                    buf[off + 3] = 0xFF.toByte()
+                }
+            }
+            return buf
+        }
+
+        // Layout 1: Blue mic circle at 0.675, White Live icon at 0.802 (12-byte header)
+        val frameWithLive = makeRawFrame(400, 800, 12) { x, y ->
+            val dxMic = x - 270; val dyMic = y - 738
+            val dxLive = x - 321; val dyLive = y - 738
+            when {
+                dxMic * dxMic + dyMic * dyMic <= 20 * 20 -> Triple(67, 82, 115) // Gemini blue-slate mic circle
+                dxLive * dxLive + dyLive * dyLive <= 15 * 15 -> Triple(210, 210, 218) // White Live icon
+                else -> Triple(10, 20, 19)
+            }
+        }
+        val hit1 = com.ringly.app.input.ShizukuGrantUserService.findGeminiMicCircle(frameWithLive)
+        assertNotNull(hit1)
+        assertTrue(kotlin.math.abs(hit1!!.first - 270) <= 2)
+        assertTrue(kotlin.math.abs(hit1.second - 738) <= 2)
+
+        // Layout 2: Dots-only overlay, blue mic circle at 0.796 (16-byte header)
+        val frameDotsOnly = makeRawFrame(400, 800, 16) { x, y ->
+            val dxMic = x - 318; val dyMic = y - 736
+            if (dxMic * dxMic + dyMic * dyMic <= 20 * 20) Triple(68, 83, 116) else Triple(10, 20, 19)
+        }
+        val hit2 = com.ringly.app.input.ShizukuGrantUserService.findGeminiMicCircle(frameDotsOnly)
+        assertNotNull(hit2)
+        assertTrue(kotlin.math.abs(hit2!!.first - 318) <= 2)
+        assertTrue(kotlin.math.abs(hit2.second - 736) <= 2)
+
+        // No Gemini overlay (Ringly dark emerald background only) -> null
+        val frameNoOverlay = makeRawFrame(400, 800, 12) { _, _ -> Triple(10, 20, 19) }
+        assertEquals(null, com.ringly.app.input.ShizukuGrantUserService.findGeminiMicCircle(frameNoOverlay))
         assertEquals(
             listOf(MicSourceId.RING, MicSourceId.EARBUDS, MicSourceId.PHONE),
             defaults.micInputOrder,

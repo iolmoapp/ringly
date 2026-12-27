@@ -6,7 +6,7 @@ export const RINGLY_SETTINGS_ID = "ringly";
 export const speakPolicySchema = z.enum(["always", "earbuds", "never"]);
 export const ttsModeSchema = z.enum(["phone_neural", "paseo_server"]);
 export const voiceLanguageSchema = z.enum(["auto", "it", "en"]);
-export const voicePlatformIdSchema = z.enum(["paseo", "phone_assistant", "assistant_audio", "gemini_api"]);
+export const voicePlatformIdSchema = z.enum(["paseo", "phone_assistant", "gemini_api"]);
 export const micSourceIdSchema = z.enum(["ring", "earbuds", "phone"]);
 export const idleChatActionSchema = z.enum(["archive", "delete"]);
 export const gestureActionSchema = z.enum([
@@ -22,15 +22,14 @@ export const gestureActionSchema = z.enum([
 ]);
 
 export const syncedSettingsSchema = z.object({
-  // 4 Voice Platforms: individual enable toggles + priority order
+  // 3 Voice Platforms: individual enable toggles + priority order
   paseoEnabled: z.boolean().catch(true),
   phoneAssistantEnabled: z.boolean().catch(true),
-  assistantAudioEnabled: z.boolean().catch(false),
   geminiApiEnabled: z.boolean().catch(true),
   platformPriority: z
     .array(voicePlatformIdSchema)
     .min(1)
-    .catch(["paseo", "phone_assistant", "assistant_audio", "gemini_api"]),
+    .catch(["paseo", "phone_assistant", "gemini_api"]),
 
   // Paseo model, account, project, idle chat timeout/action, thinking, TTS & output
   paseoModel: z.string().catch("auto"),
@@ -81,9 +80,8 @@ export type SyncedSettings = z.output<typeof syncedSettingsSchema>;
 export const DEFAULT_SYNCED_SETTINGS: Readonly<SyncedSettings> = {
   paseoEnabled: true,
   phoneAssistantEnabled: true,
-  assistantAudioEnabled: false,
   geminiApiEnabled: true,
-  platformPriority: ["paseo", "phone_assistant", "assistant_audio", "gemini_api"],
+  platformPriority: ["paseo", "phone_assistant", "gemini_api"],
   paseoModel: "auto",
   paseoAccountId: "auto",
   paseoProjectPath: "/",
@@ -413,7 +411,6 @@ export const ringCommandTypeSchema = z.enum([
   "disconnect_ring",
   "export_health_connect",
   "test_assistant",
-  "test_assistant_audio",
 ]);
 
 export const ringlyCommandRpc = defineRpc({

@@ -923,6 +923,43 @@ class MainActivity : AppCompatActivity() {
                         weightLp(1f),
                     )
                     card.addView(asstBtns)
+
+                    // Temporary A/B test matrix (Assistant 1..12) to pinpoint the exact working Gemini trigger on POCO F7.
+                    card.addView(
+                        TextView(this).apply {
+                            text = "TEST TRIGGERS (TAP EACH TO FIND WORKING ONE)"
+                            textSize = 10.5f
+                            setTextColor(COLOR_CYAN)
+                            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                            letterSpacing = 0.08f
+                            setPadding(dp(2), dp(12), dp(2), dp(4))
+                        },
+                    )
+                    for (rowIdx in 0 until 6) {
+                        val r = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            layoutParams = marginLp(top = if (rowIdx == 0) 2 else 6)
+                        }
+                        val leftNum = rowIdx * 2 + 1
+                        val rightNum = rowIdx * 2 + 2
+                        r.addView(
+                            makeSecondaryButton("Assistant $leftNum") {
+                                val res = RingForegroundService.instance?.launchAssistantTestVariant(leftNum, callerActivity = this)
+                                    ?: "Service not ready"
+                                toast(res)
+                            }.apply { textSize = 12.5f },
+                            weightLp(1f, right = 6),
+                        )
+                        r.addView(
+                            makeSecondaryButton("Assistant $rightNum") {
+                                val res = RingForegroundService.instance?.launchAssistantTestVariant(rightNum, callerActivity = this)
+                                    ?: "Service not ready"
+                                toast(res)
+                            }.apply { textSize = 12.5f },
+                            weightLp(1f),
+                        )
+                        card.addView(r)
+                    }
                 }
 
                 VoicePlatformId.TASKER_INTENT -> {

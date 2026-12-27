@@ -1773,6 +1773,76 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
+    /** Temporary multi-variant test runner (Assistant 1..12) to identify which exact trigger opens Gemini on POCO F7. */
+    fun launchAssistantTestVariant(variant: Int, callerActivity: Context? = null): String {
+        val (label, rawIntent) = when (variant) {
+            1 -> "ACTION_VOICE_ASSIST" to Intent("android.intent.action.VOICE_ASSIST")
+            2 -> "VOICE_SEARCH_HANDS_FREE" to Intent("android.speech.action.VOICE_SEARCH_HANDS_FREE").apply {
+                putExtra("android.speech.extras.EXTRA_SECURE", false)
+            }
+            3 -> "VOICE_CMD+CAT_DEFAULT" to Intent(Intent.ACTION_VOICE_COMMAND).apply {
+                addCategory(Intent.CATEGORY_DEFAULT)
+            }
+            4 -> "ACTION_ASSIST(bard)" to Intent(Intent.ACTION_ASSIST).apply {
+                setPackage("com.google.android.apps.bard")
+            }
+            5 -> "VOICE_CMD(bard)" to Intent(Intent.ACTION_VOICE_COMMAND).apply {
+                setPackage("com.google.android.apps.bard")
+            }
+            6 -> "Gemini App Launch" to (packageManager.getLaunchIntentForPackage("com.google.android.apps.bard")
+                ?: Intent(Intent.ACTION_MAIN).apply {
+                    component = ComponentName("com.google.android.apps.bard", "com.google.android.apps.bard.shellapp.BardEntryPointActivity")
+                })
+            7 -> "Robin Floaty Overlay" to Intent(Intent.ACTION_ASSIST).apply {
+                component = ComponentName(
+                    "com.google.android.googlequicksearchbox",
+                    "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.floaty.activity.FloatyActivity",
+                )
+            }
+            8 -> "Robin MainActivity" to Intent(Intent.ACTION_MAIN).apply {
+                component = ComponentName(
+                    "com.google.android.googlequicksearchbox",
+                    "com.google.android.apps.search.assistant.surfaces.voice.robin.main.MainActivity",
+                )
+            }
+            9 -> "Google OpaActivity" to Intent(Intent.ACTION_ASSIST).apply {
+                component = ComponentName(
+                    "com.google.android.googlequicksearchbox",
+                    "com.google.android.apps.gsa.staticplugins.opa.OpaActivity",
+                )
+            }
+            10 -> "Google Assistant App" to (packageManager.getLaunchIntentForPackage("com.google.android.apps.googleassistant")
+                ?: Intent(Intent.ACTION_MAIN).apply {
+                    setPackage("com.google.android.apps.googleassistant")
+                })
+            11 -> "HandsFreeActivity" to Intent(Intent.ACTION_VOICE_COMMAND).apply {
+                component = ComponentName(
+                    "com.google.android.googlequicksearchbox",
+                    "com.google.android.voicesearch.handsfree.HandsFreeActivity",
+                )
+            }
+            else -> "VoiceSearchActivity" to Intent(Intent.ACTION_MAIN).apply {
+                component = ComponentName(
+                    "com.google.android.googlequicksearchbox",
+                    "com.google.android.googlequicksearchbox.VoiceSearchActivity",
+                )
+            }
+        }
+        val intent = Intent(rawIntent).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            if (callerActivity != null) callerActivity.startActivity(intent) else startActivity(intent)
+            val msg = "Assistant $variant ($label): Launched"
+            appendLog("ASST", msg)
+            msg
+        }.getOrElse { err ->
+            val msg = "Assistant $variant ($label): ${err.javaClass.simpleName}"
+            appendLog("ASST", "$msg — ${err.message}")
+            msg
+        }
+    }
+
     /**
      * Launches pure implicit `Intent(Intent.ACTION_VOICE_COMMAND)` FIRST (with `FLAG_ACTIVITY_NEW_TASK` and
      * zero manual component override, matching Tasker's Voice Command action), using direct Activity launch

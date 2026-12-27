@@ -18,7 +18,10 @@ import android.content.pm.PackageManager
 import android.bluetooth.le.ScanFilter
 import java.util.regex.Pattern
 import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -40,6 +43,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -101,6 +105,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swLocalDaemon: Switch
     private lateinit var tvLocalDaemonStatus: TextView
     private lateinit var tvLocalDaemonCreds: TextView
+    private lateinit var etLocalDaemonPassword: EditText
     private lateinit var swLocalDaemonRelay: Switch
     private lateinit var btnLocalDaemonPairingLink: Button
     private lateinit var btnSwitchHostQuick: TextView
@@ -685,7 +690,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(2))
         }
         tvLocalDaemonCreds = TextView(this).apply {
-            text = "Direct address: 127.0.0.1:6767 · Password stored in Keystore"
+            text = "Direct: 127.0.0.1:6767 · No password required"
             textSize = 11.5f
             setTextColor(COLOR_MUTED)
             setPadding(0, 0, 0, dp(8))
@@ -693,9 +698,78 @@ class MainActivity : AppCompatActivity() {
         daemonCard.addView(tvLocalDaemonStatus)
         daemonCard.addView(tvLocalDaemonCreds)
 
+        // Optional password box (empty = no password required) with inline trailing copy symbol + Save button
+        val pwRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val pwInputBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = makeRoundedRect(COLOR_INPUT, COLOR_SURFACE_BORDER, 12)
+            setPadding(dp(12), dp(2), dp(4), dp(2))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+        }
+        etLocalDaemonPassword = EditText(this).apply {
+            hint = "Password (empty = none)"
+            setTextColor(COLOR_TEXT)
+            setHintTextColor(COLOR_MUTED)
+            textSize = 13.5f
+            isSingleLine = true
+            background = null
+            setPadding(0, dp(9), dp(6), dp(9))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    applyLocalDaemonPasswordFromBox()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        val copyPwIcon = CopySymbolView(this).apply {
+            contentDescription = "Copy password"
+            background = makeRippleSurface(Color.TRANSPARENT, Color.TRANSPARENT, 8, COLOR_RIPPLE_CYAN)
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                val pw = etLocalDaemonPassword.text?.toString().orEmpty()
+                if (pw.isEmpty()) {
+                    toast("Password box is empty (no password required)")
+                } else {
+                    copyTextToClipboard("Paseo Daemon Password", pw)
+                    toast("Copied password")
+                }
+            }
+            attachPressScale(this)
+        }
+        pwInputBox.addView(etLocalDaemonPassword)
+        pwInputBox.addView(copyPwIcon)
+        pwRow.addView(pwInputBox)
+        pwRow.addView(
+            makeSecondaryButton("Save") {
+                applyLocalDaemonPasswordFromBox()
+            }.apply {
+                minWidth = dp(68)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            },
+        )
+        daemonCard.addView(pwRow)
+
         val daemonBtns1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            layoutParams = marginLp(top = 8)
         }
         daemonBtns1.addView(
             makeSecondaryButton("Copy Address") {
@@ -705,12 +779,8 @@ class MainActivity : AppCompatActivity() {
             weightLp(1f, right = 6),
         )
         daemonBtns1.addView(
-            makeSecondaryButton("Copy Password") {
-                val pw = latestState.localDaemonStatus.password.ifBlank {
-                    RinglySettingsStore(this).getOrCreateLocalDaemonPassword()
-                }
-                copyTextToClipboard("Paseo Daemon Password", pw)
-                toast("Copied local Paseo password")
+            makeSecondaryButton("Open Paseo") {
+                openPaseoApp()
             },
             weightLp(1f),
         )
@@ -743,37 +813,25 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        daemonBtns2.addView(btnLocalDaemonPairingLink, weightLp(1.1f, right = 6))
-        daemonBtns2.addView(
-            makeSecondaryButton("Open Paseo") {
-                val launch = packageManager.getLaunchIntentForPackage("sh.paseo.app")
-                if (launch != null) {
-                    startActivity(launch)
-                } else {
-                    copyTextToClipboard("Paseo Address", LocalPaseoDaemonManager.LISTEN_ADDR)
-                    toast("Paseo app not installed — copied 127.0.0.1:6767")
-                }
-            },
-            weightLp(1f, right = 6),
-        )
+        daemonBtns2.addView(btnLocalDaemonPairingLink, weightLp(1.2f, right = 6))
         daemonBtns2.addView(
             makeSecondaryButton("Restart") {
                 RingForegroundService.instance?.restartLocalDaemon()
                 toast("Restarting on-phone Paseo daemon…")
             },
-            weightLp(0.85f, right = 6),
+            weightLp(0.95f, right = 6),
         )
         daemonBtns2.addView(
             makeSecondaryButton("Logs") {
                 showLocalDaemonLogsDialog()
             },
-            weightLp(0.75f),
+            weightLp(0.8f),
         )
         daemonCard.addView(daemonBtns2)
 
         daemonCard.addView(
             TextView(this).apply {
-                text = "In the Paseo Android app → Add Host → Direct → paste 127.0.0.1:6767 + password (or enable Relay for a pairing link)."
+                text = "In Paseo app → Add Host → Direct → 127.0.0.1:6767 (leave password blank for no password). Pre-installed: Claude, Codex, OpenCode, Pi, Antigravity & Gem."
                 textSize = 11f
                 setTextColor(COLOR_MUTED)
                 setPadding(dp(2), dp(8), dp(2), 0)
@@ -1165,7 +1223,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 addView(
                     TextView(this@MainActivity).apply {
-                        text = "Defaults to Local and connects automatically to Ringly's embedded on-phone Paseo daemon (127.0.0.1:6767). Leave blank to reset to Local."
+                        text = "Renaming updates the host name in both Ringly and the Paseo app (restarts on-phone daemon). Leave blank to reset to Local."
                         textSize = 11.5f
                         setTextColor(COLOR_MUTED)
                         setPadding(dp(2), dp(8), dp(2), 0)
@@ -2192,10 +2250,15 @@ class MainActivity : AppCompatActivity() {
                     LocalDaemonState.STOPPED -> COLOR_GREY_OFF
                 },
             )
-            tvLocalDaemonCreds.text = if (dSt.pairingUrl.isNotBlank() && st.settings.localDaemonRelayEnabled) {
-                "Direct: ${dSt.listenAddress} · Relay pairing link ready"
-            } else {
-                "Direct: ${dSt.listenAddress} · Keystore password ready"
+            tvLocalDaemonCreds.text = buildString {
+                append("Direct: ").append(dSt.listenAddress)
+                append(if (dSt.password.isBlank()) " · No password required" else " · Password protected")
+                if (dSt.pairingUrl.isNotBlank() && st.settings.localDaemonRelayEnabled) {
+                    append(" · Relay link ready")
+                }
+            }
+            if (!etLocalDaemonPassword.hasFocus() && etLocalDaemonPassword.text.toString() != dSt.password) {
+                etLocalDaemonPassword.setText(dSt.password)
             }
             btnLocalDaemonPairingLink.alpha = if (st.settings.localDaemonRelayEnabled) 1f else 0.55f
 
@@ -3334,6 +3397,80 @@ class MainActivity : AppCompatActivity() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Ringly READ_LOGS ADB", ShizukuPermissionHelper.ADB_GRANT_CMD))
         toast("Copied ADB grant command")
+    }
+
+    private fun applyLocalDaemonPasswordFromBox() {
+        val pw = etLocalDaemonPassword.text?.toString()?.trim().orEmpty()
+        etLocalDaemonPassword.clearFocus()
+        RingForegroundService.instance?.setLocalDaemonPassword(pw)
+        toast(if (pw.isEmpty()) "Password cleared — no password required" else "Saved local daemon password — restarting…")
+    }
+
+    private fun openPaseoApp() {
+        for (pkg in listOf("sh.paseo", "sh.paseo.app")) {
+            val launch = packageManager.getLaunchIntentForPackage(pkg)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(launch)
+                return
+            }
+        }
+        val openedByScheme = runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("paseo://")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        }.getOrDefault(false)
+        if (!openedByScheme) {
+            copyTextToClipboard("Paseo Address", LocalPaseoDaemonManager.LISTEN_ADDR)
+            toast("Paseo app not installed — copied ${LocalPaseoDaemonManager.LISTEN_ADDR}")
+        }
+    }
+
+    /** Crisp 2-sheet vector copy icon drawn natively inside the password input box. */
+    private class CopySymbolView(context: Context) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.parseColor("#7FA9A0")
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val frontRect = RectF()
+        private val backRect = RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val d = resources.displayMetrics.density
+            paint.strokeWidth = 1.6f * d
+            val cx = width / 2f
+            val cy = height / 2f
+            val boxW = 9.5f * d
+            val boxH = 11.5f * d
+            val shift = 3.2f * d
+            val r = 2.0f * d
+
+            // Back sheet (offset top-left)
+            backRect.set(
+                cx - boxW / 2f - shift / 2f,
+                cy - boxH / 2f - shift / 2f,
+                cx + boxW / 2f - shift / 2f,
+                cy + boxH / 2f - shift / 2f,
+            )
+            // Front sheet (offset bottom-right)
+            frontRect.set(
+                cx - boxW / 2f + shift / 2f,
+                cy - boxH / 2f + shift / 2f,
+                cx + boxW / 2f + shift / 2f,
+                cy + boxH / 2f + shift / 2f,
+            )
+            paint.color = Color.parseColor("#7FA9A0")
+            canvas.drawRoundRect(backRect, r, r, paint)
+            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor("#071210")
+            }
+            canvas.drawRoundRect(frontRect, r, r, fillPaint)
+            paint.color = Color.parseColor("#2DD4BF")
+            canvas.drawRoundRect(frontRect, r, r, paint)
+        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

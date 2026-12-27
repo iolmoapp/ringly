@@ -63,6 +63,8 @@ class LocalPaseoDaemonManager(
     private val gitCoreDir = File(daemonDir, "git-core")
     private val paseoHomeDir = File(context.filesDir, "paseo-home")
     private val userHomeDir = File(context.filesDir, "paseo-user-home")
+    private val localBinDir = File(userHomeDir, ".local/bin")
+    private val localShareDir = File(userHomeDir, ".local/share")
     private val workspaceDir = File(context.filesDir, "workspace")
     private val tmpDir = File(context.cacheDir, "paseo-tmp")
 
@@ -70,14 +72,16 @@ class LocalPaseoDaemonManager(
     @Volatile private var process: Process? = null
     @Volatile private var wantRunning = false
     @Volatile private var relayEnabledFlag = false
+    @Volatile private var hostNameValue = RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME
     @Volatile private var currentStatus = LocalDaemonStatus()
     private var supervisorJob: Job? = null
 
     fun currentStatus(): LocalDaemonStatus = currentStatus
     fun isRunning(): Boolean = currentStatus.state == LocalDaemonState.RUNNING
 
-    fun start(relayEnabled: Boolean) {
+    fun start(relayEnabled: Boolean, hostName: String = hostNameValue) {
         relayEnabledFlag = relayEnabled
+        hostNameValue = hostName.trim().ifBlank { RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME }
         wantRunning = true
         if (supervisorJob?.isActive == true && (currentStatus.state == LocalDaemonState.STARTING || currentStatus.state == LocalDaemonState.RUNNING)) {
             return
@@ -96,8 +100,9 @@ class LocalPaseoDaemonManager(
         emitStatus(LocalDaemonState.STOPPED, "Stopped", pid = -1L)
     }
 
-    fun restart(relayEnabled: Boolean) {
+    fun restart(relayEnabled: Boolean, hostName: String = hostNameValue) {
         relayEnabledFlag = relayEnabled
+        hostNameValue = hostName.trim().ifBlank { RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME }
         wantRunning = false
         supervisorJob?.cancel()
         destroyProcess()
@@ -108,16 +113,46 @@ class LocalPaseoDaemonManager(
         }
     }
 
+    fun setHostName(name: String) {
+        val clean = name.trim().ifBlank { RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME }
+        val changed = clean != hostNameValue
+        hostNameValue = clean
+        scope.launch {
+            runCatching { writeHostNameFile() }
+            if (changed && wantRunning) {
+                appendLog("Renamed embedded Paseo daemon hostname -> $clean; restarting daemon")
+                restart(relayEnabledFlag, clean)
+            }
+        }
+    }
+
+    fun setPassword(password: String) {
+        val clean = password.trim()
+        store.setLocalDaemonPassword(clean)
+        scope.launch {
+            runCatching {
+                val hash = ensureBcryptHash(clean)
+                writeOrUpdateConfigJson(hash, relayEnabledFlag)
+            }
+            if (wantRunning) {
+                appendLog(if (clean.isEmpty()) "Cleared local daemon password (open on 127.0.0.1:6767); restarting" else "Updated local daemon password; restarting")
+                restart(relayEnabledFlag, hostNameValue)
+            } else {
+                emitStatus(currentStatus.state, currentStatus.detail, password = clean)
+            }
+        }
+    }
+
     fun setRelayEnabled(enabled: Boolean) {
         relayEnabledFlag = enabled
         scope.launch {
             runCatching {
-                val pw = store.getOrCreateLocalDaemonPassword()
+                val pw = store.getLocalDaemonPassword()
                 val hash = ensureBcryptHash(pw)
                 writeOrUpdateConfigJson(hash, enabled)
             }
             if (wantRunning) {
-                restart(enabled)
+                restart(enabled, hostNameValue)
             } else {
                 emitStatus(currentStatus.state, currentStatus.detail, relayEnabled = enabled)
             }
@@ -186,7 +221,8 @@ class LocalPaseoDaemonManager(
                 ensureSymlinks()
 
                 emitStatus(LocalDaemonState.STARTING, "Preparing Paseo config…")
-                val password = store.getOrCreateLocalDaemonPassword()
+                writeHostNameFile()
+                val password = store.getLocalDaemonPassword()
                 val bcryptHash = ensureBcryptHash(password)
                 writeOrUpdateConfigJson(bcryptHash, relayEnabledFlag)
 
@@ -200,7 +236,7 @@ class LocalPaseoDaemonManager(
                 File(paseoHomeDir, "daemon.pid").delete()
                 File(paseoHomeDir, "daemon.lock").delete()
 
-                emitStatus(LocalDaemonState.STARTING, "Starting Paseo daemon on $LISTEN_ADDR…", password = password)
+                emitStatus(LocalDaemonState.STARTING, "Starting Paseo daemon ($hostNameValue) on $LISTEN_ADDR…", password = password)
                 val pb = ProcessBuilder(
                     nodeBin.absolutePath,
                     cliEntry.absolutePath,
@@ -216,7 +252,7 @@ class LocalPaseoDaemonManager(
                 val proc = pb.start()
                 process = proc
                 val pid = extractPid(proc)
-                appendLog("Started libnode_bin.so (pid=$pid) listening on $LISTEN_ADDR")
+                appendLog("Started libnode_bin.so (pid=$pid, host=$hostNameValue, auth=${password.isNotBlank()}) listening on $LISTEN_ADDR")
 
                 // Drain stdout/stderr concurrently so pipe buffer never blocks.
                 val readerJob = scope.launch {
@@ -231,10 +267,10 @@ class LocalPaseoDaemonManager(
                     }
                 }
 
-                // Wait up to 45s for 127.0.0.1:6767 to start accepting connections (first boot compiles plugins).
+                // Wait up to 60s for 127.0.0.1:6767 to start accepting connections (first boot compiles plugins).
                 val startedAt = System.currentTimeMillis()
                 var listening = false
-                while (wantRunning && proc.isAlive && System.currentTimeMillis() - startedAt < 45_000L) {
+                while (wantRunning && proc.isAlive && System.currentTimeMillis() - startedAt < 60_000L) {
                     if (isPortOpen("127.0.0.1", LISTEN_PORT)) {
                         listening = true
                         break
@@ -310,22 +346,62 @@ class LocalPaseoDaemonManager(
 
     private fun ensureSymlinks() {
         binDir.mkdirs()
+        localBinDir.mkdirs()
+        localShareDir.mkdirs()
         gitCoreDir.mkdirs()
         paseoHomeDir.mkdirs()
         userHomeDir.mkdirs()
         workspaceDir.mkdirs()
         tmpDir.mkdirs()
 
-        val links = listOf(
-            File(binDir, "node") to File(nativeLibDir, "libnode_bin.so"),
-            File(binDir, "npm") to File(nativeLibDir, "libnpm_bin.so"),
-            File(binDir, "npx") to File(nativeLibDir, "libnpx_bin.so"),
-            File(binDir, "paseo") to File(nativeLibDir, "libpaseo_bin.so"),
-            File(binDir, "esbuild") to File(nativeLibDir, "libesbuild.so"),
-            File(binDir, "git") to File(nativeLibDir, "libgit_bin.so"),
-            File(gitCoreDir, "git-remote-https") to File(nativeLibDir, "libgit_remote_https.so"),
-            File(gitCoreDir, "git-remote-http") to File(nativeLibDir, "libgit_remote_https.so"),
+        val toolTargets = listOf(
+            "node" to "libnode_bin.so",
+            "npm" to "libnpm_bin.so",
+            "npx" to "libnpx_bin.so",
+            "paseo" to "libpaseo_bin.so",
+            "esbuild" to "libesbuild.so",
+            "git" to "libgit_bin.so",
+            "bun" to "libbun_bin.so",
+            "rg" to "librg_bin.so",
+            "claude" to "libclaude_bin.so",
+            "codex" to "libcodex_bin.so",
+            "opencode" to "libopencode_bin.so",
+            "pi" to "libpi_bin.so",
+            "agy" to "libagy_bin.so",
+            "gem" to "libgem_bin.so",
         )
+        val links = ArrayList<Pair<File, File>>()
+        for ((name, libName) in toolTargets) {
+            val target = File(nativeLibDir, libName)
+            links.add(File(binDir, name) to target)
+            links.add(File(localBinDir, name) to target)
+        }
+        links.add(File(gitCoreDir, "git-remote-https") to File(nativeLibDir, "libgit_remote_https.so"))
+        links.add(File(gitCoreDir, "git-remote-http") to File(nativeLibDir, "libgit_remote_https.so"))
+
+        // Expose bundled Gem CLI at ~/.local/share/gem so Antigravitly detects it as installed cleanly.
+        val gemDir = File(daemonDir, "providers/gem")
+        if (gemDir.exists()) {
+            links.add(File(localShareDir, "gem") to gemDir)
+        }
+
+        // Link OpenCode's Android ARM64 native ELFs back into providers/opencode/ (targetSdk 35 W^X compliant).
+        val opencodeDir = File(daemonDir, "providers/opencode")
+        val nativeLinksFile = File(opencodeDir, ".native-links.json")
+        if (nativeLinksFile.exists()) {
+            runCatching {
+                val mapObj = JSONObject(nativeLinksFile.readText())
+                val keys = mapObj.keys()
+                while (keys.hasNext()) {
+                    val fileName = keys.next()
+                    val libName = mapObj.optString(fileName, "")
+                    if (fileName.isNotBlank() && libName.isNotBlank()) {
+                        links.add(File(opencodeDir, fileName) to File(nativeLibDir, libName))
+                    }
+                }
+            }.onFailure { Log.w(TAG, "Failed reading opencode .native-links.json: ${it.message}") }
+        }
+
         for ((link, target) in links) {
             if (!target.exists()) continue
             runCatching { link.delete() }
@@ -334,7 +410,14 @@ class LocalPaseoDaemonManager(
         }
     }
 
+    private fun writeHostNameFile() {
+        paseoHomeDir.mkdirs()
+        val clean = hostNameValue.trim().ifBlank { RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME }
+        File(paseoHomeDir, "host-name.txt").writeText("$clean\n")
+    }
+
     private fun ensureBcryptHash(password: String): String {
+        if (password.isBlank()) return ""
         val cached = store.getLocalDaemonPasswordHash()
         if (cached.startsWith("\$2") && cached.length >= 59) return cached
 
@@ -362,11 +445,13 @@ class LocalPaseoDaemonManager(
     private fun writeOrUpdateConfigJson(bcryptHash: String, relayEnabled: Boolean) {
         val configFile = File(paseoHomeDir, "config.json")
         val existingJson = if (configFile.exists()) runCatching { configFile.readText() }.getOrNull() else null
+        val antigravitlyDir = File(daemonDir, "plugins/antigravitly")
         val updated = buildConfigJson(
             existingJson = existingJson,
             bcryptHash = bcryptHash,
             relayEnabled = relayEnabled,
             ringlyPluginPath = File(daemonDir, "plugins/ringly").absolutePath,
+            antigravitlyPluginPath = if (antigravitlyDir.exists()) antigravitlyDir.absolutePath else "",
         )
         val tmp = File(paseoHomeDir, "config.json.tmp")
         tmp.writeText(updated)
@@ -380,6 +465,7 @@ class LocalPaseoDaemonManager(
         env["RINGLY_DAEMON_DIR"] = daemonDir.absolutePath
         env["ESBUILD_BINARY_PATH"] = File(nativeLibDir, "libesbuild.so").absolutePath
         env["PASEO_HOME"] = paseoHomeDir.absolutePath
+        env["PASEO_HOST_NAME"] = hostNameValue
         env["HOME"] = userHomeDir.absolutePath
         env["XDG_CONFIG_HOME"] = File(userHomeDir, ".config").absolutePath
         env["XDG_DATA_HOME"] = File(userHomeDir, ".local/share").absolutePath
@@ -392,9 +478,14 @@ class LocalPaseoDaemonManager(
         env["GIT_SSL_CAINFO"] = certPath
         env["GIT_EXEC_PATH"] = gitCoreDir.absolutePath
         env["GIT_TEMPLATE_DIR"] = File(daemonDir, "git-templates").absolutePath
-        env["PATH"] = "${binDir.absolutePath}:/system/bin:/vendor/bin"
+        env["ANTIGRAVITLY_GEM_BIN"] = File(binDir, "gem").absolutePath
+        env["ANTIGRAVITLY_NODE_BIN"] = File(binDir, "node").absolutePath
+        env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+        env["OPENCODE_PTY_SOCKET_DIR"] = tmpDir.absolutePath
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+        env["PATH"] = "${binDir.absolutePath}:${localBinDir.absolutePath}:/system/bin:/vendor/bin"
         env["SHELL"] = "/system/bin/sh"
-        env["NODE_OPTIONS"] = "--max-old-space-size=512"
+        env["NODE_OPTIONS"] = "--max-old-space-size=768"
     }
 
     private fun destroyProcess() {
@@ -433,7 +524,7 @@ class LocalPaseoDaemonManager(
     private fun emitStatus(
         state: LocalDaemonState,
         detail: String,
-        password: String = currentStatus.password.ifBlank { store.getLocalDaemonPassword() },
+        password: String = store.getLocalDaemonPassword(),
         relayEnabled: Boolean = relayEnabledFlag,
         pairingUrl: String = currentStatus.pairingUrl,
         pid: Long = currentStatus.pid,
@@ -469,14 +560,27 @@ class LocalPaseoDaemonManager(
             bcryptHash: String,
             relayEnabled: Boolean,
             ringlyPluginPath: String,
+            antigravitlyPluginPath: String = "",
         ): String {
             val root = existingJson?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
 
             val daemon = root.optJSONObject("daemon") ?: JSONObject()
             daemon.put("listen", LISTEN_ADDR)
-            val auth = daemon.optJSONObject("auth") ?: JSONObject()
-            auth.put("password", bcryptHash)
-            daemon.put("auth", auth)
+            if (bcryptHash.isNotBlank()) {
+                val auth = daemon.optJSONObject("auth") ?: JSONObject()
+                auth.put("password", bcryptHash)
+                daemon.put("auth", auth)
+            } else {
+                val existingAuth = daemon.optJSONObject("auth")
+                if (existingAuth != null) {
+                    existingAuth.remove("password")
+                    if (existingAuth.length() == 0) {
+                        daemon.remove("auth")
+                    } else {
+                        daemon.put("auth", existingAuth)
+                    }
+                }
+            }
             val relay = daemon.optJSONObject("relay") ?: JSONObject()
             relay.put("enabled", relayEnabled)
             daemon.put("relay", relay)
@@ -498,6 +602,15 @@ class LocalPaseoDaemonManager(
                     .put("path", ringlyPluginPath)
                     .put("enabled", true),
             )
+            if (antigravitlyPluginPath.isNotBlank()) {
+                plugins.put(
+                    "antigravitly",
+                    JSONObject()
+                        .put("source", "directory")
+                        .put("path", antigravitlyPluginPath)
+                        .put("enabled", true),
+                )
+            }
             root.put("plugins", plugins)
 
             return root.toString(2) + "\n"

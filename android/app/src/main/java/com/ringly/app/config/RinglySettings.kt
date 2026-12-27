@@ -10,7 +10,6 @@ import androidx.security.crypto.MasterKey
 import com.ringly.app.daemon.LocalPaseoDaemonManager
 import org.json.JSONArray
 import org.json.JSONObject
-import java.security.SecureRandom
 import java.util.UUID
 
 enum class SpeakPolicy(val id: String, val label: String) {
@@ -271,27 +270,41 @@ class RinglySettingsStore(private val context: Context) {
         return "This Phone"
     }
 
-    fun getLocalDaemonPassword(): String = securePrefs.getString(KEY_LOCAL_DAEMON_PASSWORD, "").orEmpty()
-
-    fun getOrCreateLocalDaemonPassword(): String {
-        val existing = getLocalDaemonPassword()
-        if (existing.isNotBlank()) return existing
-        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
-        val rng = SecureRandom()
-        val pw = buildString(20) {
-            repeat(20) { append(alphabet[rng.nextInt(alphabet.length)]) }
+    fun getLocalDaemonPassword(): String {
+        // Default is empty (no password required). Clear any legacy auto-generated v2.0.x password
+        // unless the user explicitly saved a custom password in the On-Phone Paseo Daemon card.
+        if (!plainPrefs.getBoolean(KEY_LOCAL_DAEMON_PASSWORD_CUSTOM, false)) {
+            if (securePrefs.contains(KEY_LOCAL_DAEMON_PASSWORD) || securePrefs.contains(KEY_LOCAL_DAEMON_PASSWORD_HASH)) {
+                securePrefs.edit()
+                    .remove(KEY_LOCAL_DAEMON_PASSWORD)
+                    .remove(KEY_LOCAL_DAEMON_PASSWORD_HASH)
+                    .apply()
+            }
+            return ""
         }
-        securePrefs.edit()
-            .putString(KEY_LOCAL_DAEMON_PASSWORD, pw)
-            .remove(KEY_LOCAL_DAEMON_PASSWORD_HASH)
-            .apply()
-        return pw
+        return securePrefs.getString(KEY_LOCAL_DAEMON_PASSWORD, "").orEmpty()
+    }
+
+    fun setLocalDaemonPassword(password: String) {
+        val clean = password.trim()
+        plainPrefs.edit().putBoolean(KEY_LOCAL_DAEMON_PASSWORD_CUSTOM, true).apply()
+        val edit = securePrefs.edit().remove(KEY_LOCAL_DAEMON_PASSWORD_HASH)
+        if (clean.isEmpty()) {
+            edit.remove(KEY_LOCAL_DAEMON_PASSWORD)
+        } else {
+            edit.putString(KEY_LOCAL_DAEMON_PASSWORD, clean)
+        }
+        edit.apply()
     }
 
     fun getLocalDaemonPasswordHash(): String = securePrefs.getString(KEY_LOCAL_DAEMON_PASSWORD_HASH, "").orEmpty()
 
     fun saveLocalDaemonPasswordHash(hash: String) {
-        securePrefs.edit().putString(KEY_LOCAL_DAEMON_PASSWORD_HASH, hash).apply()
+        if (hash.isBlank()) {
+            securePrefs.edit().remove(KEY_LOCAL_DAEMON_PASSWORD_HASH).apply()
+        } else {
+            securePrefs.edit().putString(KEY_LOCAL_DAEMON_PASSWORD_HASH, hash).apply()
+        }
     }
 
     fun load(): PlatformSettings {
@@ -301,7 +314,7 @@ class RinglySettingsStore(private val context: Context) {
             plainPrefs.getInt(KEY_HR_INTERVAL, 60)
         }
 
-        val localPassword = getOrCreateLocalDaemonPassword()
+        val localPassword = getLocalDaemonPassword()
         var hosts = loadHostsInternal(localPassword)
         if (hosts.isEmpty()) {
             // Migrate legacy single-host Paseo settings into Host #1 + add built-in phone daemon ("Local") as Host #2.
@@ -408,7 +421,7 @@ class RinglySettingsStore(private val context: Context) {
     }
 
     fun save(settings: PlatformSettings) {
-        val localPassword = getOrCreateLocalDaemonPassword()
+        val localPassword = getLocalDaemonPassword()
         val normalizedHosts = settings.paseoHosts.map { host ->
             if (host.isLocalDaemon) {
                 host.copy(
@@ -524,6 +537,7 @@ class RinglySettingsStore(private val context: Context) {
         private const val KEY_LOCAL_DAEMON_RELAY = "local_daemon_relay"
         private const val KEY_LOCAL_DAEMON_PASSWORD = "local_daemon_password"
         private const val KEY_LOCAL_DAEMON_PASSWORD_HASH = "local_daemon_password_hash"
+        private const val KEY_LOCAL_DAEMON_PASSWORD_CUSTOM = "local_daemon_password_custom"
 
         // Legacy single-host keys kept for automatic one-time migration
         private const val KEY_PASEO_URL = "paseo_pairing_url"

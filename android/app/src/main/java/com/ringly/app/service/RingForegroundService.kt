@@ -628,13 +628,15 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val hidStarted = hidMonitor.start()
 
         val loaded = store.load()
+        val initialLocalName = loaded.paseoHosts.firstOrNull { it.isLocalDaemon }?.name
+            ?: RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME
         updateState {
             copy(
                 settings = loaded,
                 localDaemonStatus = LocalDaemonStatus(
                     state = if (loaded.localDaemonEnabled) LocalDaemonState.STARTING else LocalDaemonState.STOPPED,
                     detail = if (loaded.localDaemonEnabled) "Starting…" else "Stopped",
-                    password = store.getOrCreateLocalDaemonPassword(),
+                    password = store.getLocalDaemonPassword(),
                     relayEnabled = loaded.localDaemonRelayEnabled,
                 ),
                 physicalTapCaptureActive = hidStarted,
@@ -693,7 +695,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
 
         if (loaded.localDaemonEnabled) {
-            localDaemon.start(loaded.localDaemonRelayEnabled)
+            localDaemon.start(loaded.localDaemonRelayEnabled, initialLocalName)
         }
         connectAllConfiguredHosts()
         ble.connectBestRing(savedAddr)
@@ -990,7 +992,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         if (stamped.localDaemonEnabled != prev.localDaemonEnabled) {
             val localHost = stamped.paseoHosts.firstOrNull { it.isLocalDaemon }
             if (stamped.localDaemonEnabled) {
-                localDaemon.start(stamped.localDaemonRelayEnabled)
+                localDaemon.start(
+                    stamped.localDaemonRelayEnabled,
+                    localHost?.name ?: RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME,
+                )
                 if (localHost != null) endpointChangedIds.add(localHost.id)
             } else {
                 localDaemon.stop()
@@ -1100,13 +1105,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 return
             }
             if (!localDaemon.isRunning()) {
-                localDaemon.start(cfg.localDaemonRelayEnabled)
+                localDaemon.start(cfg.localDaemonRelayEnabled, host.name)
                 updateHostRuntimeState(host.id) {
                     copy(relayState = "connecting", relayDetail = "Starting local Paseo daemon…")
                 }
                 return
             }
-            val pw = store.getOrCreateLocalDaemonPassword()
+            val pw = store.getLocalDaemonPassword()
             relay.connect(
                 hostId = host.id,
                 pairingUrlOrEndpoint = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
@@ -1205,14 +1210,19 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val cur = currentState().settings
         val trimmedName = name.trim()
         var endpointChanged = false
+        var newLocalHostName: String? = null
         val updated = cur.paseoHosts.map { h ->
             if (h.id != hostId) {
                 h
             } else if (h.isLocalDaemon) {
                 val resolvedName = trimmedName.ifBlank { RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME }
+                if (resolvedName != h.name) {
+                    newLocalHostName = resolvedName
+                }
                 h.copy(
                     name = resolvedName,
                     userRenamed = trimmedName.isNotBlank() && resolvedName != RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME,
+                    discoveredHostname = resolvedName,
                 )
             } else {
                 val cleanUrl = pairingUrl.trim()
@@ -1235,7 +1245,25 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             syncToPaseo = false,
             reconnectHostIds = if (endpointChanged) setOf(hostId) else emptySet(),
         )
+        newLocalHostName?.let { localName ->
+            relay.disconnect(hostId)
+            localDaemon.setHostName(localName)
+        }
         scheduleHealthSync()
+    }
+
+    fun setLocalDaemonPassword(password: String) {
+        val clean = password.trim()
+        store.setLocalDaemonPassword(clean)
+        val cur = currentState().settings
+        val localHost = cur.paseoHosts.firstOrNull { it.isLocalDaemon }
+        if (localHost != null) {
+            val next = cur.withHostUpdated(localHost.id) { it.copy(password = clean) }
+            store.save(next)
+            updateState { copy(settings = next).withProjectedActiveHost() }
+            relay.disconnect(localHost.id)
+        }
+        localDaemon.setPassword(clean)
     }
 
     fun deletePaseoHost(hostId: String): Boolean {
@@ -1266,10 +1294,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     fun restartLocalDaemon() {
         val cfg = currentState().settings
+        val localName = cfg.paseoHosts.firstOrNull { it.isLocalDaemon }?.name
+            ?: RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME
         if (!cfg.localDaemonEnabled) {
             setLocalDaemonEnabled(true)
         } else {
-            localDaemon.restart(cfg.localDaemonRelayEnabled)
+            localDaemon.restart(cfg.localDaemonRelayEnabled, localName)
         }
     }
 

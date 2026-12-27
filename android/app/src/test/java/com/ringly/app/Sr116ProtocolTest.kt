@@ -167,6 +167,7 @@ class Sr116ProtocolTest {
             bcryptHash = "\$2a\$08\$abcdefghijklmnopqrstuv1234567890123456789012345678901",
             relayEnabled = true,
             ringlyPluginPath = "/data/user/0/com.ringly.app/files/paseo-daemon/plugins/ringly",
+            antigravitlyPluginPath = "/data/user/0/com.ringly.app/files/paseo-daemon/plugins/antigravitly",
         )
         val out = JSONObject(outStr)
 
@@ -185,6 +186,22 @@ class Sr116ProtocolTest {
             plugins.getJSONObject("ringly").getString("path"),
         )
         assertTrue(plugins.getJSONObject("ringly").getBoolean("enabled"))
+        assertEquals("directory", plugins.getJSONObject("antigravitly").getString("source"))
+        assertTrue(plugins.getJSONObject("antigravitly").getBoolean("enabled"))
+
+        // Empty bcryptHash removes daemon.auth.password so local daemon runs without password
+        val openStr = LocalPaseoDaemonManager.buildConfigJson(
+            existingJson = outStr,
+            bcryptHash = "",
+            relayEnabled = false,
+            ringlyPluginPath = "/data/user/0/com.ringly.app/files/paseo-daemon/plugins/ringly",
+            antigravitlyPluginPath = "/data/user/0/com.ringly.app/files/paseo-daemon/plugins/antigravitly",
+        )
+        val open = JSONObject(openStr)
+        assertFalse(open.getJSONObject("daemon").has("auth"))
+        assertFalse(open.getJSONObject("daemon").getJSONObject("relay").getBoolean("enabled"))
+        assertTrue(open.getJSONObject("plugins").has("custom-plugin"))
+        assertTrue(open.getJSONObject("plugins").has("antigravitly"))
     }
 
     @Test
@@ -203,7 +220,16 @@ class Sr116ProtocolTest {
             assertTrue(java.io.File(tmpOut, "node_modules/bcryptjs/package.json").exists())
             assertTrue(java.io.File(tmpOut, "npm/bin/npm-cli.js").exists())
             assertTrue(java.io.File(tmpOut, "plugins/ringly/paseo-plugin.json").exists())
+            assertTrue(java.io.File(tmpOut, "plugins/antigravitly/paseo-plugin.json").exists())
+            assertTrue(java.io.File(tmpOut, "providers/claude/cli.js").exists())
+            assertTrue(java.io.File(tmpOut, "providers/pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js").exists())
+            assertTrue(java.io.File(tmpOut, "providers/gem/bin/gem.mjs").exists())
+            assertTrue(java.io.File(tmpOut, "providers/opencode/index.js").exists())
+            assertTrue(java.io.File(tmpOut, "providers/opencode/.native-links.json").exists())
             assertTrue(java.io.File(tmpOut, "cert.pem").exists())
+            val hostNameJs = java.io.File(tmpOut, "node_modules/@getpaseo/server/dist/server/server/host-name.js").readText()
+            assertTrue(hostNameJs.contains("host-name.txt"))
+            assertTrue(hostNameJs.contains("\"Local\""))
         } finally {
             tmpOut.deleteRecursively()
         }

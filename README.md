@@ -19,7 +19,7 @@
 
 ## Highlights
 
-- **Embedded On-Phone Paseo Daemon (`127.0.0.1:6767`):** Ringly runs a full `@getpaseo/server` daemon directly on Android ARM64 (bundled Node 24 LTS, esbuild, Git, npm, and pre-installed `ringly` plugin) so the unmodified official Paseo Android app connects straight to your phone as a local Paseo host (or remotely via optional Paseo Relay).
+- **Embedded On-Phone Paseo Daemon (`127.0.0.1:6767`):** Ringly runs a full `@getpaseo/server` daemon directly on Android ARM64 (bundled Node 24 LTS, Bun, esbuild, Git, Ripgrep, npm, and pre-installed `ringly` + `antigravitly` plugins) with **all 6 agent providers pre-installed** (**Claude**, **Codex**, **OpenCode**, **Pi**, **Antigravity (`agy`)**, and **Gem CLI**). Defaults to hostname **Local** (renaming in Ringly updates Paseo's daemon hostname too) and **no password required** (optional custom password box with inline copy icon).
 - **Unlimited Simultaneous Paseo Hosts:** Configure and stay connected to as many Paseo hosts as you like simultaneously — remote hosts auto-pull their real Paseo hostname on connect, the on-phone daemon defaults to **Local** (custom-renamable), and selecting a host instantly picks the ring Hold-to-Talk target without disconnecting the others.
 - **`Switch Paseo Host` Ring Tap Action:** Assign `Switch Paseo Host` to any tap (`1×`–`4×`, `Hold Start`, `Hold End`) to cycle hosts hands-free. Every switch announces the new host **visually on screen** (floating Saturn flash pill with overlay permission, or Toast fallback) and **aloud via TTS** respecting your Voice Output Routing policy.
 - **Smart Audio I/O Priority:** Reorder microphone fallback (**Smart Ring Mic → Earbuds Mic [verified mic detection] → Phone Mic**) and voice output routing (**Earbuds Only**, **Always with Speaker fallback**, or **Never**), supporting Italian and English.
@@ -55,8 +55,8 @@ paseo plugin install github:iolmoapp/ringly:plugin --ref main
 
 1. Download the latest **`Ringly-v*.apk`** from [GitHub Releases](https://github.com/iolmoapp/ringly/releases/latest) (Android 8.0+ / API 26+, ARM64).
 2. Open **Ringly**, grant Bluetooth, Microphone, and Notification permissions, and let it connect to your `SR116` smart ring.
-3. Under **Platforms → On-Phone Paseo Daemon**, copy `127.0.0.1:6767` and the generated password into the official Paseo Android app (`Add Host → Direct`), or enable Paseo Relay for a pairing link.
-4. Under **Platforms → Paseo Hosts**, paste your Mac's Paseo pairing URL on the **Mac** host (or tap **+ Add Host** for additional hosts).
+3. Under **Platforms → On-Phone Paseo Daemon**, tap **Copy Address** (`127.0.0.1:6767`) and **Open Paseo** → `Add Host → Direct` (no password required unless you enter one in the optional password box), or enable Paseo Relay for a pairing link.
+4. Under **Platforms → Paseo Hosts**, paste your Mac's Paseo pairing URL on the remote host (auto-pulls real hostname on connect) or tap **+ Add Host** for additional hosts.
 5. *(Optional)* Assign **Switch Paseo Host** to any tap in **Settings** (and optionally tap **Grant** on **Host Switch Flash Banner Overlay** for the floating pill over other apps).
 6. *(Optional, for global background 1×–3× physical tap capture without AccessibilityService)* Grant `READ_LOGS` **once** (persists across reboots and in-place updates):
    - **No PC (Shizuku):** Start [Shizuku](https://shizuku.rikka.app/) via Wireless Debugging, open **Ringly → Settings → SR116 Ring Hardware**, and tap **Grant via Shizuku**. *(Once granted, Shizuku does not need to stay running after reboot.)*

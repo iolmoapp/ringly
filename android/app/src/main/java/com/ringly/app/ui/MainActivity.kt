@@ -899,7 +899,7 @@ class MainActivity : AppCompatActivity() {
                 VoicePlatformId.PHONE_ASSISTANT -> {
                     card.addView(
                         TextView(this).apply {
-                            text = "Launches your phone's default Assistant via ACTION_ASSIST (Android Digital Assistant Role). Grant Overlay + HyperOS background pop-up permission once for instant launch from your ring."
+                            text = "Launches your phone's default Assistant overlay (Gemini) via Activity.showAssist(). Uses earbuds or phone mic via Android/Google Voice settings and submits when you pause speaking. For Smart Ring mic + release-to-send, use Paseo Relay or Gemini API."
                             textSize = 12f
                             setTextColor(COLOR_MUTED)
                             setPadding(0, dp(8), 0, dp(10))
@@ -923,63 +923,6 @@ class MainActivity : AppCompatActivity() {
                         weightLp(1f),
                     )
                     card.addView(asstBtns)
-
-                    // Round 2 A/B test matrix (Assistant 1..12: showAssist, trampoline, LocalVoiceInteraction, Google intents, OPA deeplinks, Shizuku keyevents).
-                    card.addView(
-                        TextView(this).apply {
-                            text = "TEST TRIGGERS — ROUND 2 (TAP EACH)"
-                            textSize = 10.5f
-                            setTextColor(COLOR_CYAN)
-                            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                            letterSpacing = 0.08f
-                            setPadding(dp(2), dp(12), dp(2), dp(2))
-                        },
-                    )
-                    card.addView(
-                        TextView(this).apply {
-                            text = RingForegroundService.instance?.describeActiveAssistant()
-                                ?: run {
-                                    val v = runCatching {
-                                        Settings.Secure.getString(contentResolver, "voice_interaction_service")
-                                    }.getOrNull().orEmpty()
-                                    if (v.isBlank()) "VIS: checking…" else "VIS: ${v.substringBefore('/')} / ${v.substringAfterLast('.')}"
-                                }
-                            textSize = 11f
-                            setTextColor(COLOR_MUTED)
-                            setPadding(dp(2), 0, dp(2), dp(6))
-                        },
-                    )
-                    for (rowIdx in 0 until 6) {
-                        val r = LinearLayout(this).apply {
-                            orientation = LinearLayout.HORIZONTAL
-                            layoutParams = marginLp(top = if (rowIdx == 0) 2 else 6)
-                        }
-                        val leftNum = rowIdx * 2 + 1
-                        val rightNum = rowIdx * 2 + 2
-                        r.addView(
-                            makeSecondaryButton("Assistant $leftNum") {
-                                val res = RingForegroundService.instance?.launchAssistantTestVariant(
-                                    variant = leftNum,
-                                    callerActivity = this,
-                                    onAsyncResult = { toast(it) },
-                                ) ?: "Service not ready"
-                                toast(res)
-                            }.apply { textSize = 12.5f },
-                            weightLp(1f, right = 6),
-                        )
-                        r.addView(
-                            makeSecondaryButton("Assistant $rightNum") {
-                                val res = RingForegroundService.instance?.launchAssistantTestVariant(
-                                    variant = rightNum,
-                                    callerActivity = this,
-                                    onAsyncResult = { toast(it) },
-                                ) ?: "Service not ready"
-                                toast(res)
-                            }.apply { textSize = 12.5f },
-                            weightLp(1f),
-                        )
-                        card.addView(r)
-                    }
                 }
 
                 VoicePlatformId.TASKER_INTENT -> {

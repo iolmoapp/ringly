@@ -1986,9 +1986,9 @@ export function createRinglyScreen(
                       {plat === "phone_assistant" && (
                         <View style={{ marginTop: 8, gap: 10 }}>
                           <Text style={{ color: C_MUTED, fontSize: 12 }}>
-                            Launches your phone's default Assistant (Gemini / Google via ACTION_WEB_SEARCH &amp;
-                            ACTION_ASSIST). Grant Overlay + HyperOS background pop-up permission once on your phone
-                            for instant launch from your ring.
+                            Launches your phone's default Assistant overlay (Gemini) via Activity.showAssist(). Uses
+                            earbuds or phone mic via Android/Google Voice settings and submits when you pause speaking.
+                            For Smart Ring mic + release-to-send, use Paseo Relay or Gemini API.
                           </Text>
                           <View style={{ flexDirection: "row", gap: 8 }}>
                             <Pressable

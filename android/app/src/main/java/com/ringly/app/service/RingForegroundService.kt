@@ -53,9 +53,6 @@ import com.ringly.app.config.PlatformSettings
 import com.ringly.app.config.RinglySettingsStore
 import com.ringly.app.config.SpeakPolicy
 import com.ringly.app.config.TtsEngineMode
-import com.ringly.app.daemon.LocalDaemonState
-import com.ringly.app.daemon.LocalDaemonStatus
-import com.ringly.app.daemon.LocalPaseoDaemonManager
 import com.ringly.app.health.CombinedVitalRecord
 import com.ringly.app.health.HealthConnectExporter
 import com.ringly.app.health.HealthRepository
@@ -121,7 +118,6 @@ data class RinglyUiState(
     ),
     val paseoAccounts: List<PaseoAccountOption> = emptyList(),
     val paseoProjects: List<PaseoProjectOption> = listOf(PaseoProjectOption("root", "/", "/")),
-    val localDaemonStatus: LocalDaemonStatus = LocalDaemonStatus(),
     val settings: PlatformSettings = PlatformSettings(),
     val pttActive: Boolean = false,
     val pttStatusText: String = "Ready — hold ring button to speak",
@@ -171,7 +167,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private lateinit var ble: Sr116BleManager
     private lateinit var audio: AudioController
     private lateinit var relay: PaseoRelayBridge
-    private lateinit var localDaemon: LocalPaseoDaemonManager
     private lateinit var health: HealthRepository
     private lateinit var hidMonitor: RingHidTapMonitor
     private lateinit var audioManager: AudioManager
@@ -236,8 +231,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private val spo2SessionSamples = ArrayList<Int>()
     private var isForegroundActive = false
 
-    private fun shouldKeepForegroundAlive(): Boolean =
-        currentState().ringConnected || currentState().settings.localDaemonEnabled
+    private fun shouldKeepForegroundAlive(): Boolean = currentState().ringConnected
 
     private val offlineDismissRunnable = Runnable {
         connectingGraceActive = false
@@ -602,17 +596,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         ble = Sr116BleManager(this, this)
         relay = PaseoRelayBridge(this, this)
         relay.initialize()
-        localDaemon = LocalPaseoDaemonManager(this, store) { daemonStatus ->
-            val prevState = currentState().localDaemonStatus.state
-            updateState { copy(localDaemonStatus = daemonStatus) }
-            refreshNotification()
-            if (daemonStatus.state == LocalDaemonState.RUNNING && prevState != LocalDaemonState.RUNNING) {
-                val localHost = currentState().settings.paseoHosts.firstOrNull { it.isLocalDaemon }
-                if (localHost != null && !relay.isConnected(localHost.id)) {
-                    mainHandler.post { connectHost(localHost) }
-                }
-            }
-        }
 
         hidMonitor = RingHidTapMonitor(
             context = this,
@@ -628,17 +611,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val hidStarted = hidMonitor.start()
 
         val loaded = store.load()
-        val initialLocalName = loaded.paseoHosts.firstOrNull { it.isLocalDaemon }?.name
-            ?: RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME
         updateState {
             copy(
                 settings = loaded,
-                localDaemonStatus = LocalDaemonStatus(
-                    state = if (loaded.localDaemonEnabled) LocalDaemonState.STARTING else LocalDaemonState.STOPPED,
-                    detail = if (loaded.localDaemonEnabled) "Starting…" else "Stopped",
-                    password = store.getLocalDaemonPassword(),
-                    relayEnabled = loaded.localDaemonRelayEnabled,
-                ),
                 physicalTapCaptureActive = hidStarted,
                 batteryUnrestricted = queryBatteryUnrestricted(),
                 autostartConfigured = store.getAutostartConfigured(),
@@ -682,21 +657,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
         ensureNotificationChannels()
         val savedAddr = store.getRingAddress()
-        if (!savedAddr.isNullOrBlank() || loaded.localDaemonEnabled) {
-            connectingGraceActive = !loaded.localDaemonEnabled
+        if (!savedAddr.isNullOrBlank()) {
+            connectingGraceActive = true
             startForegroundCompat(forceNotify = true)
             mainHandler.removeCallbacks(offlineDismissRunnable)
-            if (!loaded.localDaemonEnabled) {
-                mainHandler.postDelayed(offlineDismissRunnable, 8_000L)
-            } else {
-                mainHandler.removeCallbacks(notificationWatchdogRunnable)
-                mainHandler.postDelayed(notificationWatchdogRunnable, NOTIFICATION_WATCHDOG_MS)
-            }
+            mainHandler.postDelayed(offlineDismissRunnable, 8_000L)
         }
 
-        if (loaded.localDaemonEnabled) {
-            localDaemon.start(loaded.localDaemonRelayEnabled, initialLocalName)
-        }
         connectAllConfiguredHosts()
         ble.connectBestRing(savedAddr)
         reschedulePeriodicMonitors()
@@ -736,14 +703,11 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 val url = intent.getStringExtra(EXTRA_URL)?.trim().orEmpty()
                 if (url.isNotEmpty()) {
                     val cur = currentState().settings
-                    val active = cur.activeHost()
-                    if (!active.isLocalDaemon) {
-                        updateSettings(
-                            cur.withActiveHostUpdated { it.copy(pairingUrl = url) },
-                            reconnectRelay = true,
-                            syncToPaseo = false,
-                        )
-                    }
+                    updateSettings(
+                        cur.withActiveHostUpdated { it.copy(pairingUrl = url) },
+                        reconnectRelay = true,
+                        syncToPaseo = false,
+                    )
                 }
             }
             ACTION_SET_PASEO_CONFIG -> {
@@ -857,7 +821,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         ble.disconnect(permanent = true)
         audio.release()
         relay.release()
-        localDaemon.release()
         if (shouldRecover) {
             scheduleServiceRecoveryAlarm(1_800L)
         }
@@ -989,27 +952,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             ).withProjectedActiveHost()
         }
 
-        if (stamped.localDaemonEnabled != prev.localDaemonEnabled) {
-            val localHost = stamped.paseoHosts.firstOrNull { it.isLocalDaemon }
-            if (stamped.localDaemonEnabled) {
-                localDaemon.start(
-                    stamped.localDaemonRelayEnabled,
-                    localHost?.name ?: RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME,
-                )
-                if (localHost != null) endpointChangedIds.add(localHost.id)
-            } else {
-                localDaemon.stop()
-                if (localHost != null) {
-                    relay.disconnect(localHost.id)
-                    updateHostRuntimeState(localHost.id) {
-                        copy(relayState = "disconnected", relayDetail = "Local Paseo daemon is stopped")
-                    }
-                }
-            }
-        } else if (stamped.localDaemonRelayEnabled != prev.localDaemonRelayEnabled) {
-            localDaemon.setRelayEnabled(stamped.localDaemonRelayEnabled)
-        }
-
         if (syncToPaseo) {
             pushSettingsToAllConnectedHosts(stamped, excludeHostIds = endpointChangedIds, force = false)
         }
@@ -1095,44 +1037,19 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     }
 
     private fun connectHost(host: PaseoHostProfile) {
-        val cfg = currentState().settings
-        if (host.isLocalDaemon) {
-            if (!cfg.localDaemonEnabled) {
-                relay.disconnect(host.id)
-                updateHostRuntimeState(host.id) {
-                    copy(relayState = "disconnected", relayDetail = "Local Paseo daemon is stopped")
-                }
-                return
+        val url = host.pairingUrl.trim()
+        if (url.isBlank()) {
+            relay.disconnect(host.id)
+            updateHostRuntimeState(host.id) {
+                copy(relayState = "disconnected", relayDetail = "Paste pairing URL")
             }
-            if (!localDaemon.isRunning()) {
-                localDaemon.start(cfg.localDaemonRelayEnabled, host.name)
-                updateHostRuntimeState(host.id) {
-                    copy(relayState = "connecting", relayDetail = "Starting local Paseo daemon…")
-                }
-                return
-            }
-            val pw = store.getLocalDaemonPassword()
+        } else {
             relay.connect(
                 hostId = host.id,
-                pairingUrlOrEndpoint = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
-                clientId = "ringly-android-local",
-                password = pw,
+                pairingUrlOrEndpoint = url,
+                clientId = "ringly-android-${host.id}",
+                password = host.password.trim(),
             )
-        } else {
-            val url = host.pairingUrl.trim()
-            if (url.isBlank()) {
-                relay.disconnect(host.id)
-                updateHostRuntimeState(host.id) {
-                    copy(relayState = "disconnected", relayDetail = "Paste pairing URL")
-                }
-            } else {
-                relay.connect(
-                    hostId = host.id,
-                    pairingUrlOrEndpoint = url,
-                    clientId = "ringly-android-${host.id}",
-                    password = host.password.trim(),
-                )
-            }
         }
     }
 
@@ -1149,7 +1066,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     fun reconnectRelay() = connectPaseoHost(currentState().settings.activeHost().id)
     fun refreshPaseoModels(hostId: String = currentState().settings.activeHost().id) = relay.refreshModels(hostId)
 
-    // --- Multi-Host Paseo Management & Embedded Phone Daemon Controls ---
+    // --- Multi-Host Paseo Management ---
 
     /**
      * Selects the active Paseo host for Hold-to-Talk WITHOUT disconnecting any other host.
@@ -1158,13 +1075,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     fun selectPaseoHost(hostId: String, announce: Boolean = false) {
         val cur = currentState().settings
         val target = cur.paseoHosts.firstOrNull { it.id == hostId } ?: return
-        var next = cur.copy(activePaseoHostId = target.id)
-        if (target.isLocalDaemon && !next.localDaemonEnabled) {
-            next = next.copy(localDaemonEnabled = true)
-        }
+        val next = cur.copy(activePaseoHostId = target.id)
         val needConnect = !relay.isConnected(target.id) &&
             currentState().stateForHost(target.id).relayState != "connecting" &&
-            (target.isLocalDaemon || target.pairingUrl.isNotBlank())
+            target.pairingUrl.isNotBlank()
         updateSettings(
             next = next,
             reconnectRelay = false,
@@ -1190,7 +1104,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             name = if (hasCustomName) trimmedName else "Paseo Host",
             pairingUrl = pairingUrl.trim(),
             password = password.trim(),
-            isLocalDaemon = false,
             userRenamed = hasCustomName,
         )
         val cur = currentState().settings
@@ -1210,20 +1123,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val cur = currentState().settings
         val trimmedName = name.trim()
         var endpointChanged = false
-        var newLocalHostName: String? = null
         val updated = cur.paseoHosts.map { h ->
             if (h.id != hostId) {
                 h
-            } else if (h.isLocalDaemon) {
-                val resolvedName = trimmedName.ifBlank { RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME }
-                if (resolvedName != h.name) {
-                    newLocalHostName = resolvedName
-                }
-                h.copy(
-                    name = resolvedName,
-                    userRenamed = trimmedName.isNotBlank() && resolvedName != RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME,
-                    discoveredHostname = resolvedName,
-                )
             } else {
                 val cleanUrl = pairingUrl.trim()
                 val cleanPw = password.trim()
@@ -1245,31 +1147,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             syncToPaseo = false,
             reconnectHostIds = if (endpointChanged) setOf(hostId) else emptySet(),
         )
-        newLocalHostName?.let { localName ->
-            relay.disconnect(hostId)
-            localDaemon.setHostName(localName)
-        }
         scheduleHealthSync()
-    }
-
-    fun setLocalDaemonPassword(password: String) {
-        val clean = password.trim()
-        store.setLocalDaemonPassword(clean)
-        val cur = currentState().settings
-        val localHost = cur.paseoHosts.firstOrNull { it.isLocalDaemon }
-        if (localHost != null) {
-            val next = cur.withHostUpdated(localHost.id) { it.copy(password = clean) }
-            store.save(next)
-            updateState { copy(settings = next).withProjectedActiveHost() }
-            relay.disconnect(localHost.id)
-        }
-        localDaemon.setPassword(clean)
     }
 
     fun deletePaseoHost(hostId: String): Boolean {
         val cur = currentState().settings
-        val target = cur.paseoHosts.firstOrNull { it.id == hostId } ?: return false
-        if (target.isLocalDaemon || cur.paseoHosts.size <= 1) return false
+        if (cur.paseoHosts.size <= 1 || cur.paseoHosts.none { it.id == hostId }) return false
         relay.disconnect(hostId)
         store.deleteHostSecrets(hostId)
         val remaining = cur.paseoHosts.filterNot { it.id == hostId }
@@ -1284,38 +1167,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         return true
     }
 
-    fun setLocalDaemonEnabled(enabled: Boolean) {
-        updateSettings(currentState().settings.copy(localDaemonEnabled = enabled), reconnectRelay = false, syncToPaseo = false)
-    }
-
-    fun setLocalDaemonRelayEnabled(enabled: Boolean) {
-        updateSettings(currentState().settings.copy(localDaemonRelayEnabled = enabled), reconnectRelay = false, syncToPaseo = false)
-    }
-
-    fun restartLocalDaemon() {
-        val cfg = currentState().settings
-        val localName = cfg.paseoHosts.firstOrNull { it.isLocalDaemon }?.name
-            ?: RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME
-        if (!cfg.localDaemonEnabled) {
-            setLocalDaemonEnabled(true)
-        } else {
-            localDaemon.restart(cfg.localDaemonRelayEnabled, localName)
-        }
-    }
-
-    fun fetchLocalDaemonPairingLink(onResult: (String, String?) -> Unit) {
-        localDaemon.fetchPairingLink { url, err ->
-            mainHandler.post { onResult(url, err) }
-        }
-    }
-
     private fun announceHostSwitch(host: PaseoHostProfile) {
         val cfg = currentState().settings
         val lang = if (cfg.voiceLanguage == "it") "it" else "en"
         val spoken = if (lang == "it") "Passato a ${host.name}" else "Switched to ${host.name}"
-        val visualText = if (host.isLocalDaemon) "Paseo Host: ${host.name} (On-Phone)" else "Paseo Host: ${host.name}"
+        val visualText = "Paseo Host: ${host.name}"
 
-        appendLog("HOST", "Switched active Paseo host -> ${host.name} (local=${host.isLocalDaemon})")
+        appendLog("HOST", "Switched active Paseo host -> ${host.name}")
         updateState { copy(lastGestureText = "Host: ${host.name}") }
         showHostSwitchFlash(visualText)
 
@@ -1328,7 +1186,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 mapOf(
                     "host_id" to host.id,
                     "host_name" to host.name,
-                    "is_local" to host.isLocalDaemon.toString(),
                 ),
             )
         }
@@ -2334,8 +2191,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         lastCapturedPcmForSttFallback = pcmBytes
         lastCapturedSourceForSttFallback = sourceLabel
 
-        if (activeHost.isLocalDaemon) {
-            // Embedded phone Paseo daemon disables desktop ONNX STT; transcribe locally with Android Neural STT.
+        if (activeHost.isLoopbackEndpoint()) {
+            // Loopback phone host (e.g. Paseolly) disables desktop ONNX STT; transcribe locally with Android Neural STT.
             transcribeLocallyAndSendToPaseo(pcmBytes, sourceLabel)
         } else {
             sendToPaseo(pcmBytes = pcmBytes, textPrompt = "", sourceLabel = sourceLabel)
@@ -2371,7 +2228,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val cfg = currentState().settings
         val activeHost = cfg.activeHost()
         val speakWanted = audio.shouldSpeak(cfg.outputPolicy)
-        val skipServerTts = !speakWanted || activeHost.isLocalDaemon || activeHost.paseoTtsMode == TtsEngineMode.PHONE_NEURAL
+        val skipServerTts = !speakWanted || activeHost.isLoopbackEndpoint() || activeHost.paseoTtsMode == TtsEngineMode.PHONE_NEURAL
         val langParam = if (cfg.voiceLanguage == "auto") "" else cfg.voiceLanguage
         val b64 = if (pcmBytes != null) Base64.encodeToString(pcmBytes, Base64.NO_WRAP) else ""
 
@@ -3003,7 +2860,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 val cur = currentState().settings
                 val existing = cur.hostById(hostId)
                 if (existing != null) {
-                    val shouldAutoName = !existing.isLocalDaemon && !existing.userRenamed && existing.name != cleanHost
+                    val shouldAutoName = !existing.userRenamed && existing.name != cleanHost
                     val hostMetaChanged = shouldAutoName || existing.discoveredHostname != cleanHost
                     if (hostMetaChanged) {
                         val updated = cur.withHostUpdated(hostId) { h ->
@@ -3119,7 +2976,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 replyText = spokenText.ifBlank { replyText },
                 language = lang,
                 policy = cfg.outputPolicy,
-                serverAudioBase64 = if (!targetHost.isLocalDaemon && targetHost.paseoTtsMode == TtsEngineMode.PASEO_SERVER) audioBase64 else "",
+                serverAudioBase64 = if (!targetHost.isLoopbackEndpoint() && targetHost.paseoTtsMode == TtsEngineMode.PASEO_SERVER) audioBase64 else "",
                 serverMimeType = mimeType,
             )
         } else {
@@ -3362,21 +3219,17 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private fun buildNotification(): Notification {
         val st = currentState()
         val activeHost = st.settings.activeHost()
-        val ringPart = when {
-            st.ringConnected -> "${st.ringName ?: "SR116"} ${st.battery?.let { "$it%" } ?: ""}".trim()
-            st.settings.localDaemonEnabled -> "Local Host ${st.localDaemonStatus.listenAddress}"
-            else -> "Connecting…"
+        val ringPart = if (st.ringConnected) {
+            "${st.ringName ?: "SR116"} ${st.battery?.let { "$it%" } ?: ""}".trim()
+        } else {
+            "Connecting…"
         }
         val relayPart = if (st.relayState == "connected") "${activeHost.name} online" else "${activeHost.name} offline"
-        val healthLine = if (st.ringConnected) {
-            formatNotificationHealthLine(
-                hrBpm = st.latestHr?.bpm,
-                steps = st.todaySteps?.steps,
-                spo2Percent = st.latestSpo2?.percent,
-            )
-        } else {
-            "On-phone Paseo daemon: ${st.localDaemonStatus.detail}"
-        }
+        val healthLine = formatNotificationHealthLine(
+            hrBpm = st.latestHr?.bpm,
+            steps = st.todaySteps?.steps,
+            spo2Percent = st.latestSpo2?.percent,
+        )
         val openIntent = PendingIntent.getActivity(
             this,
             0,

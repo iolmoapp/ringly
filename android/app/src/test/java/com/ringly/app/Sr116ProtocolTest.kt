@@ -8,7 +8,6 @@ import com.ringly.app.config.PaseoHostProfile
 import com.ringly.app.config.PlatformSettings
 import com.ringly.app.config.RinglySettingsStore
 import com.ringly.app.config.SpeakPolicy
-import com.ringly.app.daemon.LocalPaseoDaemonManager
 import com.ringly.app.health.HealthRepository
 import com.ringly.app.health.VitalSummaryRecord
 import com.ringly.app.input.RingHidTapMonitor
@@ -68,15 +67,9 @@ class Sr116ProtocolTest {
     @Test
     fun defaultsMatchMultiHostPaseoOnlySpec() {
         val defaults = PlatformSettings()
-        assertEquals(2, defaults.paseoHosts.size)
+        assertEquals(1, defaults.paseoHosts.size)
         assertEquals("Paseo Host", defaults.activeHost().name)
-        assertFalse(defaults.activeHost().isLocalDaemon)
         assertFalse(defaults.activeHost().userRenamed)
-        assertTrue(defaults.paseoHosts[1].isLocalDaemon)
-        assertEquals("Local", defaults.paseoHosts[1].name)
-        assertEquals(LocalPaseoDaemonManager.LOOPBACK_WS_URL, defaults.paseoHosts[1].pairingUrl)
-        assertTrue(defaults.localDaemonEnabled)
-        assertFalse(defaults.localDaemonRelayEnabled)
         assertEquals("http://127.0.0.1:6767/__ringly_bridge__/paseo-bridge.html", PaseoRelayBridge.BRIDGE_VIRTUAL_URL)
 
         assertEquals(
@@ -115,13 +108,15 @@ class Sr116ProtocolTest {
             userRenamed = false,
             discoveredHostname = "MacBook Pro",
         )
-        val h2 = PaseoHostProfile(id = RinglySettingsStore.LOCAL_HOST_ID, name = "Local", isLocalDaemon = true)
+        val h2 = PaseoHostProfile(id = "phone", name = "Local", pairingUrl = "ws://127.0.0.1:6767/ws")
         val h3 = PaseoHostProfile(id = "vps", name = "Work VPS", pairingUrl = "ws://10.0.0.5:6767/ws", password = "s3", userRenamed = true)
         val cfg = PlatformSettings(paseoHosts = listOf(h1, h2, h3), activePaseoHostId = "mac")
 
         assertEquals("Local", cfg.nextHostAfter("mac").name)
-        assertEquals("Work VPS", cfg.nextHostAfter(RinglySettingsStore.LOCAL_HOST_ID).name)
+        assertEquals("Work VPS", cfg.nextHostAfter("phone").name)
         assertEquals("MacBook Pro", cfg.nextHostAfter("vps").name)
+        assertTrue(h2.isLoopbackEndpoint())
+        assertFalse(h1.isLoopbackEndpoint())
 
         // Updating active host or non-active host modifies only that host
         val updated = cfg.withActiveHostUpdated { it.copy(paseoModel = "gemini/auto") }
@@ -130,7 +125,7 @@ class Sr116ProtocolTest {
         assertEquals("auto", updated.paseoHosts[1].paseoModel)
         assertEquals("claude/sonnet", updated.hostById("vps")?.paseoModel)
 
-        // Meta JSON omits pairingUrl and password; local daemon always resolves loopback URL
+        // Meta JSON omits pairingUrl and password
         val meta1 = h1.toMetaJson()
         assertFalse(meta1.has("pairingUrl"))
         assertFalse(meta1.has("password"))
@@ -140,99 +135,6 @@ class Sr116ProtocolTest {
         assertFalse(round1.userRenamed)
         assertEquals("https://relay.example/1", round1.pairingUrl)
         assertEquals("s1", round1.password)
-
-        val metaLocal = h2.toMetaJson()
-        val roundLocal = PaseoHostProfile.fromMetaJson(metaLocal, "ws://wrong", "localpw")!!
-        assertTrue(roundLocal.isLocalDaemon)
-        assertEquals("Local", roundLocal.name)
-        assertEquals(LocalPaseoDaemonManager.LOOPBACK_WS_URL, roundLocal.pairingUrl)
-        assertEquals("localpw", roundLocal.password)
-    }
-
-    @Test
-    fun localDaemonConfigPreservesUserPluginsAndEnforcesPhoneInvariants() {
-        val existing = JSONObject()
-            .put(
-                "plugins",
-                JSONObject().put(
-                    "custom-plugin",
-                    JSONObject().put("source", "npm").put("enabled", true),
-                ),
-            )
-            .put("customTopKey", "keep-me")
-            .toString()
-
-        val outStr = LocalPaseoDaemonManager.buildConfigJson(
-            existingJson = existing,
-            bcryptHash = "\$2a\$08\$abcdefghijklmnopqrstuv1234567890123456789012345678901",
-            relayEnabled = true,
-            ringlyPluginPath = "/data/user/0/com.ringly.app/files/paseo-daemon/plugins/ringly",
-            antigravitlyPluginPath = "/data/user/0/com.ringly.app/files/paseo-daemon/plugins/antigravitly",
-        )
-        val out = JSONObject(outStr)
-
-        assertEquals("keep-me", out.getString("customTopKey"))
-        assertEquals("127.0.0.1:6767", out.getJSONObject("daemon").getString("listen"))
-        assertTrue(out.getJSONObject("daemon").getJSONObject("relay").getBoolean("enabled"))
-        assertTrue(out.getJSONObject("daemon").getJSONObject("auth").getString("password").startsWith("\$2a\$08\$"))
-        assertFalse(out.getJSONObject("features").getJSONObject("dictation").getBoolean("enabled"))
-        assertTrue(out.getBoolean("pluginsEnabled"))
-
-        val plugins = out.getJSONObject("plugins")
-        assertTrue(plugins.has("custom-plugin"))
-        assertEquals("directory", plugins.getJSONObject("ringly").getString("source"))
-        assertEquals(
-            "/data/user/0/com.ringly.app/files/paseo-daemon/plugins/ringly",
-            plugins.getJSONObject("ringly").getString("path"),
-        )
-        assertTrue(plugins.getJSONObject("ringly").getBoolean("enabled"))
-        assertEquals("directory", plugins.getJSONObject("antigravitly").getString("source"))
-        assertTrue(plugins.getJSONObject("antigravitly").getBoolean("enabled"))
-
-        // Empty bcryptHash removes daemon.auth.password so local daemon runs without password
-        val openStr = LocalPaseoDaemonManager.buildConfigJson(
-            existingJson = outStr,
-            bcryptHash = "",
-            relayEnabled = false,
-            ringlyPluginPath = "/data/user/0/com.ringly.app/files/paseo-daemon/plugins/ringly",
-            antigravitlyPluginPath = "/data/user/0/com.ringly.app/files/paseo-daemon/plugins/antigravitly",
-        )
-        val open = JSONObject(openStr)
-        assertFalse(open.getJSONObject("daemon").has("auth"))
-        assertFalse(open.getJSONObject("daemon").getJSONObject("relay").getBoolean("enabled"))
-        assertTrue(open.getJSONObject("plugins").has("custom-plugin"))
-        assertTrue(open.getJSONObject("plugins").has("antigravitly"))
-    }
-
-    @Test
-    fun extractsRealEmbeddedRuntimeArchiveCleanly() {
-        val archive = java.io.File("src/main/assets/paseo-daemon/runtime.tgz")
-        if (!archive.exists()) return
-        val tmpOut = java.nio.file.Files.createTempDirectory("ringly-tar-test").toFile()
-        try {
-            archive.inputStream().buffered().use { raw ->
-                java.util.zip.GZIPInputStream(raw).use { gz ->
-                    LocalPaseoDaemonManager.extractTar(gz, tmpOut)
-                }
-            }
-            assertTrue(java.io.File(tmpOut, "node_modules/@getpaseo/cli/bin/paseo").exists())
-            assertTrue(java.io.File(tmpOut, "node_modules/@getpaseo/server/package.json").exists())
-            assertTrue(java.io.File(tmpOut, "node_modules/bcryptjs/package.json").exists())
-            assertTrue(java.io.File(tmpOut, "npm/bin/npm-cli.js").exists())
-            assertTrue(java.io.File(tmpOut, "plugins/ringly/paseo-plugin.json").exists())
-            assertTrue(java.io.File(tmpOut, "plugins/antigravitly/paseo-plugin.json").exists())
-            assertTrue(java.io.File(tmpOut, "providers/claude/cli.js").exists())
-            assertTrue(java.io.File(tmpOut, "providers/pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js").exists())
-            assertTrue(java.io.File(tmpOut, "providers/gem/bin/gem.mjs").exists())
-            assertTrue(java.io.File(tmpOut, "providers/opencode/index.js").exists())
-            assertTrue(java.io.File(tmpOut, "providers/opencode/.native-links.json").exists())
-            assertTrue(java.io.File(tmpOut, "cert.pem").exists())
-            val hostNameJs = java.io.File(tmpOut, "node_modules/@getpaseo/server/dist/server/server/host-name.js").readText()
-            assertTrue(hostNameJs.contains("host-name.txt"))
-            assertTrue(hostNameJs.contains("\"Local\""))
-        } finally {
-            tmpOut.deleteRecursively()
-        }
     }
 
     @Test

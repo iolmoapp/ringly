@@ -5,8 +5,10 @@
 <h1 align="center">Ringly</h1>
 
 <p align="center">
-  Open-source smart ring suite for SR116 (JiangYun) rings — combining the <strong>Ringly Android companion app</strong> (<code>android/</code>, with a built-in on-phone <strong>Paseo daemon</strong>) and the <strong>Ringly Paseo plugin</strong> (<code>plugin/</code>) with live 2-way sync, unlimited Paseo host switching, hands-free voice orchestration, tap remapping, and LoraFit-free health tracking.
+  Open-source smart ring suite for SR116 (JiangYun) rings — combining the lightweight <strong>Ringly Android companion app</strong> (<code>android/</code>) and the <strong>Ringly Paseo plugin</strong> (<code>plugin/</code>) with live 2-way sync, unlimited simultaneous Paseo host connections & switching, hands-free voice orchestration, tap remapping, and LoraFit-free health tracking.
 </p>
+
+> Looking for the standalone on-phone Android Paseo daemon? It now lives in its own dedicated app: **[Paseolly](https://github.com/iolmoapp/paseolly)** — pair it as a host inside Ringly via `127.0.0.1:6767`.
 
 ---
 
@@ -15,12 +17,11 @@
 | Path | Description |
 | --- | --- |
 | [`plugin/`](plugin/) | **Ringly Paseo Plugin** — submitted standalone to the Paseo Plugin Registry (`pluginPath: "plugin"`), containing only plugin code, manifest, overview, and screenshots. |
-| [`android/`](android/) | **Ringly Android App** (`com.ringly.app`) — SR116 BLE GATT & HID controller, embedded ARM64 `@getpaseo/server` daemon (`127.0.0.1:6767`), encrypted Keystore storage, Shizuku one-tap `READ_LOGS` grant, Health Connect export, and Paseo Relay/Direct E2EE bridge. |
+| [`android/`](android/) | **Ringly Android App** (`com.ringly.app`) — lightweight SR116 BLE GATT & HID controller, encrypted Keystore storage, Shizuku one-tap `READ_LOGS` grant, Health Connect export, and simultaneous multi-host Paseo Relay/Direct E2EE bridge. |
 
 ## Highlights
 
-- **Embedded On-Phone Paseo Daemon (`127.0.0.1:6767`):** Ringly runs a full `@getpaseo/server` daemon directly on Android ARM64 (bundled Node 24 LTS, Bun, esbuild, Git, Ripgrep, npm, and pre-installed `ringly` + `antigravitly` plugins) with **all 6 agent providers pre-installed** (**Claude**, **Codex**, **OpenCode**, **Pi**, **Antigravity (`agy`)**, and **Gem CLI**). Defaults to hostname **Local** (renaming in Ringly updates Paseo's daemon hostname too) and **no password required** (optional custom password box with inline copy icon).
-- **Unlimited Simultaneous Paseo Hosts:** Configure and stay connected to as many Paseo hosts as you like simultaneously — remote hosts auto-pull their real Paseo hostname on connect, the on-phone daemon defaults to **Local** (custom-renamable), and selecting a host instantly picks the ring Hold-to-Talk target without disconnecting the others.
+- **Unlimited Simultaneous Paseo Hosts:** Configure and stay connected to as many Paseo hosts as you like simultaneously (desktop Macs/PCs via Paseo Relay or Direct, plus an on-phone **[Paseolly](https://github.com/iolmoapp/paseolly)** daemon at `127.0.0.1:6767`). Hosts auto-pull their real Paseo hostname on connect, and selecting a host picks the ring Hold-to-Talk target without disconnecting the others.
 - **`Switch Paseo Host` Ring Tap Action:** Assign `Switch Paseo Host` to any tap (`1×`–`4×`, `Hold Start`, `Hold End`) to cycle hosts hands-free. Every switch announces the new host **visually on screen** (floating Saturn flash pill with overlay permission, or Toast fallback) and **aloud via TTS** respecting your Voice Output Routing policy.
 - **Smart Audio I/O Priority:** Reorder microphone fallback (**Smart Ring Mic → Earbuds Mic [verified mic detection] → Phone Mic**) and voice output routing (**Earbuds Only**, **Always with Speaker fallback**, or **Never**), supporting Italian and English.
 - **Searchable Models, Accounts & Session Lifecycle:** Search & filter across Paseo harnesses (`claude`, `codex`, `opencode`, `pi`, `antigravity`, `gemini`), select signed-in Google accounts (read-only from host provider logins), choose the dedicated `Ringly` session project (`/` default), and auto-archive or permanently delete idle `Ringly` chats after a configurable timeout counted from the agent's last reply.
@@ -55,10 +56,9 @@ paseo plugin install github:iolmoapp/ringly:plugin --ref main
 
 1. Download the latest **`Ringly-v*.apk`** from [GitHub Releases](https://github.com/iolmoapp/ringly/releases/latest) (Android 8.0+ / API 26+, ARM64).
 2. Open **Ringly**, grant Bluetooth, Microphone, and Notification permissions, and let it connect to your `SR116` smart ring.
-3. Under **Platforms → On-Phone Paseo Daemon**, tap **Copy Address** (`127.0.0.1:6767`) and **Open Paseo** → `Add Host → Direct` (no password required unless you enter one in the optional password box), or enable Paseo Relay for a pairing link.
-4. Under **Platforms → Paseo Hosts**, paste your Mac's Paseo pairing URL on the remote host (auto-pulls real hostname on connect) or tap **+ Add Host** for additional hosts.
-5. *(Optional)* Assign **Switch Paseo Host** to any tap in **Settings** (and optionally tap **Grant** on **Host Switch Flash Banner Overlay** for the floating pill over other apps).
-6. *(Optional, for global background 1×–3× physical tap capture without AccessibilityService)* Grant `READ_LOGS` **once** (persists across reboots and in-place updates):
+3. Under **Platforms → Paseo Hosts**, paste your Paseo Relay pairing URL (or `127.0.0.1:6767` if running **[Paseolly](https://github.com/iolmoapp/paseolly)** on-phone), and tap **+ Add Host** to connect additional hosts simultaneously.
+4. *(Optional)* Assign **Switch Paseo Host** to any tap in **Settings** (and optionally tap **Grant** on **Host Switch Flash Banner Overlay** for the floating pill over other apps).
+5. *(Optional, for global background 1×–3× physical tap capture without AccessibilityService)* Grant `READ_LOGS` **once** (persists across reboots and in-place updates):
    - **No PC (Shizuku):** Start [Shizuku](https://shizuku.rikka.app/) via Wireless Debugging, open **Ringly → Settings → SR116 Ring Hardware**, and tap **Grant via Shizuku**. *(Once granted, Shizuku does not need to stay running after reboot.)*
    - **With PC (USB ADB):**
      ```bash
@@ -87,10 +87,7 @@ npm run typecheck
 # 1. Build embedded Paseo Relay/Direct E2EE WebView bridge
 cd android/bridge && npm install && npm run build && cd ..
 
-# 2. Fetch, patch, and stage the embedded ARM64 Paseo daemon runtime (requires Android NDK)
-node scripts/prepare-embedded-paseo.mjs
-
-# 3. Run unit tests and assemble APK
+# 2. Run unit tests and assemble lightweight APK (~5 MB)
 ./gradlew testDebugUnitTest assembleDebug
 ```
 

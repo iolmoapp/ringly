@@ -64,8 +64,6 @@ import com.ringly.app.config.RinglySettingsStore
 import com.ringly.app.config.SpeakPolicy
 import com.ringly.app.config.ThinkingOption
 import com.ringly.app.config.TtsEngineMode
-import com.ringly.app.daemon.LocalDaemonState
-import com.ringly.app.daemon.LocalPaseoDaemonManager
 import com.ringly.app.health.HealthConnectExporter
 import com.ringly.app.input.ShizukuGrantState
 import com.ringly.app.input.ShizukuPermissionHelper
@@ -102,12 +100,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var micOrderContainer: LinearLayout
     private var lastMicOrderSig: String = ""
     private lateinit var tvPlatformsOutputVal: TextView
-    private lateinit var swLocalDaemon: Switch
-    private lateinit var tvLocalDaemonStatus: TextView
-    private lateinit var tvLocalDaemonCreds: TextView
-    private lateinit var etLocalDaemonPassword: EditText
-    private lateinit var swLocalDaemonRelay: Switch
-    private lateinit var btnLocalDaemonPairingLink: Button
     private lateinit var btnSwitchHostQuick: TextView
     private lateinit var hostListContainer: LinearLayout
     private var lastHostListSig: String = ""
@@ -306,8 +298,7 @@ class MainActivity : AppCompatActivity() {
         val intent = Intent(this, RingForegroundService::class.java)
         val store = RinglySettingsStore(this)
         val shouldStartFgs = RingForegroundService.state.value.ringConnected ||
-            !store.getRingAddress().isNullOrBlank() ||
-            store.load().localDaemonEnabled
+            !store.getRingAddress().isNullOrBlank()
         if (shouldStartFgs) {
             intent.putExtra(RingForegroundService.EXTRA_STARTED_AS_FGS, true)
             runCatching {
@@ -654,191 +645,6 @@ class MainActivity : AppCompatActivity() {
         voiceCard.addView(outRow, marginLp(top = 10))
         col.addView(voiceCard)
 
-        // Embedded On-Phone Paseo Daemon Card
-        val daemonCard = makeCard(topMarginDp = 12)
-        val daemonHead = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val daemonTitleCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-            }
-        }
-        daemonTitleCol.addView(makeSectionLabel("ON-PHONE PASEO DAEMON"))
-        daemonTitleCol.addView(
-            TextView(this).apply {
-                text = "Runs Paseo natively on this phone for the Paseo app & Ringly"
-                textSize = 11.5f
-                setTextColor(COLOR_MUTED)
-            },
-        )
-        swLocalDaemon = makeStyledSwitch { checked ->
-            if (!syncingControls) {
-                RingForegroundService.instance?.setLocalDaemonEnabled(checked)
-            }
-        }
-        daemonHead.addView(daemonTitleCol)
-        daemonHead.addView(swLocalDaemon)
-        daemonCard.addView(daemonHead)
-
-        tvLocalDaemonStatus = TextView(this).apply {
-            text = "Starting on 127.0.0.1:6767…"
-            textSize = 12.5f
-            setTextColor(COLOR_CYAN)
-            setPadding(0, dp(8), 0, dp(2))
-        }
-        tvLocalDaemonCreds = TextView(this).apply {
-            text = "Direct: 127.0.0.1:6767 · No password required"
-            textSize = 11.5f
-            setTextColor(COLOR_MUTED)
-            setPadding(0, 0, 0, dp(8))
-        }
-        daemonCard.addView(tvLocalDaemonStatus)
-        daemonCard.addView(tvLocalDaemonCreds)
-
-        // Optional password box (empty = no password required) with inline trailing copy symbol + Save button
-        val pwRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-        }
-        val pwInputBox = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = makeRoundedRect(COLOR_INPUT, COLOR_SURFACE_BORDER, 12)
-            setPadding(dp(12), dp(2), dp(4), dp(2))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
-            }
-        }
-        etLocalDaemonPassword = EditText(this).apply {
-            hint = "Password (empty = none)"
-            setTextColor(COLOR_TEXT)
-            setHintTextColor(COLOR_MUTED)
-            textSize = 13.5f
-            isSingleLine = true
-            background = null
-            setPadding(0, dp(9), dp(6), dp(9))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-            imeOptions = EditorInfo.IME_ACTION_DONE
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_DONE) {
-                    applyLocalDaemonPasswordFromBox()
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-        val copyPwIcon = CopySymbolView(this).apply {
-            contentDescription = "Copy password"
-            background = makeRippleSurface(Color.TRANSPARENT, Color.TRANSPARENT, 8, COLOR_RIPPLE_CYAN)
-            isClickable = true
-            isFocusable = true
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                val pw = etLocalDaemonPassword.text?.toString().orEmpty()
-                if (pw.isEmpty()) {
-                    toast("Password box is empty (no password required)")
-                } else {
-                    copyTextToClipboard("Paseo Daemon Password", pw)
-                    toast("Copied password")
-                }
-            }
-            attachPressScale(this)
-        }
-        pwInputBox.addView(etLocalDaemonPassword)
-        pwInputBox.addView(copyPwIcon)
-        pwRow.addView(pwInputBox)
-        pwRow.addView(
-            makeSecondaryButton("Save") {
-                applyLocalDaemonPasswordFromBox()
-            }.apply {
-                minWidth = dp(68)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-            },
-        )
-        daemonCard.addView(pwRow)
-
-        val daemonBtns1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = marginLp(top = 8)
-        }
-        daemonBtns1.addView(
-            makeSecondaryButton("Copy Address") {
-                copyTextToClipboard("Paseo Address", LocalPaseoDaemonManager.LISTEN_ADDR)
-                toast("Copied ${LocalPaseoDaemonManager.LISTEN_ADDR}")
-            },
-            weightLp(1f, right = 6),
-        )
-        daemonBtns1.addView(
-            makeSecondaryButton("Open Paseo") {
-                openPaseoApp()
-            },
-            weightLp(1f),
-        )
-        daemonCard.addView(daemonBtns1)
-
-        val (relaySwRow, relaySw) = makeSwitchRow("Enable Paseo Relay (remote pairing link)") { checked ->
-            if (!syncingControls) {
-                RingForegroundService.instance?.setLocalDaemonRelayEnabled(checked)
-            }
-        }
-        swLocalDaemonRelay = relaySw
-        daemonCard.addView(relaySwRow, marginLp(top = 8))
-
-        val daemonBtns2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = marginLp(top = 6)
-        }
-        btnLocalDaemonPairingLink = makeSecondaryButton("Pairing Link") {
-            if (!latestState.settings.localDaemonRelayEnabled) {
-                toast("Turn on Enable Paseo Relay first")
-            } else {
-                toast("Generating Paseo Relay link…")
-                RingForegroundService.instance?.fetchLocalDaemonPairingLink { url, err ->
-                    if (url.isNotBlank()) {
-                        copyTextToClipboard("Paseo Pairing Link", url)
-                        toast("Copied phone Paseo pairing link")
-                    } else {
-                        toast(err ?: "Daemon still starting — try again in a moment")
-                    }
-                }
-            }
-        }
-        daemonBtns2.addView(btnLocalDaemonPairingLink, weightLp(1.2f, right = 6))
-        daemonBtns2.addView(
-            makeSecondaryButton("Restart") {
-                RingForegroundService.instance?.restartLocalDaemon()
-                toast("Restarting on-phone Paseo daemon…")
-            },
-            weightLp(0.95f, right = 6),
-        )
-        daemonBtns2.addView(
-            makeSecondaryButton("Logs") {
-                showLocalDaemonLogsDialog()
-            },
-            weightLp(0.8f),
-        )
-        daemonCard.addView(daemonBtns2)
-
-        daemonCard.addView(
-            TextView(this).apply {
-                text = "In Paseo app → Add Host → Direct → 127.0.0.1:6767 (leave password blank for no password). Pre-installed: Claude, Codex, OpenCode, Pi, Antigravity & Gem."
-                textSize = 11f
-                setTextColor(COLOR_MUTED)
-                setPadding(dp(2), dp(8), dp(2), 0)
-            },
-        )
-        col.addView(daemonCard)
-
         // Paseo Hosts Header + Quick Switch + Add Host
         val hostsHeaderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -897,7 +703,7 @@ class MainActivity : AppCompatActivity() {
     private fun rebuildHostCards(hosts: List<PaseoHostProfile>, activeId: String) {
         val sig = buildString {
             append(activeId).append('|')
-            hosts.forEach { append(it.id).append(':').append(it.name).append(':').append(it.isLocalDaemon).append(';') }
+            hosts.forEach { append(it.id).append(':').append(it.name).append(';') }
         }
         if (sig == lastHostListSig && hostListContainer.childCount == hosts.size) return
         lastHostListSig = sig
@@ -977,9 +783,7 @@ class MainActivity : AppCompatActivity() {
                 },
             )
             val subTv = TextView(this).apply {
-                text = if (host.isLocalDaemon) {
-                    "On-Phone Daemon · ${LocalPaseoDaemonManager.LISTEN_ADDR}"
-                } else if (host.pairingUrl.isNotBlank()) {
+                text = if (host.pairingUrl.isNotBlank()) {
                     "Paseo Relay / Direct"
                 } else {
                     "Not paired yet"
@@ -1005,9 +809,6 @@ class MainActivity : AppCompatActivity() {
                     if (curSt == "connected") {
                         RingForegroundService.instance?.disconnectPaseoHost(host.id)
                     } else {
-                        if (host.isLocalDaemon && !latestState.settings.localDaemonEnabled) {
-                            RingForegroundService.instance?.setLocalDaemonEnabled(true)
-                        }
                         RingForegroundService.instance?.connectPaseoHost(host.id)
                     }
                 }
@@ -1024,9 +825,9 @@ class MainActivity : AppCompatActivity() {
             if (!isActive) {
                 topRow.addView(connBadge, wrapLp(right = 4))
             }
-            topRow.addView(btnEdit, wrapLp(right = if (!host.isLocalDaemon && hosts.size > 1) 4 else 0))
+            topRow.addView(btnEdit, wrapLp(right = if (hosts.size > 1) 4 else 0))
 
-            if (!host.isLocalDaemon && hosts.size > 1) {
+            if (hosts.size > 1) {
                 val btnDel = makeSmallIconButton("✕", enabled = true) {
                     AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                         .setTitle("Remove ${host.name}?")
@@ -1045,11 +846,7 @@ class MainActivity : AppCompatActivity() {
             // Expanded controls for the currently selected active Paseo host
             if (isActive) {
                 val statusTv = TextView(this).apply {
-                    text = if (host.isLocalDaemon) {
-                        "Connecting to on-phone Paseo daemon…"
-                    } else {
-                        "Not paired yet — paste your Paseo pairing URL"
-                    }
+                    text = "Not paired yet — paste your Paseo pairing URL"
                     textSize = 12.5f
                     setTextColor(COLOR_GREY_OFF)
                     setPadding(0, dp(8), 0, dp(8))
@@ -1057,82 +854,55 @@ class MainActivity : AppCompatActivity() {
                 tvPaseoStatus = statusTv
                 card.addView(statusTv)
 
-                if (!host.isLocalDaemon) {
-                    val urlEt = makeEditText("Paste Paseo pairing URL or ws://host:port/ws", password = true).apply {
-                        setText(prevEditingUrl ?: host.pairingUrl)
-                    }
-                    etPaseoUrl = urlEt
-                    card.addView(urlEt)
-
-                    val btns = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        layoutParams = marginLp(top = 10)
-                    }
-                    btns.addView(
-                        makeSecondaryButton("Paste") {
-                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
-                            if (clip.isNotEmpty()) {
-                                etPaseoUrl?.setText(clip)
-                                toast("Pasted pairing URL")
-                            } else {
-                                toast("Clipboard is empty")
-                            }
-                        },
-                        weightLp(1f, right = 6),
-                    )
-                    val paseoBtn = makeGradientButton("Connect", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
-                        if (latestState.relayState == "connected") {
-                            toast("${host.name} is already connected")
-                        } else {
-                            val url = etPaseoUrl?.text?.toString()?.trim().orEmpty()
-                            if (url.isEmpty()) {
-                                toast("Paste a Paseo pairing URL first")
-                            } else {
-                                RingForegroundService.instance?.updateSettings(
-                                    latestState.settings.withActiveHostUpdated { it.copy(pairingUrl = url) },
-                                    reconnectRelay = true,
-                                    syncToPaseo = false,
-                                )
-                                toast("Saved securely — connecting to ${host.name}…")
-                            }
-                        }
-                    }
-                    btnPaseoConnect = paseoBtn
-                    btns.addView(paseoBtn, weightLp(1.25f, right = 6))
-                    btns.addView(
-                        makeSecondaryButton("Disconnect") {
-                            RingForegroundService.instance?.disconnectRelay()
-                        },
-                        weightLp(1f),
-                    )
-                    card.addView(btns)
-                } else {
-                    val btns = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        layoutParams = marginLp(top = 4)
-                    }
-                    val paseoBtn = makeGradientButton("Connect", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
-                        if (latestState.relayState == "connected") {
-                            toast("Connected to ${host.name}")
-                        } else {
-                            if (!latestState.settings.localDaemonEnabled) {
-                                RingForegroundService.instance?.setLocalDaemonEnabled(true)
-                            }
-                            RingForegroundService.instance?.reconnectRelay()
-                            toast("Connecting to on-phone Paseo daemon…")
-                        }
-                    }
-                    btnPaseoConnect = paseoBtn
-                    btns.addView(paseoBtn, weightLp(1.25f, right = 6))
-                    btns.addView(
-                        makeSecondaryButton("Disconnect") {
-                            RingForegroundService.instance?.disconnectRelay()
-                        },
-                        weightLp(1f),
-                    )
-                    card.addView(btns)
+                val urlEt = makeEditText("Paste Paseo pairing URL or ws://127.0.0.1:6767/ws", password = true).apply {
+                    setText(prevEditingUrl ?: host.pairingUrl)
                 }
+                etPaseoUrl = urlEt
+                card.addView(urlEt)
+
+                val btns = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = marginLp(top = 10)
+                }
+                btns.addView(
+                    makeSecondaryButton("Paste") {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+                        if (clip.isNotEmpty()) {
+                            etPaseoUrl?.setText(clip)
+                            toast("Pasted pairing URL")
+                        } else {
+                            toast("Clipboard is empty")
+                        }
+                    },
+                    weightLp(1f, right = 6),
+                )
+                val paseoBtn = makeGradientButton("Connect", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+                    if (latestState.relayState == "connected") {
+                        toast("${host.name} is already connected")
+                    } else {
+                        val url = etPaseoUrl?.text?.toString()?.trim().orEmpty()
+                        if (url.isEmpty()) {
+                            toast("Paste a Paseo pairing URL first")
+                        } else {
+                            RingForegroundService.instance?.updateSettings(
+                                latestState.settings.withActiveHostUpdated { it.copy(pairingUrl = url) },
+                                reconnectRelay = true,
+                                syncToPaseo = false,
+                            )
+                            toast("Saved securely — connecting to ${host.name}…")
+                        }
+                    }
+                }
+                btnPaseoConnect = paseoBtn
+                btns.addView(paseoBtn, weightLp(1.25f, right = 6))
+                btns.addView(
+                    makeSecondaryButton("Disconnect") {
+                        RingForegroundService.instance?.disconnectRelay()
+                    },
+                    weightLp(1f),
+                )
+                card.addView(btns)
 
                 val (mRow, mVal) = makePickerRow("Paseo Agent Model", "Auto") { showPaseoModelPicker() }
                 val (accRow, accVal) = makePickerRow("Paseo Account", "Auto") {
@@ -1143,7 +913,7 @@ class MainActivity : AppCompatActivity() {
                 val (ttsRow, ttsVal) = makePickerRow("Voice Synthesis Engine", TtsEngineMode.PHONE_NEURAL.label) {
                     showTtsEnginePicker()
                 }
-                ttsRow.visibility = if (host.isLocalDaemon) View.GONE else View.VISIBLE
+                ttsRow.visibility = if (host.isLoopbackEndpoint()) View.GONE else View.VISIBLE
                 val (projRow, projVal) = makePickerRow("Ringly Session Project", "/") {
                     showPaseoProjectPicker()
                 }
@@ -1185,23 +955,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAddOrEditPaseoHostDialog(existing: PaseoHostProfile?) {
-        val isLocal = existing?.isLocalDaemon == true
         val etName = makeEditText(
-            if (isLocal) {
-                "Host name (default: Local)"
-            } else {
-                "Host name (optional — auto-fills from Paseo)"
-            },
+            "Host name (optional — auto-fills from Paseo)",
             password = false,
         ).apply {
-            if (existing != null && (isLocal || existing.userRenamed || existing.discoveredHostname.isNotBlank())) {
+            if (existing != null && (existing.userRenamed || existing.discoveredHostname.isNotBlank())) {
                 setText(existing.name)
             }
         }
-        val etUrl = makeEditText("Paseo pairing URL or ws://host:6767/ws", password = false).apply {
+        val etUrl = makeEditText("Paseo pairing URL or 127.0.0.1:6767 (Paseolly)", password = false).apply {
             setText(existing?.pairingUrl.orEmpty())
         }
-        val etPass = makeEditText("Direct host password (optional for Relay)", password = true).apply {
+        val etPass = makeEditText("Direct host password (optional)", password = true).apply {
             setText(existing?.password.orEmpty())
         }
 
@@ -1209,27 +974,16 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(10), dp(18), dp(6))
             addView(etName)
-            if (!isLocal) {
-                addView(etUrl, marginLp(top = 8))
-                addView(etPass, marginLp(top = 8))
-                addView(
-                    TextView(this@MainActivity).apply {
-                        text = "Leave Host name blank to automatically use the Paseo host's real hostname on connect. Multiple hosts stay connected simultaneously — selecting one chooses the ring Hold-to-Talk target."
-                        textSize = 11.5f
-                        setTextColor(COLOR_MUTED)
-                        setPadding(dp(2), dp(8), dp(2), 0)
-                    },
-                )
-            } else {
-                addView(
-                    TextView(this@MainActivity).apply {
-                        text = "Renaming updates the host name in both Ringly and the Paseo app (restarts on-phone daemon). Leave blank to reset to Local."
-                        textSize = 11.5f
-                        setTextColor(COLOR_MUTED)
-                        setPadding(dp(2), dp(8), dp(2), 0)
-                    },
-                )
-            }
+            addView(etUrl, marginLp(top = 8))
+            addView(etPass, marginLp(top = 8))
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = "Leave Host name blank to auto-pull the Paseo host's real hostname on connect. Multiple hosts stay connected simultaneously (use 127.0.0.1:6767 for Paseolly on this phone)."
+                    textSize = 11.5f
+                    setTextColor(COLOR_MUTED)
+                    setPadding(dp(2), dp(8), dp(2), 0)
+                },
+            )
         }
 
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
@@ -1257,33 +1011,10 @@ class MainActivity : AppCompatActivity() {
                         pairingUrl = url,
                         password = etPass.text.toString().trim(),
                     )
-                    toast("Updated ${name.ifBlank { if (isLocal) "Local" else existing.discoveredHostname.ifBlank { "Paseo Host" } }}")
+                    toast("Updated ${name.ifBlank { existing.discoveredHostname.ifBlank { "Paseo Host" } }}")
                 }
             }
             .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showLocalDaemonLogsDialog() {
-        val logs = latestState.localDaemonStatus.recentLogs
-        val text = if (logs.isEmpty()) "No local Paseo daemon logs yet." else logs.joinToString("\n")
-        val tv = TextView(this).apply {
-            this.text = text
-            textSize = 11f
-            setTextColor(COLOR_TEXT)
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            setTextIsSelectable(true)
-        }
-        val scroll = ScrollView(this).apply { addView(tv) }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("On-Phone Paseo Daemon Logs")
-            .setView(scroll)
-            .setNeutralButton("Copy") { _, _ ->
-                copyTextToClipboard("Paseo Daemon Logs", text)
-                toast("Copied daemon logs")
-            }
-            .setPositiveButton("Close", null)
             .show()
     }
 
@@ -2231,37 +1962,6 @@ class MainActivity : AppCompatActivity() {
             rebuildMicOrderRows(st.settings.micInputOrder, st.earbudsHasMic)
             tvPlatformsOutputVal.text = st.settings.outputPolicy.label
 
-            // Embedded On-Phone Paseo Daemon status
-            val dSt = st.localDaemonStatus
-            swLocalDaemon.isChecked = st.settings.localDaemonEnabled
-            swLocalDaemonRelay.isChecked = st.settings.localDaemonRelayEnabled
-            tvLocalDaemonStatus.text = when (dSt.state) {
-                LocalDaemonState.RUNNING -> "Running · ${dSt.listenAddress} (ready for Paseo app)"
-                LocalDaemonState.EXTRACTING -> dSt.detail
-                LocalDaemonState.STARTING -> dSt.detail
-                LocalDaemonState.ERROR -> dSt.detail
-                LocalDaemonState.STOPPED -> if (st.settings.localDaemonEnabled) "Starting…" else "Stopped"
-            }
-            tvLocalDaemonStatus.setTextColor(
-                when (dSt.state) {
-                    LocalDaemonState.RUNNING -> COLOR_EMERALD
-                    LocalDaemonState.EXTRACTING, LocalDaemonState.STARTING -> COLOR_CYAN
-                    LocalDaemonState.ERROR -> COLOR_DANGER
-                    LocalDaemonState.STOPPED -> COLOR_GREY_OFF
-                },
-            )
-            tvLocalDaemonCreds.text = buildString {
-                append("Direct: ").append(dSt.listenAddress)
-                append(if (dSt.password.isBlank()) " · No password required" else " · Password protected")
-                if (dSt.pairingUrl.isNotBlank() && st.settings.localDaemonRelayEnabled) {
-                    append(" · Relay link ready")
-                }
-            }
-            if (!etLocalDaemonPassword.hasFocus() && etLocalDaemonPassword.text.toString() != dSt.password) {
-                etLocalDaemonPassword.setText(dSt.password)
-            }
-            btnLocalDaemonPairingLink.alpha = if (st.settings.localDaemonRelayEnabled) 1f else 0.55f
-
             btnSwitchHostQuick.visibility = if (st.settings.paseoHosts.size > 1) View.VISIBLE else View.GONE
             rebuildHostCards(st.settings.paseoHosts, activeHost.id)
 
@@ -2291,8 +1991,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 hostSubtitles[host.id]?.let { sub ->
                     sub.text = when {
-                        host.isLocalDaemon && conn -> "On-Phone Daemon · Connected"
-                        host.isLocalDaemon -> "On-Phone Daemon · ${LocalPaseoDaemonManager.LISTEN_ADDR}"
                         conn -> "Connected · ${hs.relayDetail.ifBlank { "Paseo" }}"
                         connecting -> "Connecting…"
                         host.pairingUrl.isNotBlank() -> "Offline · ${hs.relayDetail.ifBlank { "Tap Connect" }}"
@@ -2306,13 +2004,7 @@ class MainActivity : AppCompatActivity() {
                 text = when (st.relayState) {
                     "connected" -> "Connected to ${activeHost.name} · ${st.relayDetail} (2-way synced)"
                     "connecting" -> "Connecting to ${activeHost.name}…"
-                    else -> if (activeHost.isLocalDaemon) {
-                        if (!st.settings.localDaemonEnabled) {
-                            "On-phone Paseo daemon is off — enable it above"
-                        } else {
-                            "Waiting for local daemon (${dSt.detail})"
-                        }
-                    } else if (activeHost.pairingUrl.isBlank()) {
+                    else -> if (activeHost.pairingUrl.isBlank()) {
                         "Not paired yet — paste Paseo pairing URL for ${activeHost.name}"
                     } else {
                         "Offline (${st.relayDetail.ifBlank { "reconnecting" }})"
@@ -2362,7 +2054,7 @@ class MainActivity : AppCompatActivity() {
             val activeThinkingOpts = resolveThinkingOptions(st)
             tvPaseoThinkingVal?.text = activeThinkingOpts.firstOrNull { it.id == activeHost.paseoThinkingLevel }?.label
                 ?: activeHost.paseoThinkingLevel.replaceFirstChar { it.uppercase() }
-            rowPaseoTts?.visibility = if (activeHost.isLocalDaemon) View.GONE else View.VISIBLE
+            rowPaseoTts?.visibility = if (activeHost.isLoopbackEndpoint()) View.GONE else View.VISIBLE
             tvPaseoTtsVal?.text = activeHost.paseoTtsMode.label
             val selProj = st.paseoProjects.firstOrNull { it.path == activeHost.paseoProjectPath }
             tvPaseoProjectVal?.text = when {
@@ -3397,80 +3089,6 @@ class MainActivity : AppCompatActivity() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Ringly READ_LOGS ADB", ShizukuPermissionHelper.ADB_GRANT_CMD))
         toast("Copied ADB grant command")
-    }
-
-    private fun applyLocalDaemonPasswordFromBox() {
-        val pw = etLocalDaemonPassword.text?.toString()?.trim().orEmpty()
-        etLocalDaemonPassword.clearFocus()
-        RingForegroundService.instance?.setLocalDaemonPassword(pw)
-        toast(if (pw.isEmpty()) "Password cleared — no password required" else "Saved local daemon password — restarting…")
-    }
-
-    private fun openPaseoApp() {
-        for (pkg in listOf("sh.paseo", "sh.paseo.app")) {
-            val launch = packageManager.getLaunchIntentForPackage(pkg)
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(launch)
-                return
-            }
-        }
-        val openedByScheme = runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("paseo://")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            true
-        }.getOrDefault(false)
-        if (!openedByScheme) {
-            copyTextToClipboard("Paseo Address", LocalPaseoDaemonManager.LISTEN_ADDR)
-            toast("Paseo app not installed — copied ${LocalPaseoDaemonManager.LISTEN_ADDR}")
-        }
-    }
-
-    /** Crisp 2-sheet vector copy icon drawn natively inside the password input box. */
-    private class CopySymbolView(context: Context) : View(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = Color.parseColor("#7FA9A0")
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val frontRect = RectF()
-        private val backRect = RectF()
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val d = resources.displayMetrics.density
-            paint.strokeWidth = 1.6f * d
-            val cx = width / 2f
-            val cy = height / 2f
-            val boxW = 9.5f * d
-            val boxH = 11.5f * d
-            val shift = 3.2f * d
-            val r = 2.0f * d
-
-            // Back sheet (offset top-left)
-            backRect.set(
-                cx - boxW / 2f - shift / 2f,
-                cy - boxH / 2f - shift / 2f,
-                cx + boxW / 2f - shift / 2f,
-                cy + boxH / 2f - shift / 2f,
-            )
-            // Front sheet (offset bottom-right)
-            frontRect.set(
-                cx - boxW / 2f + shift / 2f,
-                cy - boxH / 2f + shift / 2f,
-                cx + boxW / 2f + shift / 2f,
-                cy + boxH / 2f + shift / 2f,
-            )
-            paint.color = Color.parseColor("#7FA9A0")
-            canvas.drawRoundRect(backRect, r, r, paint)
-            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                color = Color.parseColor("#071210")
-            }
-            canvas.drawRoundRect(frontRect, r, r, fillPaint)
-            paint.color = Color.parseColor("#2DD4BF")
-            canvas.drawRoundRect(frontRect, r, r, paint)
-        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

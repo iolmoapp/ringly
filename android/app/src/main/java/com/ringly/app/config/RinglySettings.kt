@@ -7,7 +7,6 @@ import android.provider.Settings
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
-import com.ringly.app.daemon.LocalPaseoDaemonManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -106,15 +105,14 @@ data class PaseoModelOption(
 
 /**
  * One configured Paseo host in Ringly. Users can add unlimited Paseo hosts (e.g. MacBook via
- * Paseo Relay, embedded on-phone Paseo daemon on 127.0.0.1:6767, home server, etc.).
- * Pairing URLs and passwords are persisted encrypted in Android Keystore (AES256-GCM).
+ * Paseo Relay, on-phone Paseolly daemon at 127.0.0.1:6767, home server, etc.) and keep them
+ * connected simultaneously. Pairing URLs and passwords live encrypted in Android Keystore.
  */
 data class PaseoHostProfile(
     val id: String,
     val name: String,
     val pairingUrl: String = "",
     val password: String = "",
-    val isLocalDaemon: Boolean = false,
     val userRenamed: Boolean = false,
     val discoveredHostname: String = "",
     val paseoModel: String = "auto",
@@ -125,10 +123,14 @@ data class PaseoHostProfile(
     val paseoThinkingLevel: String = "auto",
     val paseoTtsMode: TtsEngineMode = TtsEngineMode.PHONE_NEURAL,
 ) {
+    fun isLoopbackEndpoint(): Boolean {
+        val u = pairingUrl.trim().lowercase()
+        return u.contains("127.0.0.1") || u.contains("://localhost") || u.startsWith("localhost:")
+    }
+
     fun toMetaJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("name", name)
-        .put("isLocalDaemon", isLocalDaemon)
         .put("userRenamed", userRenamed)
         .put("discoveredHostname", discoveredHostname)
         .put("paseoModel", paseoModel)
@@ -144,13 +146,14 @@ data class PaseoHostProfile(
             val id = o.optString("id", "").trim()
             val name = o.optString("name", "").trim()
             if (id.isEmpty() || name.isEmpty()) return null
-            val isLocal = o.optBoolean("isLocalDaemon", id == RinglySettingsStore.LOCAL_HOST_ID)
+            // Preserve legacy loopback URL if migrating an existing v2.0/v2.1 host entry to connect to Paseolly.
+            val wasLegacyLocal = o.optBoolean("isLocalDaemon", false)
+            val resolvedUrl = if (pairingUrl.isBlank() && wasLegacyLocal) "ws://127.0.0.1:6767/ws" else pairingUrl
             return PaseoHostProfile(
                 id = id,
                 name = name,
-                pairingUrl = if (isLocal) LocalPaseoDaemonManager.LOOPBACK_WS_URL else pairingUrl,
+                pairingUrl = resolvedUrl,
                 password = password,
-                isLocalDaemon = isLocal,
                 userRenamed = o.optBoolean("userRenamed", false),
                 discoveredHostname = o.optString("discoveredHostname", "").trim(),
                 paseoModel = o.optString("paseoModel", "auto").ifBlank { "auto" },
@@ -169,18 +172,8 @@ data class PlatformSettings(
     // Unlimited Paseo hosts connected simultaneously; activePaseoHostId chooses which receives Hold-to-Talk.
     val paseoHosts: List<PaseoHostProfile> = listOf(
         PaseoHostProfile(id = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID, name = "Paseo Host"),
-        PaseoHostProfile(
-            id = RinglySettingsStore.LOCAL_HOST_ID,
-            name = RinglySettingsStore.DEFAULT_LOCAL_HOST_NAME,
-            pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
-            isLocalDaemon = true,
-        ),
     ),
     val activePaseoHostId: String = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID,
-
-    // Embedded on-phone Paseo daemon settings
-    val localDaemonEnabled: Boolean = true,
-    val localDaemonRelayEnabled: Boolean = false,
 
     // Global audio & language preferences
     val voiceLanguage: String = "auto",
@@ -258,55 +251,6 @@ class RinglySettingsStore(private val context: Context) {
         }
     }
 
-    fun defaultPhoneHostName(): String {
-        val deviceName = runCatching {
-            Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.trim()
-        }.getOrNull().orEmpty()
-        if (deviceName.isNotEmpty() && !deviceName.equals("unknown", ignoreCase = true)) {
-            return deviceName.take(28)
-        }
-        val model = Build.MODEL?.trim().orEmpty()
-        if (model.isNotEmpty()) return model.take(28)
-        return "This Phone"
-    }
-
-    fun getLocalDaemonPassword(): String {
-        // Default is empty (no password required). Clear any legacy auto-generated v2.0.x password
-        // unless the user explicitly saved a custom password in the On-Phone Paseo Daemon card.
-        if (!plainPrefs.getBoolean(KEY_LOCAL_DAEMON_PASSWORD_CUSTOM, false)) {
-            if (securePrefs.contains(KEY_LOCAL_DAEMON_PASSWORD) || securePrefs.contains(KEY_LOCAL_DAEMON_PASSWORD_HASH)) {
-                securePrefs.edit()
-                    .remove(KEY_LOCAL_DAEMON_PASSWORD)
-                    .remove(KEY_LOCAL_DAEMON_PASSWORD_HASH)
-                    .apply()
-            }
-            return ""
-        }
-        return securePrefs.getString(KEY_LOCAL_DAEMON_PASSWORD, "").orEmpty()
-    }
-
-    fun setLocalDaemonPassword(password: String) {
-        val clean = password.trim()
-        plainPrefs.edit().putBoolean(KEY_LOCAL_DAEMON_PASSWORD_CUSTOM, true).apply()
-        val edit = securePrefs.edit().remove(KEY_LOCAL_DAEMON_PASSWORD_HASH)
-        if (clean.isEmpty()) {
-            edit.remove(KEY_LOCAL_DAEMON_PASSWORD)
-        } else {
-            edit.putString(KEY_LOCAL_DAEMON_PASSWORD, clean)
-        }
-        edit.apply()
-    }
-
-    fun getLocalDaemonPasswordHash(): String = securePrefs.getString(KEY_LOCAL_DAEMON_PASSWORD_HASH, "").orEmpty()
-
-    fun saveLocalDaemonPasswordHash(hash: String) {
-        if (hash.isBlank()) {
-            securePrefs.edit().remove(KEY_LOCAL_DAEMON_PASSWORD_HASH).apply()
-        } else {
-            securePrefs.edit().putString(KEY_LOCAL_DAEMON_PASSWORD_HASH, hash).apply()
-        }
-    }
-
     fun load(): PlatformSettings {
         val unifiedVitalsInterval = if (plainPrefs.contains(KEY_VITALS_INTERVAL)) {
             plainPrefs.getInt(KEY_VITALS_INTERVAL, 60)
@@ -314,17 +258,14 @@ class RinglySettingsStore(private val context: Context) {
             plainPrefs.getInt(KEY_HR_INTERVAL, 60)
         }
 
-        val localPassword = getLocalDaemonPassword()
-        var hosts = loadHostsInternal(localPassword)
+        var hosts = loadHostsInternal()
         if (hosts.isEmpty()) {
-            // Migrate legacy single-host Paseo settings into Host #1 + add built-in phone daemon ("Local") as Host #2.
             val legacyUrl = securePrefs.getString(KEY_PASEO_URL, "").orEmpty()
-            val remote = PaseoHostProfile(
+            val primary = PaseoHostProfile(
                 id = DEFAULT_REMOTE_HOST_ID,
                 name = "Paseo Host",
                 pairingUrl = legacyUrl,
                 password = "",
-                isLocalDaemon = false,
                 userRenamed = false,
                 paseoModel = plainPrefs.getString(KEY_PASEO_MODEL, "auto").orEmpty().ifBlank { "auto" },
                 paseoAccountId = plainPrefs.getString(KEY_PASEO_ACCOUNT, "auto").orEmpty().ifBlank { "auto" },
@@ -335,39 +276,7 @@ class RinglySettingsStore(private val context: Context) {
                 paseoThinkingLevel = plainPrefs.getString(KEY_PASEO_THINKING, "auto").orEmpty().ifBlank { "auto" },
                 paseoTtsMode = TtsEngineMode.fromId(plainPrefs.getString(KEY_PASEO_TTS_MODE, TtsEngineMode.PHONE_NEURAL.id)),
             )
-            val local = PaseoHostProfile(
-                id = LOCAL_HOST_ID,
-                name = DEFAULT_LOCAL_HOST_NAME,
-                pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
-                password = localPassword,
-                isLocalDaemon = true,
-                userRenamed = false,
-                paseoTtsMode = TtsEngineMode.PHONE_NEURAL,
-            )
-            hosts = listOf(remote, local)
-        } else {
-            // Migrate auto-generated v2.0.0 local device names ("This Phone" / device model) to "Local" unless user renamed.
-            val legacyDeviceName = defaultPhoneHostName()
-            hosts = hosts.map { h ->
-                if (h.isLocalDaemon && !h.userRenamed &&
-                    (h.name == "This Phone" || h.name.equals(legacyDeviceName, ignoreCase = true) || h.name == Build.MODEL)
-                ) {
-                    h.copy(name = DEFAULT_LOCAL_HOST_NAME)
-                } else {
-                    h
-                }
-            }
-            if (hosts.none { it.isLocalDaemon }) {
-                hosts = hosts + PaseoHostProfile(
-                    id = LOCAL_HOST_ID,
-                    name = DEFAULT_LOCAL_HOST_NAME,
-                    pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
-                    password = localPassword,
-                    isLocalDaemon = true,
-                    userRenamed = false,
-                    paseoTtsMode = TtsEngineMode.PHONE_NEURAL,
-                )
-            }
+            hosts = listOf(primary)
         }
 
         val savedActiveId = plainPrefs.getString(KEY_ACTIVE_HOST_ID, "").orEmpty()
@@ -376,8 +285,6 @@ class RinglySettingsStore(private val context: Context) {
         return PlatformSettings(
             paseoHosts = hosts,
             activePaseoHostId = activeId,
-            localDaemonEnabled = plainPrefs.getBoolean(KEY_LOCAL_DAEMON_ENABLED, true),
-            localDaemonRelayEnabled = plainPrefs.getBoolean(KEY_LOCAL_DAEMON_RELAY, false),
             voiceLanguage = plainPrefs.getString(KEY_VOICE_LANG, "auto").orEmpty().ifBlank { "auto" },
             micInputOrder = MicSourceId.parseCsv(plainPrefs.getString(KEY_MIC_INPUT_ORDER, null)),
             outputPolicy = SpeakPolicy.fromId(
@@ -421,39 +328,25 @@ class RinglySettingsStore(private val context: Context) {
     }
 
     fun save(settings: PlatformSettings) {
-        val localPassword = getLocalDaemonPassword()
-        val normalizedHosts = settings.paseoHosts.map { host ->
-            if (host.isLocalDaemon) {
-                host.copy(
-                    pairingUrl = LocalPaseoDaemonManager.LOOPBACK_WS_URL,
-                    password = localPassword,
-                )
-            } else {
-                host
-            }
+        val hosts = settings.paseoHosts.ifEmpty {
+            listOf(PaseoHostProfile(id = DEFAULT_REMOTE_HOST_ID, name = "Paseo Host"))
         }
-        val active = normalizedHosts.firstOrNull { it.id == settings.activePaseoHostId } ?: normalizedHosts.firstOrNull()
+        val active = hosts.firstOrNull { it.id == settings.activePaseoHostId } ?: hosts.first()
 
         // Store all host URLs & passwords encrypted in Android Keystore.
         val secEdit = securePrefs.edit()
         val metaArr = JSONArray()
-        for (h in normalizedHosts) {
+        for (h in hosts) {
             metaArr.put(h.toMetaJson())
-            if (!h.isLocalDaemon) {
-                secEdit.putString(hostUrlKey(h.id), h.pairingUrl.trim())
-                secEdit.putString(hostPwKey(h.id), h.password.trim())
-            }
+            secEdit.putString(hostUrlKey(h.id), h.pairingUrl.trim())
+            secEdit.putString(hostPwKey(h.id), h.password.trim())
         }
-        if (active != null && !active.isLocalDaemon) {
-            secEdit.putString(KEY_PASEO_URL, active.pairingUrl.trim())
-        }
+        secEdit.putString(KEY_PASEO_URL, active.pairingUrl.trim())
         secEdit.apply()
 
         plainPrefs.edit()
             .putString(KEY_PASEO_HOSTS_META, metaArr.toString())
-            .putString(KEY_ACTIVE_HOST_ID, active?.id ?: DEFAULT_REMOTE_HOST_ID)
-            .putBoolean(KEY_LOCAL_DAEMON_ENABLED, settings.localDaemonEnabled)
-            .putBoolean(KEY_LOCAL_DAEMON_RELAY, settings.localDaemonRelayEnabled)
+            .putString(KEY_ACTIVE_HOST_ID, active.id)
             .putString(KEY_VOICE_LANG, settings.voiceLanguage.trim().ifBlank { "auto" })
             .putString(KEY_MIC_INPUT_ORDER, MicSourceId.toCsv(settings.micInputOrder))
             .putString(KEY_OUTPUT_POLICY, settings.outputPolicy.id)
@@ -477,14 +370,13 @@ class RinglySettingsStore(private val context: Context) {
     }
 
     fun deleteHostSecrets(hostId: String) {
-        if (hostId == LOCAL_HOST_ID) return
         securePrefs.edit()
             .remove(hostUrlKey(hostId))
             .remove(hostPwKey(hostId))
             .apply()
     }
 
-    private fun loadHostsInternal(localPassword: String): List<PaseoHostProfile> {
+    private fun loadHostsInternal(): List<PaseoHostProfile> {
         val raw = plainPrefs.getString(KEY_PASEO_HOSTS_META, null) ?: return emptyList()
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
         val out = ArrayList<PaseoHostProfile>()
@@ -492,9 +384,8 @@ class RinglySettingsStore(private val context: Context) {
             val o = arr.optJSONObject(i) ?: continue
             val id = o.optString("id", "").trim()
             if (id.isEmpty()) continue
-            val isLocal = o.optBoolean("isLocalDaemon", id == LOCAL_HOST_ID)
-            val url = if (isLocal) LocalPaseoDaemonManager.LOOPBACK_WS_URL else securePrefs.getString(hostUrlKey(id), "").orEmpty()
-            val pw = if (isLocal) localPassword else securePrefs.getString(hostPwKey(id), "").orEmpty()
+            val url = securePrefs.getString(hostUrlKey(id), "").orEmpty()
+            val pw = securePrefs.getString(hostPwKey(id), "").orEmpty()
             PaseoHostProfile.fromMetaJson(o, url, pw)?.let { out.add(it) }
         }
         return out
@@ -526,18 +417,11 @@ class RinglySettingsStore(private val context: Context) {
         private const val PLAIN_PREFS_NAME = "ringly_prefs"
 
         const val DEFAULT_REMOTE_HOST_ID = "primary_remote"
-        const val LOCAL_HOST_ID = "local_phone"
-        const val DEFAULT_LOCAL_HOST_NAME = "Local"
 
         fun newHostId(): String = "host_${UUID.randomUUID().toString().replace("-", "").take(10)}"
 
         private const val KEY_PASEO_HOSTS_META = "paseo_hosts_meta"
         private const val KEY_ACTIVE_HOST_ID = "active_paseo_host_id"
-        private const val KEY_LOCAL_DAEMON_ENABLED = "local_daemon_enabled"
-        private const val KEY_LOCAL_DAEMON_RELAY = "local_daemon_relay"
-        private const val KEY_LOCAL_DAEMON_PASSWORD = "local_daemon_password"
-        private const val KEY_LOCAL_DAEMON_PASSWORD_HASH = "local_daemon_password_hash"
-        private const val KEY_LOCAL_DAEMON_PASSWORD_CUSTOM = "local_daemon_password_custom"
 
         // Legacy single-host keys kept for automatic one-time migration
         private const val KEY_PASEO_URL = "paseo_pairing_url"

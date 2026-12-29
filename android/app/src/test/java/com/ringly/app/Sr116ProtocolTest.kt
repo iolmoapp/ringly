@@ -69,7 +69,6 @@ class Sr116ProtocolTest {
         val defaults = PlatformSettings()
         assertEquals(1, defaults.paseoHosts.size)
         assertEquals("Paseo Host", defaults.activeHost().name)
-        assertFalse(defaults.activeHost().userRenamed)
         assertEquals("http://127.0.0.1:6767/__ringly_bridge__/paseo-bridge.html", PaseoRelayBridge.BRIDGE_VIRTUAL_URL)
 
         assertEquals(
@@ -105,11 +104,10 @@ class Sr116ProtocolTest {
             name = "MacBook Pro",
             pairingUrl = "https://relay.example/1",
             password = "s1",
-            userRenamed = false,
             discoveredHostname = "MacBook Pro",
         )
         val h2 = PaseoHostProfile(id = "phone", name = "Local", pairingUrl = "ws://127.0.0.1:6767/ws")
-        val h3 = PaseoHostProfile(id = "vps", name = "Work VPS", pairingUrl = "ws://10.0.0.5:6767/ws", password = "s3", userRenamed = true)
+        val h3 = PaseoHostProfile(id = "vps", name = "Work VPS", pairingUrl = "ws://10.0.0.5:6767/ws", password = "s3")
         val cfg = PlatformSettings(paseoHosts = listOf(h1, h2, h3), activePaseoHostId = "mac")
 
         assertEquals("Local", cfg.nextHostAfter("mac").name)
@@ -132,7 +130,6 @@ class Sr116ProtocolTest {
         val round1 = PaseoHostProfile.fromMetaJson(meta1, "https://relay.example/1", "s1")!!
         assertEquals("MacBook Pro", round1.name)
         assertEquals("MacBook Pro", round1.discoveredHostname)
-        assertFalse(round1.userRenamed)
         assertEquals("https://relay.example/1", round1.pairingUrl)
         assertEquals("s1", round1.password)
     }
@@ -175,6 +172,19 @@ class Sr116ProtocolTest {
         val keyUpLine =
             "W/MiuiInputKeyEventLog( 1806): keyCode:24 down:false eventTime:3377910 downTime:3377896 policyFlags:22000000 flags:8 metaState:0 deviceId:10 isScreenOn:true keyguardActive:false repeatCount:0"
         assertNull(RingHidTapMonitor.parseLogLine(keyUpLine))
+
+        // Banner lines must NEVER falsely mark the logcat stream as approved!
+        assertFalse(RingHidTapMonitor.isRealSystemInputLogLine("--------- beginning of main"))
+        assertFalse(RingHidTapMonitor.isRealSystemInputLogLine("I/RingForegroundService( 1594): [BLE] Connected"))
+        assertTrue(RingHidTapMonitor.isRealSystemInputLogLine(motionDown))
+        assertTrue(RingHidTapMonitor.isRealSystemInputLogLine(keyLogLine))
+
+        // Shizuku uid-2000 relay pre-filter forwards only actionable input lines
+        assertFalse(com.ringly.app.input.ShizukuGrantUserService.shouldForwardHidLogLine("--------- beginning of main"))
+        assertFalse(com.ringly.app.input.ShizukuGrantUserService.shouldForwardHidLogLine(keyUpLine))
+        assertTrue(com.ringly.app.input.ShizukuGrantUserService.shouldForwardHidLogLine(motionDown))
+        assertTrue(com.ringly.app.input.ShizukuGrantUserService.shouldForwardHidLogLine(motionUp))
+        assertTrue(com.ringly.app.input.ShizukuGrantUserService.shouldForwardHidLogLine(keyLogLine))
     }
 
     @Test

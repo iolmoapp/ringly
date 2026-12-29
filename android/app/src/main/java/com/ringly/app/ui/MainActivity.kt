@@ -955,14 +955,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAddOrEditPaseoHostDialog(existing: PaseoHostProfile?) {
-        val etName = makeEditText(
-            "Host name (optional — auto-fills from Paseo)",
-            password = false,
-        ).apply {
-            if (existing != null && (existing.userRenamed || existing.discoveredHostname.isNotBlank())) {
-                setText(existing.name)
-            }
-        }
         val etUrl = makeEditText("Paseo pairing URL or 127.0.0.1:6767 (Paseolly)", password = false).apply {
             setText(existing?.pairingUrl.orEmpty())
         }
@@ -973,12 +965,11 @@ class MainActivity : AppCompatActivity() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(10), dp(18), dp(6))
-            addView(etName)
-            addView(etUrl, marginLp(top = 8))
+            addView(etUrl)
             addView(etPass, marginLp(top = 8))
             addView(
                 TextView(this@MainActivity).apply {
-                    text = "Leave Host name blank to auto-pull the Paseo host's real hostname on connect. Multiple hosts stay connected simultaneously (use 127.0.0.1:6767 for Paseolly on this phone)."
+                    text = "Host name is pulled automatically from Paseo (change the host name in Paseo to rename it). Multiple hosts stay connected simultaneously — use 127.0.0.1:6767 for Paseolly on this phone."
                     textSize = 11.5f
                     setTextColor(COLOR_MUTED)
                     setPadding(dp(2), dp(8), dp(2), 0)
@@ -990,7 +981,6 @@ class MainActivity : AppCompatActivity() {
             .setTitle(if (existing == null) "Add Paseo Host" else "Edit ${existing.name}")
             .setView(box)
             .setPositiveButton("Save") { _, _ ->
-                val name = etName.text.toString().trim()
                 val url = etUrl.text.toString().trim()
                 if (existing == null && url.isEmpty()) {
                     toast("Paste a Paseo pairing URL or endpoint")
@@ -998,20 +988,18 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (existing == null) {
                     RingForegroundService.instance?.addPaseoHost(
-                        name = name,
                         pairingUrl = url,
                         password = etPass.text.toString().trim(),
                         selectImmediately = true,
                     )
-                    toast("Added ${name.ifBlank { "Paseo Host" }} — connecting…")
+                    toast("Added Paseo Host — connecting…")
                 } else {
                     RingForegroundService.instance?.updatePaseoHost(
                         hostId = existing.id,
-                        name = name,
                         pairingUrl = url,
                         password = etPass.text.toString().trim(),
                     )
-                    toast("Updated ${name.ifBlank { existing.discoveredHostname.ifBlank { "Paseo Host" } }}")
+                    toast("Updated ${existing.name}")
                 }
             }
             .setNegativeButton("Cancel", null)

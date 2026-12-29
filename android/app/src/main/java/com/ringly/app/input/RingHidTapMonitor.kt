@@ -1,15 +1,20 @@
 package com.ringly.app.input
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Context
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.hardware.input.InputManager
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
+import com.ringly.app.BuildConfig
+import rikka.shizuku.Shizuku
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.ConcurrentHashMap
@@ -19,13 +24,19 @@ import kotlin.math.abs
 /**
  * Captures physical SR116 BLE HID clicks (0x3B MotionEvent gestures & 0x46 KeyEvents)
  * globally without AccessibilityService (Play Protect clean), distinguishing 1x / 2x / 3x / 4x
- * via BOTH multi-tap burst counting (680ms window) AND SR116 firmware gesture classification
- * (swipe direction / duration / keyCode) so 2x, 3x, and 4x never collapse onto 1x.
+ * via BOTH multi-tap burst counting (680ms window) AND SR116 firmware gesture classification.
+ *
+ * Transport priority:
+ *  1. Shizuku `shell` (uid 2000) logcat relay via [ShizukuGrantUserService] — immune to Android 13-15
+ *     LogcatManagerService "Allow once" background denials so physical taps never stop after updates/restarts.
+ *  2. Direct `READ_LOGS` logcat fallback — verifies actual MIUIInput/MiuiInputKeyEventLog lines (never
+ *     treating "--------- beginning of main" as approved) and auto-restarts unapproved streams on foreground.
  */
 class RingHidTapMonitor(
     private val context: Context,
     private val onTapSequence: (tapCount: Int, keyCode: Int, source: String) -> Unit,
     private val onRawRingKeyDown: (keyCode: Int) -> Unit = {},
+    private val onCaptureStateChanged: (active: Boolean, mode: String) -> Unit = { _, _ -> },
 ) {
     data class ParsedHidEvent(
         val deviceId: Int,
@@ -36,7 +47,8 @@ class RingHidTapMonitor(
         val downTimeMs: Long = 0L,
     )
 
-    private val inputManager = context.getSystemService(Context.INPUT_SERVICE) as InputManager
+    private val appCtx = context.applicationContext
+    private val inputManager = appCtx.getSystemService(Context.INPUT_SERVICE) as InputManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
     private val ringDeviceCache = ConcurrentHashMap<Int, Boolean>()
@@ -45,6 +57,13 @@ class RingHidTapMonitor(
     @Volatile private var logcatProcess: Process? = null
     @Volatile private var expectedRingName: String = "SR116"
     @Volatile private var hasApprovedStream: Boolean = false
+
+    // Shizuku uid-2000 persistent logcat relay state
+    @Volatile private var shizukuBinding = false
+    @Volatile private var shizukuStreamActive = false
+    @Volatile private var shizukuService: IShizukuGrantService? = null
+    @Volatile private var shizukuListenersRegistered = false
+    private var shizukuServiceArgs: Shizuku.UserServiceArgs? = null
 
     private var lastEventTimeMs = -1L
     private var lastEventWallMs = 0L
@@ -94,10 +113,81 @@ class RingHidTapMonitor(
         }
     }
 
-    fun hasReadLogsPermission(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_LOGS) == PackageManager.PERMISSION_GRANTED
+    private val shizukuLogCallback = object : IHidLogCallback.Stub() {
+        override fun onHidLogLine(line: String?) {
+            if (!running.get() || line.isNullOrEmpty()) return
+            hasApprovedStream = true
+            processRawLogLine(line)
+        }
+    }
 
-    fun isActive(): Boolean = running.get() && hasReadLogsPermission()
+    private val shizukuConn = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            shizukuBinding = false
+            if (!running.get() || binder == null || !binder.pingBinder()) {
+                unbindShizukuLogService()
+                return
+            }
+            val svc = IShizukuGrantService.Stub.asInterface(binder)
+            shizukuService = svc
+            val started = runCatching { svc.startHidLogStream(shizukuLogCallback) }.getOrDefault(false)
+            if (started) {
+                shizukuStreamActive = true
+                hasApprovedStream = true
+                stopLocalLogcatFallback()
+                Log.i(TAG, "Shizuku uid-2000 HID logcat stream active (zero-prompt)")
+                notifyCaptureState(true, "shizuku_shell")
+            } else {
+                Log.w(TAG, "Shizuku startHidLogStream returned false — keeping local fallback")
+                unbindShizukuLogService()
+                ensureLocalLogcatFallbackRunning()
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            val wasActive = shizukuStreamActive
+            shizukuBinding = false
+            shizukuStreamActive = false
+            shizukuService = null
+            if (wasActive && running.get()) {
+                Log.w(TAG, "Shizuku HID log service disconnected — falling back to READ_LOGS")
+                hasApprovedStream = false
+                if (hasReadLogsPermission()) {
+                    ensureLocalLogcatFallbackRunning()
+                }
+                notifyCaptureState(isActive(), "fallback_read_logs")
+                mainHandler.postDelayed({ tryAttachShizukuIfReady() }, 2_500L)
+            }
+        }
+    }
+
+    private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
+        if (running.get()) {
+            tryAttachShizukuIfReady()
+        }
+    }
+
+    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
+        if (shizukuStreamActive || shizukuBinding) {
+            shizukuStreamActive = false
+            shizukuBinding = false
+            shizukuService = null
+            hasApprovedStream = false
+            if (running.get() && hasReadLogsPermission()) {
+                ensureLocalLogcatFallbackRunning()
+            }
+            notifyCaptureState(isActive(), "shizuku_dead")
+        }
+    }
+
+    fun hasReadLogsPermission(): Boolean =
+        ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_LOGS) == PackageManager.PERMISSION_GRANTED
+
+    fun isShizukuStreamActive(): Boolean = shizukuStreamActive
+
+    fun hasVerifiedCapture(): Boolean = running.get() && (shizukuStreamActive || hasApprovedStream)
+
+    fun isActive(): Boolean = running.get() && (shizukuStreamActive || hasReadLogsPermission())
 
     fun setExpectedRingName(name: String?) {
         if (!name.isNullOrBlank()) {
@@ -116,19 +206,53 @@ class RingHidTapMonitor(
     }
 
     fun start(): Boolean {
-        if (!hasReadLogsPermission()) {
-            Log.i(TAG, "READ_LOGS not granted yet; background HID log monitor inactive")
+        val shizukuReady = ShizukuPermissionHelper.isShizukuReady()
+        val hasReadLogs = hasReadLogsPermission()
+        if (!shizukuReady && !hasReadLogs) {
+            Log.i(TAG, "Neither Shizuku nor READ_LOGS available yet; background HID monitor inactive")
+            registerShizukuLifecycleListeners()
             return false
         }
-        if (running.getAndSet(true)) return true
+        val alreadyRunning = running.getAndSet(true)
+        if (!alreadyRunning) {
+            runCatching { inputManager.registerInputDeviceListener(inputDeviceListener, mainHandler) }
+            ringDeviceCache.clear()
+            registerShizukuLifecycleListeners()
+        }
 
-        runCatching { inputManager.registerInputDeviceListener(inputDeviceListener, mainHandler) }
-        ringDeviceCache.clear()
-
-        val t = Thread({ runLogcatLoop() }, "Ringly-HidMonitor").apply { isDaemon = true }
-        workerThread = t
-        t.start()
+        if (shizukuReady) {
+            tryAttachShizukuIfReady()
+        }
+        if (!shizukuStreamActive && hasReadLogs) {
+            ensureLocalLogcatFallbackRunning()
+        }
         return true
+    }
+
+    fun tryAttachShizukuIfReady(): Boolean {
+        if (shizukuStreamActive) return true
+        if (!ShizukuPermissionHelper.isShizukuReady()) return false
+        if (!running.get()) {
+            return start()
+        }
+        if (shizukuBinding) return true
+        shizukuBinding = true
+        val args = Shizuku.UserServiceArgs(
+            ComponentName(appCtx.packageName, ShizukuGrantUserService::class.java.name),
+        )
+            .daemon(false)
+            .processNameSuffix("hid_log")
+            .debuggable(BuildConfig.DEBUG)
+            .version(BuildConfig.VERSION_CODE)
+        shizukuServiceArgs = args
+        return runCatching {
+            Shizuku.bindUserService(args, shizukuConn)
+            true
+        }.getOrElse { err ->
+            shizukuBinding = false
+            Log.w(TAG, "Failed binding Shizuku HID log service: ${err.message}")
+            false
+        }
     }
 
     fun stop() {
@@ -136,19 +260,80 @@ class RingHidTapMonitor(
         hasApprovedStream = false
         mainHandler.removeCallbacks(flushTapRunnable)
         runCatching { inputManager.unregisterInputDeviceListener(inputDeviceListener) }
+        unregisterShizukuLifecycleListeners()
+        unbindShizukuLogService()
+        stopLocalLogcatFallback()
+        ringDeviceCache.clear()
+    }
+
+    /**
+     * Called when Ringly UI comes to foreground:
+     *  - Upgrades immediately to Shizuku uid-2000 stream if Shizuku is running.
+     *  - Otherwise, if local READ_LOGS logcat was started in background and silently neutered to
+     *    self-only logs by Android 13-15 LogcatManagerService (hasApprovedStream == false), destroys
+     *    the stalled process so a fresh foreground `logcat` cleanly prompts for approval.
+     */
+    fun onAppForegrounded() {
+        if (tryAttachShizukuIfReady()) return
+        if (!running.get() || shizukuStreamActive || hasApprovedStream) return
+        if (!hasReadLogsPermission()) return
+        val proc = logcatProcess
+        if (proc != null) {
+            Log.i(TAG, "Restarting unapproved background logcat in foreground to restore MIUIInput stream")
+            runCatching { proc.destroy() }
+            logcatProcess = null
+        }
+        workerThread?.interrupt()
+        ensureLocalLogcatFallbackRunning()
+    }
+
+    private fun registerShizukuLifecycleListeners() {
+        if (shizukuListenersRegistered) return
+        shizukuListenersRegistered = true
+        runCatching { Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener) }
+        runCatching { Shizuku.addBinderDeadListener(shizukuBinderDeadListener) }
+    }
+
+    private fun unregisterShizukuLifecycleListeners() {
+        if (!shizukuListenersRegistered) return
+        shizukuListenersRegistered = false
+        runCatching { Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener) }
+        runCatching { Shizuku.removeBinderDeadListener(shizukuBinderDeadListener) }
+    }
+
+    private fun unbindShizukuLogService() {
+        shizukuStreamActive = false
+        shizukuBinding = false
+        val svc = shizukuService
+        shizukuService = null
+        if (svc != null) {
+            runCatching { svc.stopHidLogStream() }
+        }
+        val args = shizukuServiceArgs
+        shizukuServiceArgs = null
+        if (args != null) {
+            runCatching { Shizuku.unbindUserService(args, shizukuConn, true) }
+        }
+    }
+
+    private fun ensureLocalLogcatFallbackRunning() {
+        if (!running.get() || shizukuStreamActive || !hasReadLogsPermission()) return
+        val existing = workerThread
+        if (existing != null && existing.isAlive) return
+        val t = Thread({ runLogcatLoop() }, "Ringly-HidMonitor").apply { isDaemon = true }
+        workerThread = t
+        t.start()
+    }
+
+    private fun stopLocalLogcatFallback() {
         runCatching { logcatProcess?.destroy() }
         logcatProcess = null
         workerThread?.interrupt()
         workerThread = null
-        ringDeviceCache.clear()
     }
 
-    /** If logcat started in background and was denied/sleeping before UI opened, wake backoff once; never touch an active stream. */
-    fun onAppForegrounded() {
-        if (!running.get() || hasApprovedStream) return
-        if (logcatProcess == null) {
-            workerThread?.interrupt()
-        }
+    private fun notifyCaptureState(active: Boolean, mode: String) {
+        mainHandler.post { onCaptureStateChanged(active, mode) }
     }
 
     /** Captures full MotionEvent swipe vector in foreground so 1x/2x/3x/4x classify cleanly. */
@@ -258,12 +443,27 @@ class RingHidTapMonitor(
         }
     }
 
+    private fun processRawLogLine(line: String) {
+        val ev = parseLogLine(line) ?: return
+        if (ev.isMotion && ev.isUp) {
+            handleBackgroundMotionUp(ev.deviceId, ev.eventTimeMs, ev.downTimeMs)
+        } else {
+            handleKeyDown(
+                deviceId = ev.deviceId,
+                keyCode = ev.keyCode,
+                eventTimeMs = ev.eventTimeMs,
+                source = if (ev.isMotion) "ring_hid_motion" else "ring_hid_key",
+                isMotion = ev.isMotion,
+            )
+        }
+    }
+
     private fun runLogcatLoop() {
         var rapidFailureCount = 0
-        while (running.get()) {
+        while (running.get() && !shizukuStreamActive) {
             var proc: Process? = null
             val startedAt = System.currentTimeMillis()
-            var linesRead = 0
+            var realSystemLinesRead = 0
             try {
                 proc = ProcessBuilder(
                     "logcat",
@@ -278,27 +478,22 @@ class RingHidTapMonitor(
                 logcatProcess = proc
 
                 BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                    while (running.get()) {
+                    while (running.get() && !shizukuStreamActive) {
                         val line = reader.readLine() ?: break
-                        linesRead += 1
-                        hasApprovedStream = true
-                        rapidFailureCount = 0
-                        val ev = parseLogLine(line) ?: continue
-                        if (ev.isMotion && ev.isUp) {
-                            handleBackgroundMotionUp(ev.deviceId, ev.eventTimeMs, ev.downTimeMs)
-                        } else {
-                            handleKeyDown(
-                                deviceId = ev.deviceId,
-                                keyCode = ev.keyCode,
-                                eventTimeMs = ev.eventTimeMs,
-                                source = if (ev.isMotion) "ring_hid_motion" else "ring_hid_key",
-                                isMotion = ev.isMotion,
-                            )
+                        // Never mark approved on "--------- beginning of main"; require a real MIUIInput line!
+                        if (isRealSystemInputLogLine(line)) {
+                            realSystemLinesRead += 1
+                            if (!hasApprovedStream) {
+                                hasApprovedStream = true
+                                notifyCaptureState(true, "direct_read_logs")
+                            }
+                            rapidFailureCount = 0
+                            processRawLogLine(line)
                         }
                     }
                 }
             } catch (err: Throwable) {
-                if (running.get()) {
+                if (running.get() && !shizukuStreamActive) {
                     Log.w(TAG, "HID monitor loop restarted: ${err.message}")
                 }
             } finally {
@@ -306,10 +501,10 @@ class RingHidTapMonitor(
                 if (logcatProcess === proc) logcatProcess = null
             }
 
-            if (running.get()) {
+            if (running.get() && !shizukuStreamActive) {
                 val aliveMs = System.currentTimeMillis() - startedAt
                 // Avoid re-triggering Android 13+ one-time log access dialog in a tight loop if logd rejected/closed quickly.
-                val backoffMs = if (linesRead == 0 && aliveMs < 4_000L) {
+                val backoffMs = if (realSystemLinesRead == 0 && aliveMs < 4_000L) {
                     rapidFailureCount = (rapidFailureCount + 1).coerceAtMost(4)
                     30_000L * rapidFailureCount
                 } else {
@@ -319,7 +514,7 @@ class RingHidTapMonitor(
                 try {
                     Thread.sleep(backoffMs)
                 } catch (_: InterruptedException) {
-                    if (!running.get()) break
+                    if (!running.get() || shizukuStreamActive) break
                 }
             }
         }
@@ -347,6 +542,12 @@ class RingHidTapMonitor(
         private val MIUI_NOTIFY_MOTION_UP_REGEX = Regex(
             """\[MotionEvent]\s+notifyMotion\s*-\s*eventTime=(\d+),\s*deviceId=(\d+).*?action=0x1,.*?downTime=(\d+)""",
         )
+
+        /** True only for real system input log lines, never for `--------- beginning of main`. */
+        fun isRealSystemInputLogLine(line: String): Boolean {
+            if (line.startsWith("---------")) return false
+            return line.contains("MIUIInput") || line.contains("MiuiInputKeyEventLog")
+        }
 
         fun isRingDeviceMatch(device: InputDevice?, expectedName: String = "SR116"): Boolean {
             if (device == null || !device.isExternal) return false

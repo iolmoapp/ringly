@@ -1,14 +1,19 @@
 package com.ringly.app.input
 
 import android.content.Context
+import android.os.IBinder
 import androidx.annotation.Keep
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
 /**
- * Ephemeral Shizuku UserService running in shell (uid 2000) context strictly scoped to
- * granting android.permission.READ_LOGS to com.ringly.app.
+ * Shizuku UserService running in shell (uid 2000) context:
+ *  1. Grants android.permission.READ_LOGS to com.ringly.app.
+ *  2. Streams MIUIInput / MiuiInputKeyEventLog lines directly from uid 2000 `logcat`, bypassing
+ *     Android 13-15 LogcatManagerService one-time "Allow once" restrictions that otherwise block
+ *     background HID tap detection after app updates or service restarts.
  */
 @Keep
 class ShizukuGrantUserService : IShizukuGrantService.Stub {
@@ -19,7 +24,18 @@ class ShizukuGrantUserService : IShizukuGrantService.Stub {
     @Keep
     constructor(@Suppress("UNUSED_PARAMETER") context: Context) : super()
 
+    private val streamRunning = AtomicBoolean(false)
+    @Volatile private var streamThread: Thread? = null
+    @Volatile private var logcatProcess: Process? = null
+    @Volatile private var activeCallback: IHidLogCallback? = null
+    @Volatile private var activeBinder: IBinder? = null
+
+    private val deathRecipient = IBinder.DeathRecipient {
+        stopHidLogStream()
+    }
+
     override fun destroy() {
+        stopHidLogStream()
         exitProcess(0)
     }
 
@@ -43,8 +59,92 @@ class ShizukuGrantUserService : IShizukuGrantService.Stub {
         }
     }
 
+    override fun startHidLogStream(callback: IHidLogCallback?): Boolean {
+        if (callback == null) return false
+        stopHidLogStream()
+
+        val binder = callback.asBinder()
+        activeCallback = callback
+        activeBinder = binder
+        runCatching { binder.linkToDeath(deathRecipient, 0) }
+        streamRunning.set(true)
+
+        val t = Thread({
+            while (streamRunning.get()) {
+                var proc: Process? = null
+                try {
+                    proc = ProcessBuilder(
+                        "logcat",
+                        "-T",
+                        "1",
+                        "-v",
+                        "brief",
+                        "-s",
+                        "MiuiInputKeyEventLog:W",
+                        "MIUIInput:I",
+                    ).redirectErrorStream(true).start()
+                    logcatProcess = proc
+
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                        while (streamRunning.get()) {
+                            val line = reader.readLine() ?: break
+                            if (!shouldForwardHidLogLine(line)) continue
+                            val cb = activeCallback ?: break
+                            try {
+                                cb.onHidLogLine(line)
+                            } catch (_: Throwable) {
+                                // Client died or disconnected; stop streaming cleanly.
+                                streamRunning.set(false)
+                                break
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Restart cleanly below if still active.
+                } finally {
+                    runCatching { proc?.destroy() }
+                    if (logcatProcess === proc) logcatProcess = null
+                }
+                if (streamRunning.get()) {
+                    try {
+                        Thread.sleep(1_500L)
+                    } catch (_: InterruptedException) {
+                        if (!streamRunning.get()) break
+                    }
+                }
+            }
+        }, "Ringly-ShizukuHidLog").apply { isDaemon = true }
+        streamThread = t
+        t.start()
+        return true
+    }
+
+    override fun stopHidLogStream() {
+        streamRunning.set(false)
+        val b = activeBinder
+        activeBinder = null
+        activeCallback = null
+        if (b != null) {
+            runCatching { b.unlinkToDeath(deathRecipient, 0) }
+        }
+        runCatching { logcatProcess?.destroy() }
+        logcatProcess = null
+        streamThread?.interrupt()
+        streamThread = null
+    }
+
+    override fun isHidLogStreamRunning(): Boolean = streamRunning.get() && logcatProcess != null
+
     companion object {
         private const val TARGET_PACKAGE = "com.ringly.app"
         private const val TARGET_PERMISSION = "android.permission.READ_LOGS"
+
+        fun shouldForwardHidLogLine(line: String): Boolean {
+            if (line.startsWith("---------")) return false
+            if (line.contains("notifyMotion")) return line.contains("action=0x0") || line.contains("action=0x1")
+            if (line.contains("notifyKey")) return line.contains("action=0x0")
+            if (line.contains("MiuiInputKeyEventLog")) return line.contains("down:true")
+            return false
+        }
     }
 }

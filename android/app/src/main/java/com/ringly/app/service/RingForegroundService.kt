@@ -255,14 +255,19 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     private val hidPermissionWatchRunnable = object : Runnable {
         override fun run() {
+            if (!hidMonitor.isShizukuStreamActive()) {
+                hidMonitor.tryAttachShizukuIfReady()
+            }
             if (!hidMonitor.isActive()) {
                 val started = hidMonitor.start()
                 if (started) {
                     updateState { copy(physicalTapCaptureActive = true) }
-                    appendLog("HID", "READ_LOGS granted — background 1x–3x tap capture active")
+                    appendLog("HID", "Background 1x–3x tap capture active")
                     return
                 }
-                mainHandler.postDelayed(this, 5_000L)
+            }
+            if (!hidMonitor.isShizukuStreamActive()) {
+                mainHandler.postDelayed(this, 6_000L)
             }
         }
     }
@@ -607,6 +612,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     scheduleVolumeCreepCompensation()
                 }
             },
+            onCaptureStateChanged = { active, mode ->
+                val prev = currentState().physicalTapCaptureActive
+                updateState { copy(physicalTapCaptureActive = active) }
+                appendLog("HID", "Tap capture state -> active=$active mode=$mode")
+                if (active != prev) scheduleHealthSync()
+            },
         )
         val hidStarted = hidMonitor.start()
 
@@ -839,6 +850,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     fun ensureHidMonitorStarted(fromForegroundUi: Boolean = false): Boolean {
         val prev = currentState().physicalTapCaptureActive
+        if (!hidMonitor.isShizukuStreamActive()) {
+            hidMonitor.tryAttachShizukuIfReady()
+        }
         val active = if (hidMonitor.isActive()) true else hidMonitor.start()
         if (fromForegroundUi && active) {
             hidMonitor.onAppForegrounded()
@@ -1096,15 +1110,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         return nextHost
     }
 
-    fun addPaseoHost(name: String, pairingUrl: String, password: String, selectImmediately: Boolean = true) {
-        val trimmedName = name.trim()
-        val hasCustomName = trimmedName.isNotEmpty()
+    fun addPaseoHost(pairingUrl: String, password: String, selectImmediately: Boolean = true) {
         val newHost = PaseoHostProfile(
             id = RinglySettingsStore.newHostId(),
-            name = if (hasCustomName) trimmedName else "Paseo Host",
+            name = "Paseo Host",
             pairingUrl = pairingUrl.trim(),
             password = password.trim(),
-            userRenamed = hasCustomName,
         )
         val cur = currentState().settings
         val next = cur.copy(
@@ -1119,9 +1130,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         )
     }
 
-    fun updatePaseoHost(hostId: String, name: String, pairingUrl: String, password: String) {
+    fun updatePaseoHost(hostId: String, pairingUrl: String, password: String) {
         val cur = currentState().settings
-        val trimmedName = name.trim()
         var endpointChanged = false
         val updated = cur.paseoHosts.map { h ->
             if (h.id != hostId) {
@@ -1129,13 +1139,11 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             } else {
                 val cleanUrl = pairingUrl.trim()
                 val cleanPw = password.trim()
-                if (cleanUrl != h.pairingUrl || cleanPw != h.password) endpointChanged = true
-                val resolvedName = trimmedName.ifBlank { h.discoveredHostname.ifBlank { "Paseo Host" } }
-                val renamed = trimmedName.isNotBlank() &&
-                    !trimmedName.equals(h.discoveredHostname, ignoreCase = true)
+                val urlChanged = cleanUrl != h.pairingUrl
+                if (urlChanged || cleanPw != h.password) endpointChanged = true
                 h.copy(
-                    name = resolvedName,
-                    userRenamed = renamed,
+                    name = if (urlChanged) "Paseo Host" else h.discoveredHostname.ifBlank { h.name.ifBlank { "Paseo Host" } },
+                    discoveredHostname = if (urlChanged) "" else h.discoveredHostname,
                     pairingUrl = cleanUrl,
                     password = cleanPw,
                 )
@@ -2859,27 +2867,21 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             if (cleanHost.isNotEmpty()) {
                 val cur = currentState().settings
                 val existing = cur.hostById(hostId)
-                if (existing != null) {
-                    val shouldAutoName = !existing.userRenamed && existing.name != cleanHost
-                    val hostMetaChanged = shouldAutoName || existing.discoveredHostname != cleanHost
-                    if (hostMetaChanged) {
-                        val updated = cur.withHostUpdated(hostId) { h ->
-                            h.copy(
-                                name = if (shouldAutoName) cleanHost else h.name,
-                                discoveredHostname = cleanHost,
-                            )
-                        }
-                        store.save(updated)
-                        updateState {
-                            copy(
-                                settings = updated,
-                                lastGestureText = formatGestureSummary(updated),
-                            ).withProjectedActiveHost()
-                        }
-                        if (shouldAutoName) {
-                            appendLog("HOST", "Auto-named remote Paseo host $hostId -> $cleanHost")
-                        }
+                if (existing != null && (existing.name != cleanHost || existing.discoveredHostname != cleanHost)) {
+                    val updated = cur.withHostUpdated(hostId) { h ->
+                        h.copy(
+                            name = cleanHost,
+                            discoveredHostname = cleanHost,
+                        )
                     }
+                    store.save(updated)
+                    updateState {
+                        copy(
+                            settings = updated,
+                            lastGestureText = formatGestureSummary(updated),
+                        ).withProjectedActiveHost()
+                    }
+                    appendLog("HOST", "Synced Paseo host name $hostId -> $cleanHost")
                 }
             }
             // Ringly is ALWAYS the authoritative source of truth at the moment of connecting.

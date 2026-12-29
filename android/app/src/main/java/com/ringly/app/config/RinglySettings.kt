@@ -113,7 +113,6 @@ data class PaseoHostProfile(
     val name: String,
     val pairingUrl: String = "",
     val password: String = "",
-    val userRenamed: Boolean = false,
     val discoveredHostname: String = "",
     val paseoModel: String = "auto",
     val paseoAccountId: String = "auto",
@@ -131,7 +130,6 @@ data class PaseoHostProfile(
     fun toMetaJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("name", name)
-        .put("userRenamed", userRenamed)
         .put("discoveredHostname", discoveredHostname)
         .put("paseoModel", paseoModel)
         .put("paseoAccountId", paseoAccountId)
@@ -144,7 +142,9 @@ data class PaseoHostProfile(
     companion object {
         fun fromMetaJson(o: JSONObject, pairingUrl: String, password: String): PaseoHostProfile? {
             val id = o.optString("id", "").trim()
-            val name = o.optString("name", "").trim()
+            val discovered = o.optString("discoveredHostname", "").trim()
+            val rawName = o.optString("name", "").trim()
+            val name = discovered.ifBlank { rawName }
             if (id.isEmpty() || name.isEmpty()) return null
             // Preserve legacy loopback URL if migrating an existing v2.0/v2.1 host entry to connect to Paseolly.
             val wasLegacyLocal = o.optBoolean("isLocalDaemon", false)
@@ -154,8 +154,7 @@ data class PaseoHostProfile(
                 name = name,
                 pairingUrl = resolvedUrl,
                 password = password,
-                userRenamed = o.optBoolean("userRenamed", false),
-                discoveredHostname = o.optString("discoveredHostname", "").trim(),
+                discoveredHostname = discovered,
                 paseoModel = o.optString("paseoModel", "auto").ifBlank { "auto" },
                 paseoAccountId = o.optString("paseoAccountId", "auto").ifBlank { "auto" },
                 paseoProjectPath = o.optString("paseoProjectPath", "/").ifBlank { "/" },
@@ -266,7 +265,6 @@ class RinglySettingsStore(private val context: Context) {
                 name = "Paseo Host",
                 pairingUrl = legacyUrl,
                 password = "",
-                userRenamed = false,
                 paseoModel = plainPrefs.getString(KEY_PASEO_MODEL, "auto").orEmpty().ifBlank { "auto" },
                 paseoAccountId = plainPrefs.getString(KEY_PASEO_ACCOUNT, "auto").orEmpty().ifBlank { "auto" },
                 paseoProjectPath = plainPrefs.getString(KEY_PASEO_PROJECT_PATH, "/").orEmpty().ifBlank { "/" },

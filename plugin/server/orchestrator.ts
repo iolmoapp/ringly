@@ -11,7 +11,7 @@ import type {
   RinglyConfig,
 } from "../shared/contracts";
 import { createLocalDaemonPool, type LocalDaemonClient } from "./local-daemon";
-import { readDaemonConfig } from "./speech";
+import { checkSpeechStatus, readDaemonConfig } from "./speech";
 import {
   getOrchestratorLastActiveAt,
   getSavedOrchestratorAgentId,
@@ -175,9 +175,62 @@ const BASE_VOICE_PROMPT = [
   "- State concrete agent names, status, and outcomes — never guess.",
 ].join("\n");
 
+const FALLBACK_DEFAULT_MODELS: Record<string, string> = {
+  antigravity: "antigravity/gemini-4-neon",
+  antigravitly: "antigravitly/gemini-3-flash",
+  codex: "codex/gpt-5.4-mini",
+  claude: "claude/haiku",
+  opencode: "opencode/default",
+  pi: "pi/default",
+};
+
+async function resolveDefaultModelForProvider(paseo: PaseoApi, providerRoot: string): Promise<string> {
+  const root = normalizeProviderRoot(providerRoot) || "antigravity";
+  try {
+    const res = await Promise.race([
+      paseo.providers.listModels(root),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+    ]);
+    const list =
+      (
+        res as {
+          models?: Array<{ id?: string; isDefault?: boolean }>;
+        } | null
+      )?.models ?? [];
+    const chosen = list.find((m) => m?.isDefault && m.id?.trim()) ?? list.find((m) => m?.id?.trim());
+    if (chosen?.id?.trim()) {
+      const id = chosen.id.trim();
+      return id.includes("/") ? id : `${root}/${id}`;
+    }
+  } catch {
+    // Fall back to known default below.
+  }
+  return FALLBACK_DEFAULT_MODELS[root] ?? `${root}/default`;
+}
+
+/**
+ * Guarantees @getpaseo/client's required "provider/model" format even on hosts with no
+ * prior active agents or when a bare provider name was saved.
+ */
+export async function ensureProviderModelSpec(paseo: PaseoApi, rawSpec: string): Promise<string> {
+  const trimmed = rawSpec.trim();
+  if (!trimmed || trimmed === "auto") {
+    return resolveDefaultModelForProvider(paseo, "antigravity");
+  }
+  const slash = trimmed.indexOf("/");
+  if (slash > 0) {
+    const root = normalizeProviderRoot(trimmed.slice(0, slash));
+    const model = trimmed.slice(slash + 1).trim();
+    if (root && model) return `${root}/${model}`;
+  }
+  return resolveDefaultModelForProvider(paseo, trimmed);
+}
+
 export async function resolveOrchestratorProvider(paseo: PaseoApi, config: RinglyConfig): Promise<string> {
   const configured = config.orchestratorProvider.trim();
-  if (configured && configured !== "auto") return configured;
+  if (configured && configured !== "auto") {
+    return ensureProviderModelSpec(paseo, configured);
+  }
 
   // Prefer Paseo's own Voice Mode LLM setting if configured.
   const daemonCfg = readDaemonConfig();
@@ -185,7 +238,7 @@ export async function resolveOrchestratorProvider(paseo: PaseoApi, config: Ringl
   if (llm && typeof llm.provider === "string" && llm.provider.trim()) {
     const p = llm.provider.trim();
     const m = typeof llm.model === "string" && llm.model.trim() ? llm.model.trim() : "";
-    return m && !p.includes("/") ? `${p}/${m}` : p;
+    return ensureProviderModelSpec(paseo, m && !p.includes("/") ? `${p}/${m}` : p);
   }
 
   // Prefer a provider that has a recent healthy agent (guarantees active login).
@@ -200,13 +253,13 @@ export async function resolveOrchestratorProvider(paseo: PaseoApi, config: Ringl
     if (healthy) {
       const p = healthy.agent.provider;
       const m = healthy.agent.model;
-      return m ? `${p}/${m}` : p;
+      return ensureProviderModelSpec(paseo, m ? `${p}/${m}` : p);
     }
   } catch {
     // Fall through to provider catalog check.
   }
 
-  // Pick fastest available installed provider.
+  // Pick fastest available installed provider and resolve a concrete provider/model ID.
   try {
     const available = await paseo.providers.listAvailable();
     const enabled = new Set(
@@ -214,18 +267,18 @@ export async function resolveOrchestratorProvider(paseo: PaseoApi, config: Ringl
         .filter((p) => p.available)
         .map((p) => p.provider),
     );
-    if (enabled.has("antigravity")) return "antigravity";
-    if (enabled.has("antigravitly")) return "antigravitly";
-    if (enabled.has("codex")) return "codex";
-    if (enabled.has("claude")) return "claude/haiku";
-    if (enabled.has("opencode")) return "opencode";
-    if (enabled.has("pi")) return "pi";
+    if (enabled.has("antigravity")) return resolveDefaultModelForProvider(paseo, "antigravity");
+    if (enabled.has("antigravitly")) return resolveDefaultModelForProvider(paseo, "antigravitly");
+    if (enabled.has("codex")) return resolveDefaultModelForProvider(paseo, "codex");
+    if (enabled.has("claude")) return resolveDefaultModelForProvider(paseo, "claude");
+    if (enabled.has("opencode")) return resolveDefaultModelForProvider(paseo, "opencode");
+    if (enabled.has("pi")) return resolveDefaultModelForProvider(paseo, "pi");
     const first = Array.from(enabled)[0];
-    if (first) return first;
+    if (first) return resolveDefaultModelForProvider(paseo, first);
   } catch {
     // Fall through to safe default.
   }
-  return "antigravity";
+  return resolveDefaultModelForProvider(paseo, "antigravity");
 }
 
 async function resolveLiveHandle(paseo: PaseoApi, agentId: string): Promise<PaseoAgentHandle | null> {
@@ -441,6 +494,8 @@ export async function listAvailableModels(
   providerModes: Record<string, PermissionModeOption[]>;
   accounts: PaseoAccountOption[];
   projects: PaseoProjectOption[];
+  hasServerStt: boolean;
+  hasServerTts: boolean;
 }> {
   const defaultProvider = await resolveOrchestratorProvider(paseo, config);
   const seen = new Set<string>();
@@ -538,8 +593,20 @@ export async function listAvailableModels(
     }
   }
 
-  const [accounts, projects] = await Promise.all([listPaseoAccounts(), listAvailableProjects(paseo)]);
-  return { defaultProvider, models, providerModes, accounts, projects };
+  const [accounts, projects, speech] = await Promise.all([
+    listPaseoAccounts(),
+    listAvailableProjects(paseo),
+    checkSpeechStatus(config.sttModelOverride),
+  ]);
+  return {
+    defaultProvider,
+    models,
+    providerModes,
+    accounts,
+    projects,
+    hasServerStt: speech.stt.ok,
+    hasServerTts: speech.tts.ok,
+  };
 }
 
 function matchesProviderSpec(agent: { provider?: string; model?: string | null }, spec: string): boolean {
@@ -1018,7 +1085,9 @@ export async function ensureOrchestratorAgent(
   }
 
   // 4. Open a new "Ringly" session inside an existing active/archived "Ringly" workspace (or create one if none exists).
-  const provider = wantedModel || (await resolveOrchestratorProvider(paseo, config));
+  const provider = wantedModel
+    ? await ensureProviderModelSpec(paseo, wantedModel)
+    : await resolveOrchestratorProvider(paseo, config);
   const effectiveThinking = wantedThinking ?? (provider.startsWith("antigravity") ? "low" : undefined);
   const resolvedMode = await resolveProviderModeForSpec(paseo, provider, wantedMode);
   const systemPrompt = config.systemPromptExtra.trim()

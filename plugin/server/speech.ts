@@ -279,10 +279,35 @@ function resolveTts(speedOverride?: number): ResolvedTts {
   };
 }
 
+let sherpaRuntimeAvailable: boolean | null = null;
+let cachedSherpaModule: Record<string, unknown> | null = null;
+
+export function hasLocalSpeechRuntime(): boolean {
+  if (sherpaRuntimeAvailable !== null) return sherpaRuntimeAvailable;
+  try {
+    const mod = ["sherpa-onnx", "node"].join("-");
+    cachedSherpaModule = require(mod) as Record<string, unknown>;
+    sherpaRuntimeAvailable = Boolean(cachedSherpaModule);
+  } catch {
+    sherpaRuntimeAvailable = false;
+  }
+  return sherpaRuntimeAvailable;
+}
+
 function loadSherpa(): Record<string, unknown> {
   // Non-literal require uses Paseo daemon's bundled sherpa-onnx-node runtime.
-  const mod = ["sherpa-onnx", "node"].join("-");
-  return require(mod) as Record<string, unknown>;
+  if (cachedSherpaModule) return cachedSherpaModule;
+  try {
+    const mod = ["sherpa-onnx", "node"].join("-");
+    const loaded = require(mod) as Record<string, unknown>;
+    cachedSherpaModule = loaded;
+    sherpaRuntimeAvailable = true;
+    return loaded;
+  } catch (err) {
+    sherpaRuntimeAvailable = false;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Local STT unavailable on this host (sherpa-onnx-node missing: ${msg})`);
+  }
 }
 
 interface LocalRecognizer {
@@ -369,7 +394,7 @@ function getLocalStt(stt: Extract<ResolvedStt, { provider: "local" }>): Promise<
   }
   const ready = (async (): Promise<LocalRecognizer> => {
     const missing = requiredFiles(stt.engine).filter((f) => !fs.existsSync(path.join(stt.dir, f)));
-    if (missing.length) throw new Error(`Missing local STT files in ${stt.dir}: ${missing.join(", ")}`);
+    if (missing.length) throw new Error(`Local STT unavailable: missing files in ${stt.dir}: ${missing.join(", ")}`);
     interface SherpaRec {
       createStream(): { acceptWaveform(x: { samples: Float32Array; sampleRate: number }): void; free?: () => void };
       decode(s: unknown): void;
@@ -635,6 +660,14 @@ export async function checkSpeechStatus(modelOverride?: string): Promise<{ stt: 
         modelId: stt.model,
         problem: stt.apiKey ? undefined : "Missing OpenAI STT API key",
       };
+    } else if (!hasLocalSpeechRuntime()) {
+      sttStatus = {
+        ok: false,
+        label: stt.label,
+        provider: "local",
+        modelId: stt.modelId,
+        problem: "Local STT unavailable on this host (uses phone Neural STT)",
+      };
     } else {
       const missing = requiredFiles(stt.engine).filter((f) => !fs.existsSync(path.join(stt.dir, f)));
       sttStatus = {
@@ -659,6 +692,14 @@ export async function checkSpeechStatus(modelOverride?: string): Promise<{ stt: 
         provider: "openai",
         modelId: tts.model,
         problem: tts.apiKey ? undefined : "Missing OpenAI TTS API key",
+      };
+    } else if (!hasLocalSpeechRuntime()) {
+      ttsStatus = {
+        ok: false,
+        label: tts.label,
+        provider: "local",
+        modelId: tts.modelId,
+        problem: "Local TTS unavailable on this host (uses phone Neural TTS)",
       };
     } else {
       const missing = requiredFiles(tts.engine).filter((f) => !fs.existsSync(path.join(tts.dir, f)));

@@ -416,4 +416,30 @@ class Sr116ProtocolTest {
         assertEquals(74, filtered.min())
         assertEquals(80, filtered.max())
     }
+
+    @Test
+    fun normalizesQuietRingMicPcm16AndRejectsSilence() {
+        // Silence should return null immediately.
+        val silent = ByteArray(3200)
+        assertNull(com.ringly.app.audio.OnDeviceSpeechTranscriber.normalizePcm16ForSpeech(silent))
+
+        // Quiet ring mic signal (~400 peak with +200 DC offset) should center and boost toward ~65% full scale.
+        val sampleCount = 1600
+        val quiet = ByteArray(sampleCount * 2)
+        for (i in 0 until sampleCount) {
+            val s = 200 + if (i % 2 == 0) 400 else -400
+            quiet[i * 2] = (s and 0xFF).toByte()
+            quiet[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+        }
+        val boosted = com.ringly.app.audio.OnDeviceSpeechTranscriber.normalizePcm16ForSpeech(quiet)
+        assertNotNull(boosted)
+        var maxAbs = 0
+        for (i in 0 until sampleCount) {
+            val lo = boosted!![i * 2].toInt() and 0xFF
+            val hi = boosted[i * 2 + 1].toInt()
+            val v = kotlin.math.abs((hi shl 8) or lo)
+            if (v > maxAbs) maxAbs = v
+        }
+        assertTrue("Expected boosted peak >= 15000, got $maxAbs", maxAbs >= 15_000)
+    }
 }

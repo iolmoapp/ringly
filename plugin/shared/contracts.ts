@@ -466,6 +466,8 @@ export const ringlyProvidersListRpc = defineRpc({
     providerModes: z.record(z.string(), z.array(permissionModeOptionSchema)).optional(),
     accounts: z.array(paseoAccountSchema).optional(),
     projects: z.array(paseoProjectSchema).optional(),
+    hasServerStt: z.boolean().optional(),
+    hasServerTts: z.boolean().optional(),
   }),
 });
 

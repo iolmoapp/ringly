@@ -66,6 +66,8 @@ class PaseoRelayBridge(
             providerModes: Map<String, List<PermissionModeOption>>,
             accounts: List<PaseoAccountOption>,
             projects: List<PaseoProjectOption>,
+            hasServerStt: Boolean,
+            hasServerTts: Boolean,
         )
 
         fun onRemoteSettingsSynced(hostId: String, settingsJson: String, source: String)
@@ -473,7 +475,9 @@ class PaseoRelayBridge(
                         )
                     }
                 }
-                listener.onPaseoModels(hostId, defaultProv, list, pmMap, accounts, projects)
+                val hasServerStt = if (root.has("hasServerStt")) root.optBoolean("hasServerStt", true) else true
+                val hasServerTts = if (root.has("hasServerTts")) root.optBoolean("hasServerTts", true) else true
+                listener.onPaseoModels(hostId, defaultProv, list, pmMap, accounts, projects, hasServerStt, hasServerTts)
             }.onFailure { err ->
                 Log.w(TAG, "Failed parsing Paseo models JSON ($hostId): ${err.message}")
             }

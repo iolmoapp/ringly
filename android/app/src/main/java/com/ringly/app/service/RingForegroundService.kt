@@ -99,6 +99,8 @@ data class HostRuntimeState(
     val providerModes: Map<String, List<PermissionModeOption>> = emptyMap(),
     val accounts: List<PaseoAccountOption> = emptyList(),
     val projects: List<PaseoProjectOption> = listOf(PaseoProjectOption("root", "/", "/")),
+    val hasServerStt: Boolean = true,
+    val hasServerTts: Boolean = true,
 )
 
 data class RinglyUiState(
@@ -763,6 +765,23 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             ACTION_TEST_TEXT_PTT -> {
                 val prompt = intent.getStringExtra(EXTRA_TEXT)?.trim().orEmpty()
                 if (prompt.isNotEmpty()) submitTextPtt(prompt)
+            }
+            ACTION_TEST_AUDIO_PTT -> {
+                val audioPath = intent.getStringExtra(EXTRA_AUDIO_PATH)?.trim().orEmpty()
+                val source = intent.getStringExtra(EXTRA_SOURCE)?.trim().orEmpty().ifBlank { "ring_mic" }
+                if (audioPath.isNotEmpty()) {
+                    scope.launch(Dispatchers.IO) {
+                        val file = java.io.File(audioPath)
+                        if (!file.exists()) {
+                            appendLog("ERR", "TEST_AUDIO_PTT file not found: $audioPath")
+                            return@launch
+                        }
+                        val pcm = file.readBytes()
+                        mainHandler.post {
+                            dispatchCapturedPcm(pcm, source, (pcm.size / 32L).coerceAtLeast(100L))
+                        }
+                    }
+                }
             }
             ACTION_SIMULATE_TAP -> {
                 val count = intent.getIntExtra(EXTRA_TAP_COUNT, 1).coerceIn(1, 4)
@@ -2145,8 +2164,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         lastCapturedPcmForSttFallback = pcmBytes
         lastCapturedSourceForSttFallback = sourceLabel
 
-        if (activeHost.isLoopbackEndpoint()) {
-            // Loopback phone host (e.g. Paseolly) disables desktop ONNX STT; transcribe locally with Android Neural STT.
+        val hostState = currentState().stateForHost(activeHost.id)
+        if (activeHost.isLoopbackEndpoint() || !hostState.hasServerStt) {
+            // Hosts without server ONNX STT (e.g. Paseolly on Android) transcribe locally with Android Neural STT.
             transcribeLocallyAndSendToPaseo(pcmBytes, sourceLabel)
         } else {
             sendToPaseo(pcmBytes = pcmBytes, textPrompt = "", sourceLabel = sourceLabel)
@@ -2185,8 +2205,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             updateState { copy(pttActive = false, pttStatusText = "No Paseo host configured") }
             return
         }
+        val hostState = currentState().stateForHost(activeHost.id)
         val speakWanted = audio.shouldSpeak(cfg.outputPolicy)
-        val skipServerTts = !speakWanted || activeHost.isLoopbackEndpoint() || activeHost.paseoTtsMode == TtsEngineMode.PHONE_NEURAL
+        val skipServerTts = !speakWanted ||
+            activeHost.isLoopbackEndpoint() ||
+            !hostState.hasServerTts ||
+            activeHost.paseoTtsMode == TtsEngineMode.PHONE_NEURAL
         val langParam = if (cfg.voiceLanguage == "auto") "" else cfg.voiceLanguage
         val b64 = if (pcmBytes != null) Base64.encodeToString(pcmBytes, Base64.NO_WRAP) else ""
 
@@ -2819,6 +2843,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         providerModes: Map<String, List<PermissionModeOption>>,
         accounts: List<PaseoAccountOption>,
         projects: List<PaseoProjectOption>,
+        hasServerStt: Boolean,
+        hasServerTts: Boolean,
     ) {
         updateHostRuntimeState(hostId) {
             copy(
@@ -2827,11 +2853,13 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 providerModes = if (providerModes.isNotEmpty()) providerModes else this.providerModes,
                 accounts = if (accounts.isNotEmpty()) accounts else this.accounts,
                 projects = if (projects.isNotEmpty()) projects else this.projects,
+                hasServerStt = hasServerStt,
+                hasServerTts = hasServerTts,
             )
         }
         appendLog(
             "RELAY",
-            "[$hostId] Loaded ${models.size} Paseo models, ${accounts.size} accounts, ${projects.size} projects",
+            "[$hostId] Loaded ${models.size} Paseo models, ${accounts.size} accounts, ${projects.size} projects (serverStt=$hasServerStt, serverTts=$hasServerTts)",
         )
     }
 
@@ -2854,8 +2882,16 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 val pcmFallback = lastCapturedPcmForSttFallback
                 val sttUnavailable = error.contains("speech", ignoreCase = true) ||
                     error.contains("stt", ignoreCase = true) ||
-                    error.contains("transcrib", ignoreCase = true)
+                    error.contains("transcrib", ignoreCase = true) ||
+                    error.contains("sherpa", ignoreCase = true) ||
+                    error.contains("onnx", ignoreCase = true) ||
+                    error.contains("model", ignoreCase = true) ||
+                    error.contains("module", ignoreCase = true) ||
+                    error.contains("openai", ignoreCase = true) ||
+                    error.contains("unavailable", ignoreCase = true) ||
+                    error.contains("missing", ignoreCase = true)
                 if (pcmFallback != null && sttUnavailable) {
+                    updateHostRuntimeState(hostId) { copy(hasServerStt = false) }
                     appendLog("STT", "$hostName has no server STT ($error) — falling back to on-device Neural STT")
                     transcribeLocallyAndSendToPaseo(pcmFallback, lastCapturedSourceForSttFallback)
                 } else {
@@ -3309,6 +3345,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         const val ACTION_PTT_DOWN = "com.ringly.action.PTT_DOWN"
         const val ACTION_PTT_UP = "com.ringly.action.PTT_UP"
         const val ACTION_TEST_TEXT_PTT = "com.ringly.action.TEST_TEXT_PTT"
+        const val ACTION_TEST_AUDIO_PTT = "com.ringly.action.TEST_AUDIO_PTT"
         const val ACTION_SIMULATE_TAP = "com.ringly.action.SIMULATE_TAP"
         const val ACTION_SYNC_HEALTH = "com.ringly.action.SYNC_HEALTH"
         const val ACTION_MEASURE_VITALS = "com.ringly.action.MEASURE_VITALS"
@@ -3323,6 +3360,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         const val EXTRA_URL = "url"
         const val EXTRA_ADDRESS = "address"
         const val EXTRA_TEXT = "text"
+        const val EXTRA_AUDIO_PATH = "audio_path"
+        const val EXTRA_SOURCE = "source"
         const val EXTRA_PLATFORM = "platform"
         const val EXTRA_ENABLED = "enabled"
         const val EXTRA_MODEL = "model"

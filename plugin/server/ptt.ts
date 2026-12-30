@@ -112,11 +112,17 @@ async function finishOrchestratorAndTts(params: {
     let durationMs = 0;
     if (!input.skipTts && spokenText) {
       const ttsStart = Date.now();
-      const speech = await synthesizeSpeech({ text: spokenText, speed: config.ttsSpeed });
-      ttsMs = Date.now() - ttsStart;
-      audioBase64 = speech.base64;
-      mimeType = speech.mimeType;
-      durationMs = speech.durationMs;
+      try {
+        const speech = await synthesizeSpeech({ text: spokenText, speed: config.ttsSpeed });
+        ttsMs = Date.now() - ttsStart;
+        audioBase64 = speech.base64;
+        mimeType = speech.mimeType;
+        durationMs = speech.durationMs;
+      } catch (ttsErr) {
+        // Non-fatal: Android falls back cleanly to on-device Neural TTS when host TTS is unavailable.
+        ttsMs = Date.now() - ttsStart;
+        console.warn("[ringly] Server TTS unavailable, falling back to client TTS:", ttsErr);
+      }
     }
 
     const totalMs = Date.now() - startedAt;

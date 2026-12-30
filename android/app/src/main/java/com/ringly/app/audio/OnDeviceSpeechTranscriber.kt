@@ -48,18 +48,77 @@ object OnDeviceSpeechTranscriber {
             return Result(false, "", "Phone Neural STT pipe requires Android 13+")
         }
 
+        val normalized = normalizePcm16ForSpeech(pcm16)
+        if (normalized == null) {
+            return Result(false, "", "Didn't catch speech — try holding closer")
+        }
+
         val localeTag = resolveLocaleTag(languageHint)
         val appCtx = context.applicationContext
 
         // 1. Prefer true on-device Neural STT first (zero latency, works offline).
         if (SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx)) {
-            val onDevice = runPipeRecognition(appCtx, pcm16, localeTag, preferOnDevice = true)
+            val onDevice = runPipeRecognition(appCtx, normalized, localeTag, preferOnDevice = true)
             if (onDevice.ok && onDevice.transcript.isNotBlank()) return onDevice
             Log.w(TAG, "On-device STT fallback (${onDevice.error}) -> trying Google Speech Services")
         }
 
-        // 2. Fall back to Google Speech Services Neural STT (still feeds our recorded PCM pipe).
-        return runPipeRecognition(appCtx, pcm16, localeTag, preferOnDevice = false)
+        // 2. Fall back to Google Speech Services Neural STT (still feeds our normalized PCM pipe).
+        val cloud = runPipeRecognition(appCtx, normalized, localeTag, preferOnDevice = false)
+        if (cloud.ok || languageHint.lowercase().trim() != "auto") return cloud
+
+        // If device locale pack is unavailable, retry once with en-US.
+        if (localeTag != "en-US" && cloud.error?.contains("LANG_", ignoreCase = true) == true) {
+            return runPipeRecognition(appCtx, normalized, "en-US", preferOnDevice = false)
+        }
+        return cloud
+    }
+
+    /**
+     * Removes DC offset and auto-gains quiet Smart Ring PCM16 up to 40x toward 65% full-scale,
+     * matching the desktop plugin's sherpa-onnx preprocessing so ring mic speech transcribes cleanly.
+     */
+    internal fun normalizePcm16ForSpeech(pcm16: ByteArray): ByteArray? {
+        val sampleCount = pcm16.size / 2
+        if (sampleCount == 0) return null
+        var sum = 0L
+        for (i in 0 until sampleCount) {
+            val lo = pcm16[i * 2].toInt() and 0xFF
+            val hi = pcm16[i * 2 + 1].toInt()
+            val s = (hi shl 8) or lo
+            sum += s
+        }
+        val dc = (sum / sampleCount).toInt()
+
+        var peak = 0
+        for (i in 0 until sampleCount) {
+            val lo = pcm16[i * 2].toInt() and 0xFF
+            val hi = pcm16[i * 2 + 1].toInt()
+            val centered = ((hi shl 8) or lo) - dc
+            val a = kotlin.math.abs(centered)
+            if (a > peak) peak = a
+        }
+        if (peak < 80) {
+            runCatching { Log.i(TAG, "Audio below silence threshold (peak=$peak, samples=$sampleCount)") }
+            return null
+        }
+
+        val targetPeak = 21_299f // ~65% of 32768
+        val gain = if (peak < targetPeak) (targetPeak / peak.toFloat()).coerceAtMost(40f) else 1f
+        runCatching { Log.i(TAG, "Normalized PCM16: samples=$sampleCount dc=$dc peak=$peak gain=${"%.2f".format(Locale.US, gain)}x") }
+
+        if (dc == 0 && gain <= 1.01f) return pcm16
+
+        val out = ByteArray(sampleCount * 2)
+        for (i in 0 until sampleCount) {
+            val lo = pcm16[i * 2].toInt() and 0xFF
+            val hi = pcm16[i * 2 + 1].toInt()
+            val centered = ((hi shl 8) or lo) - dc
+            val scaled = (centered * gain).toInt().coerceIn(-32768, 32767)
+            out[i * 2] = (scaled and 0xFF).toByte()
+            out[i * 2 + 1] = ((scaled shr 8) and 0xFF).toByte()
+        }
+        return out
     }
 
     private fun resolveLocaleTag(languageHint: String): String = when (languageHint.lowercase().trim()) {
@@ -100,10 +159,13 @@ object OnDeviceSpeechTranscriber {
             latch.countDown()
         }
 
-        // Stream recorded PCM16 + 400ms trailing silence into the pipe and close EOF to flush final words.
+        // Stream leading silence + normalized PCM16 + 500ms trailing silence into the pipe and close EOF.
         val writerThread = Thread({
             try {
                 ParcelFileDescriptor.AutoCloseOutputStream(writeFd).use { out ->
+                    // 160ms leading silence prevents clipping the opening phoneme while recognizer warms up.
+                    out.write(ByteArray(5_120))
+                    out.flush()
                     val chunk = 3200 // 100 ms of 16kHz 16-bit mono PCM
                     var off = 0
                     while (off < pcm16.size && !finished.get()) {
@@ -111,10 +173,10 @@ object OnDeviceSpeechTranscriber {
                         out.write(pcm16, off, len)
                         out.flush()
                         off += len
-                        if (off < pcm16.size) Thread.sleep(12L)
+                        if (off < pcm16.size) Thread.sleep(20L)
                     }
-                    // Trailing silence so recognizer finalizes the last word before EOF.
-                    val silence = ByteArray(12_800)
+                    // 500ms trailing silence so recognizer finalizes the last word before EOF.
+                    val silence = ByteArray(16_000)
                     out.write(silence)
                     out.flush()
                 }

@@ -521,7 +521,8 @@ async function findActiveWorkspaceByTitle(
       (ws) => ws.metadata?.[RINGLY_ROLE_LABEL] === RINGLY_ROLE_ORCHESTRATOR,
     );
     return tagged ?? matches[0] ?? null;
-  } catch {
+  } catch (err) {
+    console.error("[ringly] findActiveWorkspaceByTitle failed:", err);
     return null;
   }
 }
@@ -642,6 +643,11 @@ async function reArchiveRestoredOldAgents(
   }
 }
 
+function isWorkspaceMissingError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes("not found") || msg.includes("archived") || msg.includes("does not exist");
+}
+
 export async function createAgentInRinglyWorkspace(params: {
   paseo: PaseoApi;
   workspaceTitle?: string;
@@ -680,8 +686,10 @@ export async function createAgentInRinglyWorkspace(params: {
       const wsHandle = params.paseo.workspaces.ref(activeWs);
       const created = await wsHandle.agents.create(agentCreatePayload);
       return { agent: created, workspaceId: activeWs.id, reused: "active" };
-    } catch {
-      // Fall through to archived restore / fresh create.
+    } catch (err) {
+      console.error("[ringly] agents.create in active workspace failed:", activeWs.id, err);
+      // Do not spawn duplicate workspaces on provider/session errors; only retry if the workspace disappeared.
+      if (!isWorkspaceMissingError(err)) throw err;
     }
   }
 
@@ -705,14 +713,18 @@ export async function createAgentInRinglyWorkspace(params: {
         .setMetadata({ [RINGLY_ROLE_LABEL]: RINGLY_ROLE_ORCHESTRATOR })
         .catch(() => undefined);
       return { agent: created, workspaceId: restored.workspaceId, reused: "restored" };
-    } catch {
-      // Fall through to fresh workspace creation if restore raced or failed.
+    } catch (err) {
+      console.error("[ringly] agents.create in restored workspace failed:", restored.workspaceId, err);
+      // Roll back the restored workspace so failed turns never leave empty duplicate workspaces behind.
+      await params.paseo.workspaces.archive(restored.workspaceId, { force: true }).catch(() => undefined);
+      if (!isWorkspaceMissingError(err)) throw err;
     }
   }
 
   // 4c. No active or archived "Ringly" workspace exists in this project — create a new one.
+  let createdWs: Awaited<ReturnType<PaseoApi["workspaces"]["create"]>> | null = null;
   try {
-    const ws = await params.paseo.workspaces.create({
+    createdWs = await params.paseo.workspaces.create({
       title: wsTitle,
       source: {
         kind: "directory",
@@ -723,15 +735,22 @@ export async function createAgentInRinglyWorkspace(params: {
         [RINGLY_ROLE_LABEL]: RINGLY_ROLE_ORCHESTRATOR,
       },
     });
-    const created = await ws.agents.create(agentCreatePayload);
-    return { agent: created, workspaceId: ws.id, reused: "created" };
-  } catch {
-    // Fallback to direct agent create if workspace creation fails on older daemon.
+  } catch (err) {
+    console.error("[ringly] workspaces.create failed, falling back to direct agent create:", err);
     const created = await params.paseo.agents.create({
       cwd: params.wantedProjectPath,
       ...agentCreatePayload,
     });
     return { agent: created, workspaceId: null, reused: "direct" };
+  }
+
+  try {
+    const created = await createdWs.agents.create(agentCreatePayload);
+    return { agent: created, workspaceId: createdWs.id, reused: "created" };
+  } catch (err) {
+    console.error("[ringly] agents.create in new workspace failed:", createdWs.id, err);
+    await params.paseo.workspaces.archive(createdWs.id, { force: true }).catch(() => undefined);
+    throw err;
   }
 }
 

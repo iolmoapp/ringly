@@ -1,3 +1,4 @@
+import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
@@ -67,11 +68,26 @@ export default function contribute(server: PluginServerContext) {
     emit({ type: "settings_changed", revision: state.revision });
   });
 
-  // Periodic auto-archive countdown checker (runs every 30s once a Paseo client reference is captured).
-  let cachedPaseo: Parameters<Parameters<typeof server.handle>[1]>[1]["paseo"] | null = null;
+  // Long-lived plugin-level Paseo API (Paseo >=0.23.0); falls back to handler context on 0.22.x.
+  const servicePaseo: PaseoApi | null = (server as { paseo?: PaseoApi }).paseo ?? null;
+  let fallbackPaseo: PaseoApi | null = null;
+  const resolveBackgroundPaseo = (handlerPaseo?: PaseoApi): PaseoApi => {
+    if (servicePaseo) return servicePaseo;
+    if (handlerPaseo) {
+      fallbackPaseo = handlerPaseo;
+      return handlerPaseo;
+    }
+    if (!fallbackPaseo) throw new Error("Paseo API is not ready yet.");
+    return fallbackPaseo;
+  };
+
+  // Periodic auto-archive countdown checker (uses long-lived server.paseo so caller-scoped contexts are never reused).
   const archiveTimer = setInterval(() => {
-    if (!cachedPaseo) return;
-    void archiveIdleOrchestratorIfExpired(cachedPaseo).catch(() => false);
+    const client = servicePaseo ?? fallbackPaseo;
+    if (!client) return;
+    void archiveIdleOrchestratorIfExpired(client).catch((err) => {
+      console.error("[ringly] auto-archive check failed:", err);
+    });
   }, 30_000);
 
   // Expose ring health telemetry directly to Ringly's voice orchestrator agent.
@@ -103,13 +119,13 @@ export default function contribute(server: PluginServerContext) {
 
   // Pause idle countdown while a turn is running; start the countdown strictly after the agent finishes its last message.
   server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
-    cachedPaseo = paseo;
+    if (!servicePaseo) fallbackPaseo = paseo;
     if (agent.id === getSavedOrchestratorAgentId()) {
       markOrchestratorTurnStarted(agent.id);
     }
   });
   server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
-    cachedPaseo = paseo;
+    if (!servicePaseo) fallbackPaseo = paseo;
     if (agent.id === getSavedOrchestratorAgentId()) {
       markOrchestratorTurnFinished(agent.id);
     }
@@ -129,9 +145,9 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(pttStartRpc, async (input, { paseo }) => {
-    cachedPaseo = paseo;
     const config = await readConfig();
-    return startAsyncPttTurn({ input, paseo, config, emit });
+    // Background orchestrator runs after this RPC returns, so it must use long-lived server.paseo.
+    return startAsyncPttTurn({ input, paseo: resolveBackgroundPaseo(paseo), config, emit });
   });
 
   server.handle(pttGetTurnRpc, async ({ turnId }) => {
@@ -139,9 +155,8 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(pttTurnRpc, async (input, { paseo }) => {
-    cachedPaseo = paseo;
     const config = await readConfig();
-    return handlePttTurn({ input, paseo, config, emit });
+    return handlePttTurn({ input, paseo: resolveBackgroundPaseo(paseo), config, emit });
   });
 
   server.handle(ringlyHealthSyncRpc, async (input) => {
@@ -159,7 +174,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(ringlyStatusRpc, async (_input, { paseo }) => {
-    cachedPaseo = paseo;
+    if (!servicePaseo) fallbackPaseo = paseo;
     const config = await readConfig();
     const synced = getSyncedSettings();
     const effectiveConfig: RinglyConfig = {
@@ -206,7 +221,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(ringlyProvidersListRpc, async (_input, { paseo }) => {
-    cachedPaseo = paseo;
+    if (!servicePaseo) fallbackPaseo = paseo;
     const config = await readConfig();
     return listAvailableModels(paseo, config);
   });

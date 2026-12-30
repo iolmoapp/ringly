@@ -309,11 +309,10 @@ function coalesceHr(samples: HeartRateSample[], windowMs = 90_000): HeartRateSam
   const flush = () => {
     if (!grp.length) return;
     const latest = grp[grp.length - 1]!;
-    const min = Math.min(...grp.map((g) => g.min ?? g.bpm));
-    const max = Math.max(...grp.map((g) => g.max ?? g.bpm));
-    const avg = Math.round(grp.reduce((acc, g) => acc + g.bpm, 0) / grp.length);
-    const manual = grp.some((g) => Boolean(g.manual)) || grp.length >= 2;
-    out.push({ timestamp: latest.timestamp, bpm: avg, min, max, manual });
+    const vals = grp.map((g) => Math.round(g.bpm));
+    const avg = Math.round(vals.reduce((acc, v) => acc + v, 0) / vals.length);
+    const manual = grp.some((g) => Boolean(g.manual));
+    out.push({ timestamp: latest.timestamp, bpm: avg, min: avg, max: avg, manual });
     grp = [];
   };
   for (const pt of sorted) {
@@ -341,11 +340,10 @@ function coalesceSpo2(samples: Spo2Sample[], windowMs = 90_000): Spo2Sample[] {
   const flush = () => {
     if (!grp.length) return;
     const latest = grp[grp.length - 1]!;
-    const min = Math.min(...grp.map((g) => g.min ?? g.percent));
-    const max = Math.max(...grp.map((g) => g.max ?? g.percent));
-    const avg = Math.round(grp.reduce((acc, g) => acc + g.percent, 0) / grp.length);
-    const manual = grp.some((g) => Boolean(g.manual)) || grp.length >= 2;
-    out.push({ timestamp: latest.timestamp, percent: avg, min, max, manual });
+    const vals = grp.map((g) => Math.round(g.percent));
+    const avg = Math.round(vals.reduce((acc, v) => acc + v, 0) / vals.length);
+    const manual = grp.some((g) => Boolean(g.manual));
+    out.push({ timestamp: latest.timestamp, percent: avg, min: avg, max: avg, manual });
     grp = [];
   };
   for (const pt of sorted) {

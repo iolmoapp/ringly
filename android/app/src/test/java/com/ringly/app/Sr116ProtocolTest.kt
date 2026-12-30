@@ -67,20 +67,22 @@ class Sr116ProtocolTest {
     @Test
     fun defaultsMatchMultiHostPaseoOnlySpec() {
         val defaults = PlatformSettings()
-        assertEquals(1, defaults.paseoHosts.size)
-        assertEquals("Paseo Host", defaults.activeHost().name)
+        assertTrue(defaults.paseoHosts.isEmpty())
+        assertNull(defaults.activeHostOrNull())
+        assertNull(defaults.nextHostAfter())
         assertEquals("http://127.0.0.1:6767/__ringly_bridge__/paseo-bridge.html", PaseoRelayBridge.BRIDGE_VIRTUAL_URL)
 
+        val defaultHost = PaseoHostProfile(id = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID, name = "Paseo Host")
         assertEquals(
             listOf(MicSourceId.RING, MicSourceId.EARBUDS, MicSourceId.PHONE),
             defaults.micInputOrder,
         )
         assertEquals(SpeakPolicy.EARBUDS_ONLY, defaults.outputPolicy)
-        assertEquals("auto", defaults.activeHost().paseoThinkingLevel)
-        assertEquals("auto", defaults.activeHost().paseoAccountId)
-        assertEquals("/", defaults.activeHost().paseoProjectPath)
-        assertEquals(30, defaults.activeHost().paseoAutoArchiveMin)
-        assertEquals("archive", defaults.activeHost().paseoAutoArchiveAction)
+        assertEquals("auto", defaultHost.paseoThinkingLevel)
+        assertEquals("auto", defaultHost.paseoAccountId)
+        assertEquals("/", defaultHost.paseoProjectPath)
+        assertEquals(30, defaultHost.paseoAutoArchiveMin)
+        assertEquals("archive", defaultHost.paseoAutoArchiveAction)
         assertFalse(defaults.tapsOnlyWhenLocked)
         assertTrue(defaults.holdVoiceEnabled)
         assertTrue(GestureAction.SWITCH_PASEO_HOST in GestureAction.TAP_ACTIONS)
@@ -110,16 +112,16 @@ class Sr116ProtocolTest {
         val h3 = PaseoHostProfile(id = "vps", name = "Work VPS", pairingUrl = "ws://10.0.0.5:6767/ws", password = "s3")
         val cfg = PlatformSettings(paseoHosts = listOf(h1, h2, h3), activePaseoHostId = "mac")
 
-        assertEquals("Local", cfg.nextHostAfter("mac").name)
-        assertEquals("Work VPS", cfg.nextHostAfter("phone").name)
-        assertEquals("MacBook Pro", cfg.nextHostAfter("vps").name)
+        assertEquals("Local", cfg.nextHostAfter("mac")?.name)
+        assertEquals("Work VPS", cfg.nextHostAfter("phone")?.name)
+        assertEquals("MacBook Pro", cfg.nextHostAfter("vps")?.name)
         assertTrue(h2.isLoopbackEndpoint())
         assertFalse(h1.isLoopbackEndpoint())
 
         // Updating active host or non-active host modifies only that host
         val updated = cfg.withActiveHostUpdated { it.copy(paseoModel = "gemini/auto") }
             .withHostUpdated("vps") { it.copy(paseoModel = "claude/sonnet") }
-        assertEquals("gemini/auto", updated.activeHost().paseoModel)
+        assertEquals("gemini/auto", updated.activeHostOrNull()?.paseoModel)
         assertEquals("auto", updated.paseoHosts[1].paseoModel)
         assertEquals("claude/sonnet", updated.hostById("vps")?.paseoModel)
 
@@ -213,28 +215,28 @@ class Sr116ProtocolTest {
     }
 
     @Test
-    fun coalescesBurstVitalMeasurementsIntoMinAvgMaxLogs() {
+    fun coalescesBurstVitalMeasurementsIntoSettledLogsWithoutFlippingAutoToManual() {
         val base = 1_798_236_134_000L
         val raw = listOf(
-            // Legacy burst from one manual session (seconds apart -> coalesces into 1 record)
+            // Auto burst from one session (seconds apart -> coalesces into 1 settled Auto record)
             VitalSummaryRecord(base, 80, 80, 80, false),
             VitalSummaryRecord(base + 2_000L, 76, 76, 76, false),
             VitalSummaryRecord(base + 8_000L, 84, 84, 84, false),
-            // Separate later manual measurement (10 min later -> stays distinct with its own min/avg/max)
+            // Separate later manual measurement (10 min later -> stays distinct & Manual)
             VitalSummaryRecord(base + 600_000L, 72, 68, 76, true),
         )
         val out = HealthRepository.coalesceVitalSeries(raw)
         assertEquals(2, out.size)
         assertEquals(base + 8_000L, out[0].timestampMs)
-        assertEquals(76, out[0].min)
+        assertEquals(80, out[0].min)
         assertEquals(80, out[0].avg)
-        assertEquals(84, out[0].max)
-        assertTrue(out[0].manual)
+        assertEquals(80, out[0].max)
+        assertFalse(out[0].manual)
 
         assertEquals(base + 600_000L, out[1].timestampMs)
-        assertEquals(68, out[1].min)
+        assertEquals(72, out[1].min)
         assertEquals(72, out[1].avg)
-        assertEquals(76, out[1].max)
+        assertEquals(72, out[1].max)
         assertTrue(out[1].manual)
 
         // Short live HR / SpO2 packets without 6-byte timestamp still parse cleanly
@@ -289,12 +291,13 @@ class Sr116ProtocolTest {
     }
 
     @Test
-    fun computesDailyHrSummaryAndBackfillsManualSessionFromFlashBucket() {
+    fun computesDailyHrAndSpo2SummariesUsingSettledLoraFitFormula() {
         val dayBase = 1_798_271_999_000L
         val recs = listOf(
             VitalSummaryRecord(dayBase - 36_000_000L, 131, 131, 131, manual = false),
             VitalSummaryRecord(dayBase, 68, 68, 68, manual = false),
-            VitalSummaryRecord(dayBase + 3_600_000L, 76, 74, 80, manual = true),
+            // Legacy polluted min/max (53..103) must NOT corrupt daily min/max; only settled avg (76) counts!
+            VitalSummaryRecord(dayBase + 3_600_000L, 76, 53, 103, manual = true),
             VitalSummaryRecord(dayBase + 7_200_000L, 92, 92, 92, manual = false),
         )
         val summary = HealthRepository.computeDayHrSummary(recs)
@@ -303,6 +306,25 @@ class Sr116ProtocolTest {
         assertEquals(68, summary.min)
         assertEquals(79, summary.avg)
         assertEquals(92, summary.max)
+        assertEquals(92, summary.latest)
+
+        val spo2Recs = listOf(
+            VitalSummaryRecord(dayBase, 97, 97, 97, manual = false),
+            VitalSummaryRecord(dayBase + 3_600_000L, 99, 99, 99, manual = true),
+            VitalSummaryRecord(dayBase + 7_200_000L, 98, 98, 98, manual = false),
+        )
+        val spo2Summary = HealthRepository.computeDaySpo2Summary(spo2Recs)
+        assertNotNull(spo2Summary)
+        assertEquals(3, spo2Summary!!.count)
+        assertEquals(97, spo2Summary.min)
+        assertEquals(98, spo2Summary.avg)
+        assertEquals(99, spo2Summary.max)
+        assertEquals(98, spo2Summary.latest)
+
+        // Settled HR drops warm-up first frame (>=4 samples) & rejects >15 bpm spikes
+        assertEquals(77, HealthRepository.computeSettledHr(listOf(53, 76, 78, 74, 80, 131)))
+        assertEquals(75, HealthRepository.computeSettledHr(listOf(75)))
+        assertEquals(98, HealthRepository.computeSettledSpo2(listOf(98, 99, 98, 88)))
 
         val manualTs = 1_798_279_920_000L
         val flashTs = manualTs + 179_000L
@@ -322,16 +344,6 @@ class Sr116ProtocolTest {
     }
 
     @Test
-    fun triggersSecondHrPulsePassWhenSamplesAreFlatOrTooFew() {
-        assertFalse(RingForegroundService.needsHrSpreadPass(emptyList(), spreadPassUsed = false))
-        assertTrue(RingForegroundService.needsHrSpreadPass(listOf(67), spreadPassUsed = false))
-        assertTrue(RingForegroundService.needsHrSpreadPass(listOf(67, 67, 67, 67, 67), spreadPassUsed = false))
-        assertTrue(RingForegroundService.needsHrSpreadPass(listOf(67, 70), spreadPassUsed = false))
-        assertFalse(RingForegroundService.needsHrSpreadPass(listOf(67, 70, 68), spreadPassUsed = false))
-        assertFalse(RingForegroundService.needsHrSpreadPass(listOf(67, 67), spreadPassUsed = true))
-    }
-
-    @Test
     fun lockScreenGatingAllows4xTapWhileBlocking1xTo3xUnlocked() {
         assertTrue(RingForegroundService.shouldIgnoreTapForLockState(1, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = false))
         assertTrue(RingForegroundService.shouldIgnoreTapForLockState(2, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = false))
@@ -343,11 +355,6 @@ class Sr116ProtocolTest {
 
         assertTrue(HealthRepository.isFlashBucketTimestamp(1_798_289_099_000L))
         assertFalse(HealthRepository.isFlashBucketTimestamp(1_798_288_810_310L))
-
-        assertTrue(RingForegroundService.isUnreliableAutoMotionReading(wasManual = false, hrSampleCount = 1, spo2SampleCount = 0))
-        assertFalse(RingForegroundService.isUnreliableAutoMotionReading(wasManual = false, hrSampleCount = 2, spo2SampleCount = 0))
-        assertFalse(RingForegroundService.isUnreliableAutoMotionReading(wasManual = false, hrSampleCount = 1, spo2SampleCount = 1))
-        assertFalse(RingForegroundService.isUnreliableAutoMotionReading(wasManual = true, hrSampleCount = 1, spo2SampleCount = 0))
     }
 
     @Test

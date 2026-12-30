@@ -137,8 +137,12 @@ class HealthChartView @JvmOverloads constructor(
         val rawMin = rangeBars.minOf { it.min }
         val rawMax = rangeBars.maxOf { it.max }
         val pad = if (decimals > 0) 0.6 else 6.0
-        val yMin = floor(rawMin - pad)
-        val yMax = ceil(rawMax + pad)
+        val yMax = if (unitSuffix == "%") ceil(rawMax + pad).coerceAtMost(100.0) else ceil(rawMax + pad)
+        val yMin = if (unitSuffix == "%") {
+            floor(rawMin - pad).coerceAtLeast(0.0).coerceAtMost(yMax - 4.0)
+        } else {
+            floor(rawMin - pad)
+        }
         val span = (yMax - yMin).coerceAtLeast(1.0)
 
         drawHorizontalGrid(canvas, left, top, chartW, chartH, yMin, yMax, d)

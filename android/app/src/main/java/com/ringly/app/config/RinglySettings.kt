@@ -168,11 +168,9 @@ data class PaseoHostProfile(
 }
 
 data class PlatformSettings(
-    // Unlimited Paseo hosts connected simultaneously; activePaseoHostId chooses which receives Hold-to-Talk.
-    val paseoHosts: List<PaseoHostProfile> = listOf(
-        PaseoHostProfile(id = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID, name = "Paseo Host"),
-    ),
-    val activePaseoHostId: String = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID,
+    // Unlimited Paseo hosts connected simultaneously (including 0 hosts); activePaseoHostId chooses which receives Hold-to-Talk.
+    val paseoHosts: List<PaseoHostProfile> = emptyList(),
+    val activePaseoHostId: String = "",
 
     // Global audio & language preferences
     val voiceLanguage: String = "auto",
@@ -200,10 +198,8 @@ data class PlatformSettings(
 
     val syncedUpdatedAt: Long = 0L,
 ) {
-    fun activeHost(): PaseoHostProfile =
-        paseoHosts.firstOrNull { it.id == activePaseoHostId }
-            ?: paseoHosts.firstOrNull()
-            ?: PaseoHostProfile(id = RinglySettingsStore.DEFAULT_REMOTE_HOST_ID, name = "Paseo Host")
+    fun activeHostOrNull(): PaseoHostProfile? =
+        paseoHosts.firstOrNull { it.id == activePaseoHostId } ?: paseoHosts.firstOrNull()
 
     fun hostById(hostId: String): PaseoHostProfile? =
         paseoHosts.firstOrNull { it.id == hostId }
@@ -213,11 +209,13 @@ data class PlatformSettings(
         return copy(paseoHosts = updated)
     }
 
-    fun withActiveHostUpdated(transform: (PaseoHostProfile) -> PaseoHostProfile): PlatformSettings =
-        withHostUpdated(activeHost().id, transform)
+    fun withActiveHostUpdated(transform: (PaseoHostProfile) -> PaseoHostProfile): PlatformSettings {
+        val id = activeHostOrNull()?.id ?: return this
+        return withHostUpdated(id, transform)
+    }
 
-    fun nextHostAfter(currentId: String = activeHost().id): PaseoHostProfile {
-        if (paseoHosts.isEmpty()) return activeHost()
+    fun nextHostAfter(currentId: String = activeHostOrNull()?.id.orEmpty()): PaseoHostProfile? {
+        if (paseoHosts.isEmpty()) return null
         val idx = paseoHosts.indexOfFirst { it.id == currentId }
         val nextIdx = if (idx < 0) 0 else (idx + 1) % paseoHosts.size
         return paseoHosts[nextIdx]
@@ -257,28 +255,35 @@ class RinglySettingsStore(private val context: Context) {
             plainPrefs.getInt(KEY_HR_INTERVAL, 60)
         }
 
+        val hasSavedHostsMeta = plainPrefs.contains(KEY_PASEO_HOSTS_META)
         var hosts = loadHostsInternal()
-        if (hosts.isEmpty()) {
-            val legacyUrl = securePrefs.getString(KEY_PASEO_URL, "").orEmpty()
-            val primary = PaseoHostProfile(
-                id = DEFAULT_REMOTE_HOST_ID,
-                name = "Paseo Host",
-                pairingUrl = legacyUrl,
-                password = "",
-                paseoModel = plainPrefs.getString(KEY_PASEO_MODEL, "auto").orEmpty().ifBlank { "auto" },
-                paseoAccountId = plainPrefs.getString(KEY_PASEO_ACCOUNT, "auto").orEmpty().ifBlank { "auto" },
-                paseoProjectPath = plainPrefs.getString(KEY_PASEO_PROJECT_PATH, "/").orEmpty().ifBlank { "/" },
-                paseoAutoArchiveMin = plainPrefs.getInt(KEY_PASEO_AUTO_ARCHIVE_MIN, 30),
-                paseoAutoArchiveAction = plainPrefs.getString(KEY_PASEO_AUTO_ARCHIVE_ACTION, "archive")
-                    .orEmpty().let { if (it == "delete") "delete" else "archive" },
-                paseoThinkingLevel = plainPrefs.getString(KEY_PASEO_THINKING, "auto").orEmpty().ifBlank { "auto" },
-                paseoTtsMode = TtsEngineMode.fromId(plainPrefs.getString(KEY_PASEO_TTS_MODE, TtsEngineMode.PHONE_NEURAL.id)),
-            )
-            hosts = listOf(primary)
+        if (!hasSavedHostsMeta && hosts.isEmpty()) {
+            val legacyUrl = securePrefs.getString(KEY_PASEO_URL, "").orEmpty().trim()
+            if (legacyUrl.isNotEmpty()) {
+                val primary = PaseoHostProfile(
+                    id = DEFAULT_REMOTE_HOST_ID,
+                    name = "Paseo Host",
+                    pairingUrl = legacyUrl,
+                    password = "",
+                    paseoModel = plainPrefs.getString(KEY_PASEO_MODEL, "auto").orEmpty().ifBlank { "auto" },
+                    paseoAccountId = plainPrefs.getString(KEY_PASEO_ACCOUNT, "auto").orEmpty().ifBlank { "auto" },
+                    paseoProjectPath = plainPrefs.getString(KEY_PASEO_PROJECT_PATH, "/").orEmpty().ifBlank { "/" },
+                    paseoAutoArchiveMin = plainPrefs.getInt(KEY_PASEO_AUTO_ARCHIVE_MIN, 30),
+                    paseoAutoArchiveAction = plainPrefs.getString(KEY_PASEO_AUTO_ARCHIVE_ACTION, "archive")
+                        .orEmpty().let { if (it == "delete") "delete" else "archive" },
+                    paseoThinkingLevel = plainPrefs.getString(KEY_PASEO_THINKING, "auto").orEmpty().ifBlank { "auto" },
+                    paseoTtsMode = TtsEngineMode.fromId(plainPrefs.getString(KEY_PASEO_TTS_MODE, TtsEngineMode.PHONE_NEURAL.id)),
+                )
+                hosts = listOf(primary)
+            }
         }
 
         val savedActiveId = plainPrefs.getString(KEY_ACTIVE_HOST_ID, "").orEmpty()
-        val activeId = if (hosts.any { it.id == savedActiveId }) savedActiveId else hosts.first().id
+        val activeId = when {
+            hosts.any { it.id == savedActiveId } -> savedActiveId
+            hosts.isNotEmpty() -> hosts.first().id
+            else -> ""
+        }
 
         return PlatformSettings(
             paseoHosts = hosts,
@@ -326,10 +331,8 @@ class RinglySettingsStore(private val context: Context) {
     }
 
     fun save(settings: PlatformSettings) {
-        val hosts = settings.paseoHosts.ifEmpty {
-            listOf(PaseoHostProfile(id = DEFAULT_REMOTE_HOST_ID, name = "Paseo Host"))
-        }
-        val active = hosts.firstOrNull { it.id == settings.activePaseoHostId } ?: hosts.first()
+        val hosts = settings.paseoHosts
+        val active = hosts.firstOrNull { it.id == settings.activePaseoHostId } ?: hosts.firstOrNull()
 
         // Store all host URLs & passwords encrypted in Android Keystore.
         val secEdit = securePrefs.edit()
@@ -339,12 +342,12 @@ class RinglySettingsStore(private val context: Context) {
             secEdit.putString(hostUrlKey(h.id), h.pairingUrl.trim())
             secEdit.putString(hostPwKey(h.id), h.password.trim())
         }
-        secEdit.putString(KEY_PASEO_URL, active.pairingUrl.trim())
+        secEdit.putString(KEY_PASEO_URL, active?.pairingUrl?.trim().orEmpty())
         secEdit.apply()
 
         plainPrefs.edit()
             .putString(KEY_PASEO_HOSTS_META, metaArr.toString())
-            .putString(KEY_ACTIVE_HOST_ID, active.id)
+            .putString(KEY_ACTIVE_HOST_ID, active?.id.orEmpty())
             .putString(KEY_VOICE_LANG, settings.voiceLanguage.trim().ifBlank { "auto" })
             .putString(KEY_MIC_INPUT_ORDER, MicSourceId.toCsv(settings.micInputOrder))
             .putString(KEY_OUTPUT_POLICY, settings.outputPolicy.id)

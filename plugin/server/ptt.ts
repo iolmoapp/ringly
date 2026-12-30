@@ -147,6 +147,7 @@ async function finishOrchestratorAndTts(params: {
     return out;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    console.error("[ringly] PTT turn failed:", turnId, message);
     const totalMs = Date.now() - startedAt;
     const record: PttTurnRecord = {
       turnId,
@@ -257,6 +258,7 @@ export async function startAsyncPttTurn(params: {
     return { turnId, transcript, status: "pending", sttMs };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    console.error("[ringly] PTT turn failed:", turnId, message);
     return { turnId, transcript: "", status: "error", sttMs: Date.now() - startedAt, error: message };
   }
 }

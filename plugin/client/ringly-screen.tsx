@@ -193,34 +193,41 @@ function localDayKey(ts: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-interface DayHrSummary {
+interface DayVitalSummary {
   dayKey: string;
   count: number;
   min: number;
   avg: number;
   max: number;
+  latest: number;
 }
 
-function computeDayHrSummary(points: VitalPoint[]): DayHrSummary | null {
+/** Matches LoraFit daily summary: Min / Avg / Max / Latest over settled readings of the latest day. */
+function computeDayVitalSummary(points: VitalPoint[]): DayVitalSummary | null {
   if (!points.length) return null;
   const sorted = [...points].sort((a, b) => a.timestamp - b.timestamp);
   const latestDay = localDayKey(sorted[sorted.length - 1]!.timestamp);
   const sameDay = sorted.filter((p) => localDayKey(p.timestamp) === latestDay);
   if (!sameDay.length) return null;
+  const vals = sameDay.map((p) => p.avg);
   return {
     dayKey: latestDay,
     count: sameDay.length,
-    min: Math.min(...sameDay.map((p) => p.min)),
-    avg: Math.round(sameDay.reduce((acc, p) => acc + p.avg, 0) / sameDay.length),
-    max: Math.max(...sameDay.map((p) => p.max)),
+    min: Math.min(...vals),
+    avg: Math.round(vals.reduce((acc, v) => acc + v, 0) / vals.length),
+    max: Math.max(...vals),
+    latest: vals[vals.length - 1]!,
   };
 }
 
 function buildRangeBuckets(points: VitalPoint[]): RangeBucket[] {
   if (!points.length) return [];
   const sorted = [...points].sort((a, b) => a.timestamp - b.timestamp);
+  const latestDay = localDayKey(sorted[sorted.length - 1]!.timestamp);
+  const sameDay = sorted.filter((p) => localDayKey(p.timestamp) === latestDay);
+  const source = sameDay.length ? sameDay : sorted;
   const grouped = new Map<string, VitalPoint[]>();
-  for (const pt of sorted) {
+  for (const pt of source) {
     const d = new Date(pt.timestamp);
     const key = `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}`;
     const list = grouped.get(key);
@@ -229,12 +236,15 @@ function buildRangeBuckets(points: VitalPoint[]): RangeBucket[] {
   }
   return Array.from(grouped.entries())
     .slice(-14)
-    .map(([k, vals]) => ({
-      label: `${k.slice(-2)}h`,
-      min: Math.min(...vals.map((v) => v.min)),
-      max: Math.max(...vals.map((v) => v.max)),
-      avg: vals.reduce((acc, v) => acc + v.avg, 0) / vals.length,
-    }));
+    .map(([k, vals]) => {
+      const nums = vals.map((v) => v.avg);
+      return {
+        label: `${k.slice(-2)}h`,
+        min: Math.min(...nums),
+        max: Math.max(...nums),
+        avg: nums.reduce((acc, v) => acc + v, 0) / nums.length,
+      };
+    });
 }
 
 /** Pure React Native Saturn Orb hero matching Ringly Android's SaturnRingView 1-to-1. */
@@ -714,12 +724,23 @@ export function createRinglyScreen(
       const pts: VitalPoint[] = (health?.recentHeartRate ?? []).map((p) => ({
         timestamp: p.timestamp,
         avg: Math.round(p.bpm),
-        min: Math.round(p.min ?? p.bpm),
-        max: Math.round(p.max ?? p.bpm),
+        min: Math.round(p.bpm),
+        max: Math.round(p.bpm),
         manual: Boolean(p.manual),
       }));
-      return computeDayHrSummary(pts);
+      return computeDayVitalSummary(pts);
     }, [health?.recentHeartRate]);
+
+    const daySpo2Summary = useMemo(() => {
+      const pts: VitalPoint[] = (health?.recentSpo2 ?? []).map((p) => ({
+        timestamp: p.timestamp,
+        avg: Math.round(p.percent),
+        min: Math.round(p.percent),
+        max: Math.round(p.percent),
+        manual: Boolean(p.manual),
+      }));
+      return computeDayVitalSummary(pts);
+    }, [health?.recentSpo2]);
 
     const gestureLabel = (id: SyncedSettings["tap1Action"]) =>
       TAP_GESTURE_OPTIONS.find((g) => g.id === id)?.label ?? id;
@@ -763,8 +784,10 @@ export function createRinglyScreen(
 
       const activeRangePoints = vitalsChartMode === "hr" ? hrPoints : spo2Points;
       const rangeBuckets = selectedMetric === "vitals" ? buildRangeBuckets(activeRangePoints) : [];
-      const chartMin = rangeBuckets.length ? Math.floor(Math.min(...rangeBuckets.map((b) => b.min)) - 6) : 0;
-      const chartMax = rangeBuckets.length ? Math.ceil(Math.max(...rangeBuckets.map((b) => b.max)) + 6) : 100;
+      const chartMaxRaw = rangeBuckets.length ? Math.ceil(Math.max(...rangeBuckets.map((b) => b.max)) + 6) : 100;
+      const chartMax = vitalsChartMode === "spo2" ? Math.min(100, chartMaxRaw) : chartMaxRaw;
+      const chartMinRaw = rangeBuckets.length ? Math.floor(Math.min(...rangeBuckets.map((b) => b.min)) - 6) : 0;
+      const chartMin = vitalsChartMode === "spo2" ? Math.max(0, Math.min(chartMinRaw, chartMax - 4)) : chartMinRaw;
       const chartSpan = Math.max(1, chartMax - chartMin);
 
       const latestSteps = stepDays.length ? stepDays[stepDays.length - 1] : null;
@@ -823,10 +846,19 @@ export function createRinglyScreen(
                 </Pressable>
               </View>
 
-              {/* Unified Vitals KPI Row — Daily HR Min / Avg / Max + latest Oxy matching Android 1-to-1 */}
-              {selectedMetric === "vitals" && (
+              {/* Unified Vitals KPI Row — Daily HR or Oxygen Min / Avg / Max / Latest matching LoraFit & Android 1-to-1 */}
+              {selectedMetric === "vitals" && (() => {
+                const isHr = vitalsChartMode === "hr";
+                const activeSummary = isHr ? dayHrSummary : daySpo2Summary;
+                const unit = isHr ? " bpm" : "%";
+                const fmtVal = (v: number | undefined | null) => (v !== undefined && v !== null ? `${v}${isHr ? "" : "%"}` : "--");
+                const fmtLatest = (v: number | undefined | null) => (v !== undefined && v !== null ? `${v}${unit}` : "--");
+                const fallbackLatest = isHr
+                  ? (latestCombined?.hrAvg ?? (health?.latestHeartRate ? Math.round(health.latestHeartRate.bpm) : undefined))
+                  : (latestCombined?.spo2 ?? (health?.latestSpo2 ? Math.round(health.latestSpo2.percent) : undefined));
+                return (
                 <View style={{ marginTop: 10 }}>
-                  {(dayHrSummary || latestCombined) && (
+                  {(activeSummary || latestCombined) && (
                     <Text
                       style={{
                         color: C_MUTED,
@@ -836,8 +868,9 @@ export function createRinglyScreen(
                         marginBottom: 6,
                       }}
                     >
-                      {dayHrSummary?.dayKey === localDayKey(Date.now()) ? "TODAY" : (dayHrSummary?.dayKey ?? "LATEST")}
-                      {dayHrSummary && dayHrSummary.count > 1 ? ` (${dayHrSummary.count})` : ""}
+                      {activeSummary?.dayKey === localDayKey(Date.now()) ? "TODAY" : (activeSummary?.dayKey ?? "LATEST")}
+                      {isHr ? " · HEART RATE" : " · OXYGEN"}
+                      {activeSummary && activeSummary.count > 1 ? ` (${activeSummary.count})` : ""}
                       {latestCombined
                         ? ` · Latest ${formatLogTimestamp(latestCombined.timestamp)}${latestCombined.manual ? " · Manual" : " · Auto"}`
                         : ""}
@@ -847,40 +880,22 @@ export function createRinglyScreen(
                     {[
                       {
                         k: "MIN",
-                        v:
-                          dayHrSummary !== null
-                            ? `${dayHrSummary.min}`
-                            : latestCombined?.hrMin !== undefined
-                              ? `${latestCombined.hrMin}`
-                              : "--",
+                        v: fmtVal(activeSummary?.min ?? fallbackLatest),
                         c: C_CYAN,
                       },
                       {
                         k: "AVG",
-                        v:
-                          dayHrSummary !== null
-                            ? `${dayHrSummary.avg}`
-                            : latestCombined?.hrAvg !== undefined
-                              ? `${latestCombined.hrAvg}`
-                              : "--",
+                        v: fmtVal(activeSummary?.avg ?? fallbackLatest),
                         c: C_EMERALD,
                       },
                       {
                         k: "MAX",
-                        v:
-                          dayHrSummary !== null
-                            ? `${dayHrSummary.max}`
-                            : latestCombined?.hrMax !== undefined
-                              ? `${latestCombined.hrMax}`
-                              : "--",
+                        v: fmtVal(activeSummary?.max ?? fallbackLatest),
                         c: C_ICE_BLUE,
                       },
                       {
-                        k: "OXY",
-                        v:
-                          (latestCombined?.spo2 ?? health?.latestSpo2?.percent) !== undefined
-                            ? `${Math.round(latestCombined?.spo2 ?? health?.latestSpo2?.percent ?? 0)}%`
-                            : "--",
+                        k: "LATEST",
+                        v: fmtLatest(activeSummary?.latest ?? fallbackLatest),
                         c: C_TEAL_BRIGHT,
                       },
                     ].map((item) => (
@@ -935,7 +950,8 @@ export function createRinglyScreen(
                     })}
                   </View>
                 </View>
-              )}
+                );
+              })()}
 
               {selectedMetric === "steps" && (
                 <View style={{ flexDirection: "row", gap: 6, marginTop: 12 }}>
@@ -1226,10 +1242,7 @@ export function createRinglyScreen(
                     .reverse()
                     .slice(0, 24)
                     .map((rec, idx) => {
-                      const hrText =
-                        rec.hrAvg !== undefined
-                          ? `Min ${rec.hrMin ?? rec.hrAvg} · Avg ${rec.hrAvg} · Max ${rec.hrMax ?? rec.hrAvg}`
-                          : "HR --";
+                      const hrText = rec.hrAvg !== undefined ? `${rec.hrAvg} bpm` : "HR --";
                       const oxyText = rec.spo2 !== undefined ? `O2 ${rec.spo2}%` : "O2 --";
                       return (
                         <View
@@ -1991,11 +2004,21 @@ export function createRinglyScreen(
                   <Text style={{ color: C_MUTED, fontSize: 11.5, marginTop: 2 }} numberOfLines={1}>
                     {measuringVitals
                       ? vitalsStatusText || "Optical sensor active…"
-                      : health?.latestVitals && dayHrSummary
-                        ? `${formatLogTimestamp(health.latestVitals.timestamp)} · Min ${dayHrSummary.min} · Avg ${dayHrSummary.avg} · Max ${dayHrSummary.max}`
-                        : health?.latestVitals
-                          ? `${formatLogTimestamp(health.latestVitals.timestamp)} · Min ${health.latestVitals.hrMin ?? "--"} · Avg ${health.latestVitals.hrAvg ?? "--"} · Max ${health.latestVitals.hrMax ?? "--"}`
-                          : `Auto: ${formatIntervalWithNext("vitals", synced.vitalsIntervalMin ?? synced.hrIntervalMin ?? 60, nextVitalsAutoAt)}`}
+                      : health?.latestVitals && (dayHrSummary || daySpo2Summary)
+                        ? `${formatLogTimestamp(health.latestVitals.timestamp)}${
+                            dayHrSummary
+                              ? dayHrSummary.min === dayHrSummary.max
+                                ? ` · HR ${dayHrSummary.avg} bpm`
+                                : ` · HR ${dayHrSummary.min}–${dayHrSummary.max} (avg ${dayHrSummary.avg})`
+                              : ""
+                          }${
+                            daySpo2Summary
+                              ? daySpo2Summary.min === daySpo2Summary.max
+                                ? ` · O2 ${daySpo2Summary.avg}%`
+                                : ` · O2 ${daySpo2Summary.min}–${daySpo2Summary.max}%`
+                              : ""
+                          }`
+                        : `Auto: ${formatIntervalWithNext("vitals", synced.vitalsIntervalMin ?? synced.hrIntervalMin ?? 60, nextVitalsAutoAt)}`}
                   </Text>
                 </Pressable>
 

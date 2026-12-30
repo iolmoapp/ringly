@@ -33,14 +33,17 @@ data class VitalSummaryRecord(
     val manual: Boolean = false,
 )
 
-/** Daily (or latest day's) Heart Rate Min / Avg / Max summary across all readings of that day. */
-data class DayHrSummary(
+/** Daily (or latest day's) Min / Avg / Max / Latest summary across all readings of that day (LoraFit formula). */
+data class DayVitalSummary(
     val dayKey: String,
     val count: Int,
     val min: Int,
     val avg: Int,
     val max: Int,
+    val latest: Int,
 )
+
+typealias DayHrSummary = DayVitalSummary
 
 /** Unified chronological vitals record pairing Heart Rate (Min/Avg/Max) + Blood Oxygen in one entry. */
 data class CombinedVitalRecord(
@@ -689,14 +692,41 @@ class HealthRepository(context: Context) {
 
         /**
          * Filters single-frame PPG lock spikes (e.g. a lone 131 bpm warm-up artifact among settled 74-80 bpm pulses).
-         * When >= 3 readings exist, drops any sample deviating > 25 bpm from the median while keeping genuine HR spread.
+         * When >= 3 readings exist, drops any sample deviating > maxMedianDeltaBpm from the median.
          */
-        fun filterHrOutliers(samples: List<Int>, maxMedianDeltaBpm: Int = 25): List<Int> {
-            if (samples.size < 3) return samples
-            val sorted = samples.sorted()
+        fun filterHrOutliers(samples: List<Int>, maxMedianDeltaBpm: Int = 15): List<Int> {
+            val valid = samples.filter { it in 30..240 }
+            if (valid.size < 3) return valid
+            val sorted = valid.sorted()
             val median = sorted[sorted.size / 2]
-            val kept = samples.filter { kotlin.math.abs(it - median) <= maxMedianDeltaBpm }
-            return if (kept.isNotEmpty()) kept else samples
+            val kept = valid.filter { kotlin.math.abs(it - median) <= maxMedianDeltaBpm }
+            return if (kept.isNotEmpty()) kept else valid
+        }
+
+        /**
+         * Computes one clean settled Heart Rate BPM from a live measurement pass (matching LoraFit's single reading):
+         * drops initial PPG warm-up frame when >= 4 readings exist, rejects >15 bpm spikes from median, and rounds mean.
+         */
+        fun computeSettledHr(samples: List<Int>): Int? {
+            val valid = samples.filter { it in 30..240 }
+            if (valid.isEmpty()) return null
+            val trimmed = if (valid.size >= 4) valid.drop(1) else valid
+            val filtered = filterHrOutliers(trimmed, maxMedianDeltaBpm = 15)
+            return filtered.average().roundToInt()
+        }
+
+        /**
+         * Computes one clean settled Blood Oxygen (%) from a live measurement pass:
+         * rejects >4% spikes from median when >= 3 samples exist, and rounds mean.
+         */
+        fun computeSettledSpo2(samples: List<Int>): Int? {
+            val valid = samples.filter { it in 50..100 }
+            if (valid.isEmpty()) return null
+            if (valid.size < 3) return valid.average().roundToInt()
+            val sorted = valid.sorted()
+            val median = sorted[sorted.size / 2]
+            val kept = valid.filter { kotlin.math.abs(it - median) <= 4 }.ifEmpty { valid }
+            return kept.average().roundToInt()
         }
 
         /**
@@ -721,30 +751,42 @@ class HealthRepository(context: Context) {
         ): Long? = findSessionBackfillTargetTs(flashTsMs, manualSpo2Timestamps, existingHrTimestamps)
 
         /**
-         * Computes Min / Avg / Max across all HR readings of the latest recorded calendar day
-         * (matching LoraFit's daily KPI summary so Min/Avg/Max reflect real daily variation).
+         * Computes Min / Avg / Max / Latest across all settled readings of the latest recorded calendar day
+         * (exact LoraFit daily KPI formula — uses each reading's settled value, never raw burst outliers).
          */
-        fun computeDayHrSummary(
+        fun computeDayVitalSummary(
             records: List<VitalSummaryRecord>,
             dayKeyFmt: SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US),
-        ): DayHrSummary? {
+        ): DayVitalSummary? {
             if (records.isEmpty()) return null
             val sorted = records.sortedBy { it.timestampMs }
             val latestDay = dayKeyFmt.format(Date(sorted.last().timestampMs))
             val sameDay = sorted.filter { dayKeyFmt.format(Date(it.timestampMs)) == latestDay }
             if (sameDay.isEmpty()) return null
-            return DayHrSummary(
+            val values = sameDay.map { it.avg }
+            return DayVitalSummary(
                 dayKey = latestDay,
                 count = sameDay.size,
-                min = sameDay.minOf { it.min },
-                avg = sameDay.map { it.avg }.average().roundToInt(),
-                max = sameDay.maxOf { it.max },
+                min = values.min(),
+                avg = values.average().roundToInt(),
+                max = values.max(),
+                latest = values.last(),
             )
         }
 
+        fun computeDayHrSummary(
+            records: List<VitalSummaryRecord>,
+            dayKeyFmt: SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US),
+        ): DayVitalSummary? = computeDayVitalSummary(records, dayKeyFmt)
+
+        fun computeDaySpo2Summary(
+            records: List<VitalSummaryRecord>,
+            dayKeyFmt: SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US),
+        ): DayVitalSummary? = computeDayVitalSummary(records, dayKeyFmt)
+
         /**
          * Groups rapid per-second burst packets from a single measurement session (<= 90s apart)
-         * into one clean chronological record carrying accurate latest timestamp + Min / Avg / Max.
+         * into one clean settled chronological record (never falsely flips Auto sessions to Manual).
          */
         fun coalesceVitalSeries(
             samples: List<VitalSummaryRecord>,
@@ -758,11 +800,9 @@ class HealthRepository(context: Context) {
             fun flushGroup() {
                 if (group.isEmpty()) return
                 val latestTs = group.last().timestampMs
-                val minV = group.minOf { it.min }
-                val maxV = group.maxOf { it.max }
-                val avgV = group.map { it.avg }.average().roundToInt()
-                val isManual = group.any { it.manual } || group.size >= 2
-                out.add(VitalSummaryRecord(latestTs, avgV, minV, maxV, isManual))
+                val settled = group.map { it.avg }.average().roundToInt()
+                val isManual = group.any { it.manual }
+                out.add(VitalSummaryRecord(latestTs, settled, settled, settled, isManual))
                 group = ArrayList()
             }
 

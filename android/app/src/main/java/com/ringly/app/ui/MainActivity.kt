@@ -2,7 +2,6 @@ package com.ringly.app.ui
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.AlertDialog
 import android.app.Dialog
 import android.companion.AssociationRequest
 import android.companion.BluetoothDeviceFilter
@@ -695,7 +694,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
         col.addView(hostListContainer)
-        rebuildHostCards(latestState.settings.paseoHosts, latestState.settings.activeHost().id)
+        rebuildHostCards(latestState.settings.paseoHosts, latestState.settings.activeHostOrNull()?.id.orEmpty())
 
         return col
     }
@@ -705,7 +704,8 @@ class MainActivity : AppCompatActivity() {
             append(activeId).append('|')
             hosts.forEach { append(it.id).append(':').append(it.name).append(';') }
         }
-        if (sig == lastHostListSig && hostListContainer.childCount == hosts.size) return
+        val expectedChildren = if (hosts.isEmpty()) 1 else hosts.size
+        if (sig == lastHostListSig && hostListContainer.childCount == expectedChildren) return
         lastHostListSig = sig
 
         val prevEditingUrl = etPaseoUrl?.takeIf { it.hasFocus() }?.text?.toString()
@@ -726,6 +726,33 @@ class MainActivity : AppCompatActivity() {
         tvPaseoAutoArchiveVal = null
         rowPaseoIdleAction = null
         tvPaseoIdleActionVal = null
+
+        if (hosts.isEmpty()) {
+            val emptyCard = makeCard(topMarginDp = 10)
+            emptyCard.addView(
+                TextView(this).apply {
+                    text = "No Paseo hosts configured"
+                    textSize = 15.5f
+                    setTextColor(COLOR_TEXT)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                },
+            )
+            emptyCard.addView(
+                TextView(this).apply {
+                    text = "Add a Mac, server, or Paseolly (127.0.0.1:6767) to use ring Hold-to-Talk and 2-way sync."
+                    textSize = 12f
+                    setTextColor(COLOR_MUTED)
+                    setPadding(0, dp(4), 0, dp(12))
+                },
+            )
+            emptyCard.addView(
+                makeGradientButton("+ Add Paseo Host", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+                    showAddOrEditPaseoHostDialog(null)
+                },
+            )
+            hostListContainer.addView(emptyCard)
+            return
+        }
 
         hosts.forEach { host ->
             val isActive = host.id == activeId
@@ -825,22 +852,21 @@ class MainActivity : AppCompatActivity() {
             if (!isActive) {
                 topRow.addView(connBadge, wrapLp(right = 4))
             }
-            topRow.addView(btnEdit, wrapLp(right = if (hosts.size > 1) 4 else 0))
+            topRow.addView(btnEdit, wrapLp(right = 4))
 
-            if (hosts.size > 1) {
-                val btnDel = makeSmallIconButton("✕", enabled = true) {
-                    AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                        .setTitle("Remove ${host.name}?")
-                        .setMessage("Deletes this Paseo host and its saved credentials from Ringly.")
-                        .setPositiveButton("Remove") { _, _ ->
-                            RingForegroundService.instance?.deletePaseoHost(host.id)
-                            toast("Removed ${host.name}")
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .show()
-                }
-                topRow.addView(btnDel)
+            val btnDel = makeSmallIconButton("✕", enabled = true) {
+                showSaturnConfirmDialog(
+                    title = "Remove ${host.name}?",
+                    message = "Deletes this Paseo host and its saved credentials from Ringly.",
+                    positiveLabel = "Remove",
+                    destructive = true,
+                    onPositive = {
+                        RingForegroundService.instance?.deletePaseoHost(host.id)
+                        toast("Removed ${host.name}")
+                    },
+                )
             }
+            topRow.addView(btnDel)
             card.addView(topRow)
 
             // Expanded controls for the currently selected active Paseo host
@@ -955,6 +981,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAddOrEditPaseoHostDialog(existing: PaseoHostProfile?) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
         val etUrl = makeEditText("Paseo pairing URL or 127.0.0.1:6767 (Paseolly)", password = false).apply {
             setText(existing?.pairingUrl.orEmpty())
         }
@@ -962,9 +992,19 @@ class MainActivity : AppCompatActivity() {
             setText(existing?.password.orEmpty())
         }
 
-        val box = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(10), dp(18), dp(6))
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            background = makeRoundedRect(COLOR_CARD, COLOR_TEAL_BORDER, 20)
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = if (existing == null) "Add Paseo Host" else "Edit ${existing.name}"
+                    textSize = 18f
+                    setTextColor(COLOR_TEXT)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    setPadding(dp(2), 0, dp(2), dp(12))
+                },
+            )
             addView(etUrl)
             addView(etPass, marginLp(top = 8))
             addView(
@@ -972,19 +1012,25 @@ class MainActivity : AppCompatActivity() {
                     text = "Host name is pulled automatically from Paseo (change the host name in Paseo to rename it). Multiple hosts stay connected simultaneously — use 127.0.0.1:6767 for Paseolly on this phone."
                     textSize = 11.5f
                     setTextColor(COLOR_MUTED)
-                    setPadding(dp(2), dp(8), dp(2), 0)
+                    setPadding(dp(2), dp(10), dp(2), dp(14))
                 },
             )
         }
 
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(if (existing == null) "Add Paseo Host" else "Edit ${existing.name}")
-            .setView(box)
-            .setPositiveButton("Save") { _, _ ->
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        btnRow.addView(
+            makeSecondaryButton("Cancel") { dialog.dismiss() },
+            weightLp(1f, right = 8),
+        )
+        btnRow.addView(
+            makeGradientButton("Save", COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
                 val url = etUrl.text.toString().trim()
                 if (existing == null && url.isEmpty()) {
                     toast("Paste a Paseo pairing URL or endpoint")
-                    return@setPositiveButton
+                    return@makeGradientButton
                 }
                 if (existing == null) {
                     RingForegroundService.instance?.addPaseoHost(
@@ -1001,9 +1047,18 @@ class MainActivity : AppCompatActivity() {
                     )
                     toast("Updated ${existing.name}")
                 }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                dialog.dismiss()
+            },
+            weightLp(1f),
+        )
+        root.addView(btnRow)
+
+        dialog.setContentView(root)
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.92f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        dialog.show()
     }
 
     private fun copyTextToClipboard(label: String, text: String) {
@@ -1642,40 +1697,55 @@ class MainActivity : AppCompatActivity() {
                     val hrHistory = svc.getHeartRateHistory()
                     val spo2History = svc.getSpo2History()
                     val dayHr = com.ringly.app.health.HealthRepository.computeDayHrSummary(hrHistory, dayKeyFmt)
+                    val daySpo2 = com.ringly.app.health.HealthRepository.computeDaySpo2Summary(spo2History, dayKeyFmt)
                     val latest = combined.lastOrNull()
-                    val latestHrVal = latest?.hrAvg ?: hrHistory.lastOrNull()?.avg
-                    val latestOxyVal = latest?.spo2 ?: spo2History.lastOrNull()?.avg
-                    if (dayHr != null || latest != null) {
+                    val isHrMode = vitalsChartMode == "hr"
+                    val activeDay = if (isHrMode) dayHr else daySpo2
+                    val fallbackVal = if (isHrMode) {
+                        latest?.hrAvg ?: hrHistory.lastOrNull()?.avg
+                    } else {
+                        latest?.spo2 ?: spo2History.lastOrNull()?.avg
+                    }
+                    if (activeDay != null || latest != null) {
                         val todayStr = dayKeyFmt.format(Date())
-                        val dayLabel = if (dayHr?.dayKey == todayStr) "TODAY" else (dayHr?.dayKey ?: "LATEST")
+                        val dayLabel = if (activeDay?.dayKey == todayStr) "TODAY" else (activeDay?.dayKey ?: "LATEST")
+                        val metricLabel = if (isHrMode) " · HEART RATE" else " · OXYGEN"
                         val latestNote = latest?.let {
                             val tag = if (it.manual) " · Manual" else " · Auto"
                             " · Latest ${formatLogTimestamp(it.timestampMs)}$tag"
                         } ?: ""
-                        val countNote = dayHr?.let { if (it.count > 1) " (${it.count})" else "" } ?: ""
-                        kpiHeader.text = "$dayLabel$countNote$latestNote"
+                        val countNote = activeDay?.let { if (it.count > 1) " (${it.count})" else "" } ?: ""
+                        kpiHeader.text = "$dayLabel$metricLabel$countNote$latestNote"
                         kpiHeader.visibility = View.VISIBLE
                     } else {
                         kpiHeader.visibility = View.GONE
                     }
 
-                    kpiRow.addView(makeMiniKpi("MIN", dayHr?.min?.toString() ?: latestHrVal?.toString() ?: "--", COLOR_CYAN), weightLp(1f, right = 5))
-                    kpiRow.addView(makeMiniKpi("AVG", dayHr?.avg?.toString() ?: latestHrVal?.toString() ?: "--", COLOR_EMERALD), weightLp(1f, right = 5))
-                    kpiRow.addView(makeMiniKpi("MAX", dayHr?.max?.toString() ?: latestHrVal?.toString() ?: "--", COLOR_ICE_BLUE), weightLp(1f, right = 5))
-                    kpiRow.addView(makeMiniKpi("OXY", latestOxyVal?.let { "$it%" } ?: "--", COLOR_TEAL_BRIGHT), weightLp(1f))
+                    val fmtMetric = { v: Int? -> v?.let { if (isHrMode) "$it" else "$it%" } ?: "--" }
+                    val fmtLatest = { v: Int? -> v?.let { if (isHrMode) "$it bpm" else "$it%" } ?: "--" }
+                    kpiRow.addView(makeMiniKpi("MIN", fmtMetric(activeDay?.min ?: fallbackVal), COLOR_CYAN), weightLp(1f, right = 5))
+                    kpiRow.addView(makeMiniKpi("AVG", fmtMetric(activeDay?.avg ?: fallbackVal), COLOR_EMERALD), weightLp(1f, right = 5))
+                    kpiRow.addView(makeMiniKpi("MAX", fmtMetric(activeDay?.max ?: fallbackVal), COLOR_ICE_BLUE), weightLp(1f, right = 5))
+                    kpiRow.addView(makeMiniKpi("LATEST", fmtLatest(activeDay?.latest ?: fallbackVal), COLOR_TEAL_BRIGHT), weightLp(1f))
 
-                    val series = if (vitalsChartMode == "hr") hrHistory else spo2History
-                    val unit = if (vitalsChartMode == "hr") "bpm" else "%"
+                    val series = if (isHrMode) hrHistory else spo2History
+                    val latestDayKey = activeDay?.dayKey
+                    val chartSeries = if (latestDayKey != null) {
+                        series.filter { dayKeyFmt.format(Date(it.timestampMs)) == latestDayKey }.ifEmpty { series }
+                    } else {
+                        series
+                    }
+                    val unit = if (isHrMode) "bpm" else "%"
                     val grouped = LinkedHashMap<String, MutableList<com.ringly.app.health.VitalSummaryRecord>>()
-                    series.forEach { rec ->
+                    chartSeries.forEach { rec ->
                         val key = hourBucketFmt.format(Date(rec.timestampMs))
                         grouped.getOrPut(key) { ArrayList() }.add(rec)
                     }
                     val bars = grouped.entries.toList().takeLast(14).map { (k, recs) ->
                         HealthChartView.RangeBar(
                             label = k.takeLast(2) + "h",
-                            min = recs.minOf { it.min }.toDouble(),
-                            max = recs.maxOf { it.max }.toDouble(),
+                            min = recs.minOf { it.avg }.toDouble(),
+                            max = recs.maxOf { it.avg }.toDouble(),
                             avg = recs.map { it.avg }.average(),
                         )
                     }
@@ -1684,11 +1754,7 @@ class MainActivity : AppCompatActivity() {
                     combined.reversed().take(24).forEach { rec ->
                         val sourceSuffix = if (rec.manual) " · Manual" else " · Auto"
                         val left = formatLogTimestamp(rec.timestampMs) + sourceSuffix
-                        val hrPart = if (rec.hrAvg != null) {
-                            "Min ${rec.hrMin ?: rec.hrAvg} · Avg ${rec.hrAvg} · Max ${rec.hrMax ?: rec.hrAvg}"
-                        } else {
-                            "HR --"
-                        }
+                        val hrPart = rec.hrAvg?.let { "$it bpm" } ?: "HR --"
                         val oxyPart = rec.spo2?.let { "O2 $it%" } ?: "O2 --"
                         readingsList.addView(makeReadingRow(left, "$hrPart · $oxyPart"))
                     }
@@ -1929,10 +1995,10 @@ class MainActivity : AppCompatActivity() {
             }
             updatePill(tvRingPill, ringText, if (st.ringConnected) COLOR_EMERALD else COLOR_GREY_OFF)
 
-            val activeHost = st.settings.activeHost()
-            val relayActive = st.relayState == "connected"
-            val relayConnecting = st.relayState == "connecting"
-            val hostShort = activeHost.name.ifBlank { "Paseo" }.take(10)
+            val activeHost = st.settings.activeHostOrNull()
+            val relayActive = activeHost != null && st.relayState == "connected"
+            val relayConnecting = activeHost != null && st.relayState == "connecting"
+            val hostShort = activeHost?.name?.ifBlank { "Paseo" }?.take(10) ?: "No Host"
             updatePill(
                 tvRelayPill,
                 if (relayConnecting) "$hostShort…" else hostShort,
@@ -1951,7 +2017,7 @@ class MainActivity : AppCompatActivity() {
             tvPlatformsOutputVal.text = st.settings.outputPolicy.label
 
             btnSwitchHostQuick.visibility = if (st.settings.paseoHosts.size > 1) View.VISIBLE else View.GONE
-            rebuildHostCards(st.settings.paseoHosts, activeHost.id)
+            rebuildHostCards(st.settings.paseoHosts, activeHost?.id.orEmpty())
 
             // Update live per-host connection badges & subtitles (so every host shows live status simultaneously)
             st.settings.paseoHosts.forEach { host ->
@@ -1988,72 +2054,74 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            tvPaseoStatus?.apply {
-                text = when (st.relayState) {
-                    "connected" -> "Connected to ${activeHost.name} · ${st.relayDetail} (2-way synced)"
-                    "connecting" -> "Connecting to ${activeHost.name}…"
-                    else -> if (activeHost.pairingUrl.isBlank()) {
-                        "Not paired yet — paste Paseo pairing URL for ${activeHost.name}"
-                    } else {
-                        "Offline (${st.relayDetail.ifBlank { "reconnecting" }})"
+            if (activeHost != null) {
+                tvPaseoStatus?.apply {
+                    text = when (st.relayState) {
+                        "connected" -> "Connected to ${activeHost.name} · ${st.relayDetail} (2-way synced)"
+                        "connecting" -> "Connecting to ${activeHost.name}…"
+                        else -> if (activeHost.pairingUrl.isBlank()) {
+                            "Not paired yet — paste Paseo pairing URL for ${activeHost.name}"
+                        } else {
+                            "Offline (${st.relayDetail.ifBlank { "reconnecting" }})"
+                        }
+                    }
+                    setTextColor(if (relayActive) COLOR_EMERALD else COLOR_GREY_OFF)
+                }
+                btnPaseoConnect?.let { btn ->
+                    btn.text = when {
+                        relayActive -> "Connected"
+                        relayConnecting -> "Connecting…"
+                        else -> "Connect"
+                    }
+                    styleConnectButton(btn, connected = relayActive)
+                }
+                etPaseoUrl?.let { et ->
+                    if (!et.hasFocus() && et.text.toString() != activeHost.pairingUrl) {
+                        et.setText(activeHost.pairingUrl)
                     }
                 }
-                setTextColor(if (relayActive) COLOR_EMERALD else COLOR_GREY_OFF)
-            }
-            btnPaseoConnect?.let { btn ->
-                btn.text = when {
-                    relayActive -> "Connected"
-                    relayConnecting -> "Connecting…"
-                    else -> "Connect"
-                }
-                styleConnectButton(btn, connected = relayActive)
-            }
-            etPaseoUrl?.let { et ->
-                if (!et.hasFocus() && et.text.toString() != activeHost.pairingUrl) {
-                    et.setText(activeHost.pairingUrl)
-                }
-            }
-            val modelLabel = st.paseoModels.firstOrNull { it.id == activeHost.paseoModel }?.label ?: activeHost.paseoModel
-            tvPaseoModelVal?.text = modelLabel
+                val modelLabel = st.paseoModels.firstOrNull { it.id == activeHost.paseoModel }?.label ?: activeHost.paseoModel
+                tvPaseoModelVal?.text = modelLabel
 
-            val effectiveProviderRoot = (if (activeHost.paseoModel == "auto") st.paseoDefaultProvider else activeHost.paseoModel)
-                .trim()
-                .substringBefore("/")
-                .lowercase()
-            val showAccountPicker =
-                effectiveProviderRoot == "antigravity" ||
-                    effectiveProviderRoot == "antigravitly" ||
-                    effectiveProviderRoot == "gemini"
-            rowPaseoAccount?.visibility = if (showAccountPicker) View.VISIBLE else View.GONE
-            if (showAccountPicker) {
-                val defAcc = if (effectiveProviderRoot == "antigravity") {
-                    st.paseoAccounts.firstOrNull { it.isDefaultAgy } ?: st.paseoAccounts.firstOrNull()
-                } else {
-                    st.paseoAccounts.firstOrNull { it.isDefaultWeb } ?: st.paseoAccounts.firstOrNull()
+                val effectiveProviderRoot = (if (activeHost.paseoModel == "auto") st.paseoDefaultProvider else activeHost.paseoModel)
+                    .trim()
+                    .substringBefore("/")
+                    .lowercase()
+                val showAccountPicker =
+                    effectiveProviderRoot == "antigravity" ||
+                        effectiveProviderRoot == "antigravitly" ||
+                        effectiveProviderRoot == "gemini"
+                rowPaseoAccount?.visibility = if (showAccountPicker) View.VISIBLE else View.GONE
+                if (showAccountPicker) {
+                    val defAcc = if (effectiveProviderRoot == "antigravity") {
+                        st.paseoAccounts.firstOrNull { it.isDefaultAgy } ?: st.paseoAccounts.firstOrNull()
+                    } else {
+                        st.paseoAccounts.firstOrNull { it.isDefaultWeb } ?: st.paseoAccounts.firstOrNull()
+                    }
+                    val selAcc = st.paseoAccounts.firstOrNull { it.id == activeHost.paseoAccountId }
+                    tvPaseoAccountVal?.text = when {
+                        selAcc != null -> selAcc.email.ifBlank { selAcc.label }
+                        defAcc != null -> "Auto (${defAcc.email.ifBlank { defAcc.label }})"
+                        else -> "Auto"
+                    }
                 }
-                val selAcc = st.paseoAccounts.firstOrNull { it.id == activeHost.paseoAccountId }
-                tvPaseoAccountVal?.text = when {
-                    selAcc != null -> selAcc.email.ifBlank { selAcc.label }
-                    defAcc != null -> "Auto (${defAcc.email.ifBlank { defAcc.label }})"
-                    else -> "Auto"
-                }
-            }
 
-            val activeThinkingOpts = resolveThinkingOptions(st)
-            tvPaseoThinkingVal?.text = activeThinkingOpts.firstOrNull { it.id == activeHost.paseoThinkingLevel }?.label
-                ?: activeHost.paseoThinkingLevel.replaceFirstChar { it.uppercase() }
-            rowPaseoTts?.visibility = if (activeHost.isLoopbackEndpoint()) View.GONE else View.VISIBLE
-            tvPaseoTtsVal?.text = activeHost.paseoTtsMode.label
-            val selProj = st.paseoProjects.firstOrNull { it.path == activeHost.paseoProjectPath }
-            tvPaseoProjectVal?.text = when {
-                selProj == null -> activeHost.paseoProjectPath.ifBlank { "/" }
-                selProj.name == selProj.path -> selProj.path
-                else -> "${selProj.name} (${selProj.path})"
+                val activeThinkingOpts = resolveThinkingOptions(st)
+                tvPaseoThinkingVal?.text = activeThinkingOpts.firstOrNull { it.id == activeHost.paseoThinkingLevel }?.label
+                    ?: activeHost.paseoThinkingLevel.replaceFirstChar { it.uppercase() }
+                rowPaseoTts?.visibility = if (activeHost.isLoopbackEndpoint()) View.GONE else View.VISIBLE
+                tvPaseoTtsVal?.text = activeHost.paseoTtsMode.label
+                val selProj = st.paseoProjects.firstOrNull { it.path == activeHost.paseoProjectPath }
+                tvPaseoProjectVal?.text = when {
+                    selProj == null -> activeHost.paseoProjectPath.ifBlank { "/" }
+                    selProj.name == selProj.path -> selProj.path
+                    else -> "${selProj.name} (${selProj.path})"
+                }
+                tvPaseoAutoArchiveVal?.text = formatAutoArchive(activeHost.paseoAutoArchiveMin)
+                rowPaseoIdleAction?.visibility = if (activeHost.paseoAutoArchiveMin > 0) View.VISIBLE else View.GONE
+                tvPaseoIdleActionVal?.text =
+                    if (activeHost.paseoAutoArchiveAction == "delete") "Delete chat permanently" else "Archive chat"
             }
-            tvPaseoAutoArchiveVal?.text = formatAutoArchive(activeHost.paseoAutoArchiveMin)
-            rowPaseoIdleAction?.visibility = if (activeHost.paseoAutoArchiveMin > 0) View.VISIBLE else View.GONE
-            tvPaseoIdleActionVal?.text =
-                if (activeHost.paseoAutoArchiveAction == "delete") "Delete chat permanently" else "Archive chat"
 
             // Tab 1: Orbit
             saturnRingView.connected = st.ringConnected
@@ -2097,11 +2165,27 @@ class MainActivity : AppCompatActivity() {
                 val dayHr = RingForegroundService.instance?.let {
                     com.ringly.app.health.HealthRepository.computeDayHrSummary(it.getHeartRateHistory(), dayKeyFmt)
                 }
-                if (latestTs > 0L && dayHr != null) {
-                    "${formatLogTimestamp(latestTs)} · Min ${dayHr.min} · Avg ${dayHr.avg} · Max ${dayHr.max}"
-                } else if (latestTs > 0L && st.latestHr != null) {
-                    val hr = st.latestHr
-                    "${formatLogTimestamp(latestTs)} · Min ${hr.minBpm} · Avg ${hr.bpm} · Max ${hr.maxBpm}"
+                val daySpo2 = RingForegroundService.instance?.let {
+                    com.ringly.app.health.HealthRepository.computeDaySpo2Summary(it.getSpo2History(), dayKeyFmt)
+                }
+                if (latestTs > 0L && (dayHr != null || daySpo2 != null)) {
+                    buildString {
+                        append(formatLogTimestamp(latestTs))
+                        if (dayHr != null) {
+                            if (dayHr.min == dayHr.max) {
+                                append(" · HR ${dayHr.avg} bpm")
+                            } else {
+                                append(" · HR ${dayHr.min}–${dayHr.max} (avg ${dayHr.avg})")
+                            }
+                        }
+                        if (daySpo2 != null) {
+                            if (daySpo2.min == daySpo2.max) {
+                                append(" · O2 ${daySpo2.avg}%")
+                            } else {
+                                append(" · O2 ${daySpo2.min}–${daySpo2.max}%")
+                            }
+                        }
+                    }
                 } else {
                     "Auto: ${formatVitalsIntervalWithNext("vitals", st.settings.vitalsIntervalMin, st.nextVitalsAutoAtMs)}"
                 }
@@ -2301,7 +2385,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resolveThinkingOptions(st: RinglyUiState): List<ThinkingOption> {
-        val activeModel = st.settings.activeHost().paseoModel
+        val activeModel = st.settings.activeHostOrNull()?.paseoModel ?: "auto"
         val model = st.paseoModels.firstOrNull { it.id == activeModel } ?: st.paseoModels.firstOrNull()
         val opts = model?.thinkingOptions.orEmpty()
         if (opts.isEmpty()) return RinglySettingsStore.DEFAULT_THINKING_OPTIONS
@@ -2318,27 +2402,25 @@ class MainActivity : AppCompatActivity() {
     // --- Pickers ---
 
     private fun showVoiceLanguagePicker() {
-        val labels = arrayOf("Auto (Italian & English)", "Italiano (forced)", "English (forced)")
-        val ids = arrayOf("auto", "it", "en")
-        showDarkPicker("Voice Language") {
-            setItems(labels) { _, which ->
-                RingForegroundService.instance?.updateSettings(latestState.settings.copy(voiceLanguage = ids[which]))
-            }
+        val labels = listOf("Auto (Italian & English)", "Italiano (forced)", "English (forced)")
+        val ids = listOf("auto", "it", "en")
+        val sel = ids.indexOf(latestState.settings.voiceLanguage)
+        showSaturnListDialog("Voice Language", labels, selectedIndex = sel) { which ->
+            RingForegroundService.instance?.updateSettings(latestState.settings.copy(voiceLanguage = ids[which]))
         }
     }
 
     private fun showOutputPolicyPicker() {
         val items = listOf(SpeakPolicy.EARBUDS_ONLY, SpeakPolicy.ALWAYS, SpeakPolicy.NEVER)
-        showDarkPicker("Voice Output Routing") {
-            setItems(items.map { it.label }.toTypedArray()) { _, which ->
-                RingForegroundService.instance?.updateSettings(latestState.settings.copy(outputPolicy = items[which]))
-            }
+        val sel = items.indexOf(latestState.settings.outputPolicy)
+        showSaturnListDialog("Voice Output Routing", items.map { it.label }, selectedIndex = sel) { which ->
+            RingForegroundService.instance?.updateSettings(latestState.settings.copy(outputPolicy = items[which]))
         }
     }
 
     private fun showPaseoModelPicker() {
         val models = latestState.paseoModels
-        val activeHost = latestState.settings.activeHost()
+        val activeHost = latestState.settings.activeHostOrNull() ?: return
         val providers = listOf("all") + models.map { it.provider }.filter { it.isNotBlank() && it != "auto" }.distinct()
         showSearchableModelDialog(
             title = "${activeHost.name} Model (${models.size})",
@@ -2537,7 +2619,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showPaseoAccountPicker() {
         val accounts = latestState.paseoAccounts
-        val activeHost = latestState.settings.activeHost()
+        val activeHost = latestState.settings.activeHostOrNull() ?: return
         val effectiveRoot = (if (activeHost.paseoModel == "auto") latestState.paseoDefaultProvider else activeHost.paseoModel)
             .trim()
             .substringBefore("/")
@@ -2555,12 +2637,11 @@ class MainActivity : AppCompatActivity() {
             labels.add(acc.email.ifBlank { acc.label })
             ids.add(acc.id)
         }
-        showDarkPicker("Paseo Account") {
-            setItems(labels.toTypedArray()) { _, which ->
-                RingForegroundService.instance?.updateSettings(
-                    latestState.settings.withActiveHostUpdated { it.copy(paseoAccountId = ids[which]) },
-                )
-            }
+        val sel = ids.indexOf(activeHost.paseoAccountId)
+        showSaturnListDialog("Paseo Account", labels, selectedIndex = sel) { which ->
+            RingForegroundService.instance?.updateSettings(
+                latestState.settings.withActiveHostUpdated { it.copy(paseoAccountId = ids[which]) },
+            )
         }
     }
 
@@ -2575,62 +2656,62 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showPaseoProjectPicker() {
+        val activeHost = latestState.settings.activeHostOrNull() ?: return
         val projs = latestState.paseoProjects.ifEmpty {
             listOf(com.ringly.app.config.PaseoProjectOption("root", "/", "/"))
         }
-        val labels = projs.map { if (it.name == it.path) it.path else "${it.name} · ${it.path}" }.toTypedArray()
-        showDarkPicker("Ringly Session Project") {
-            setItems(labels) { _, which ->
-                RingForegroundService.instance?.updateSettings(
-                    latestState.settings.withActiveHostUpdated { it.copy(paseoProjectPath = projs[which].path) },
-                )
-            }
+        val labels = projs.map { if (it.name == it.path) it.path else "${it.name} · ${it.path}" }
+        val sel = projs.indexOfFirst { it.path == activeHost.paseoProjectPath }
+        showSaturnListDialog("Ringly Session Project", labels, selectedIndex = sel) { which ->
+            RingForegroundService.instance?.updateSettings(
+                latestState.settings.withActiveHostUpdated { it.copy(paseoProjectPath = projs[which].path) },
+            )
         }
     }
 
     private fun showPaseoAutoArchivePicker() {
+        val activeHost = latestState.settings.activeHostOrNull() ?: return
         val opts = RinglySettingsStore.AUTO_ARCHIVE_OPTIONS_MIN
-        val labels = opts.map { formatAutoArchive(it) }.toTypedArray()
-        showDarkPicker("Idle Ringly Chat Timeout") {
-            setItems(labels) { _, which ->
-                RingForegroundService.instance?.updateSettings(
-                    latestState.settings.withActiveHostUpdated { it.copy(paseoAutoArchiveMin = opts[which]) },
-                )
-            }
+        val labels = opts.map { formatAutoArchive(it) }
+        val sel = opts.indexOf(activeHost.paseoAutoArchiveMin)
+        showSaturnListDialog("Idle Ringly Chat Timeout", labels, selectedIndex = sel) { which ->
+            RingForegroundService.instance?.updateSettings(
+                latestState.settings.withActiveHostUpdated { it.copy(paseoAutoArchiveMin = opts[which]) },
+            )
         }
     }
 
     private fun showPaseoIdleActionPicker() {
-        val labels = arrayOf("Archive chat", "Delete chat permanently")
-        val ids = arrayOf("archive", "delete")
-        showDarkPicker("When Idle Chat Expires") {
-            setItems(labels) { _, which ->
-                RingForegroundService.instance?.updateSettings(
-                    latestState.settings.withActiveHostUpdated { it.copy(paseoAutoArchiveAction = ids[which]) },
-                )
-            }
+        val activeHost = latestState.settings.activeHostOrNull() ?: return
+        val labels = listOf("Archive chat", "Delete chat permanently")
+        val ids = listOf("archive", "delete")
+        val sel = ids.indexOf(activeHost.paseoAutoArchiveAction)
+        showSaturnListDialog("When Idle Chat Expires", labels, selectedIndex = sel) { which ->
+            RingForegroundService.instance?.updateSettings(
+                latestState.settings.withActiveHostUpdated { it.copy(paseoAutoArchiveAction = ids[which]) },
+            )
         }
     }
 
     private fun showPaseoThinkingPicker() {
+        val activeHost = latestState.settings.activeHostOrNull() ?: return
         val opts = resolveThinkingOptions(latestState)
-        showDarkPicker("Paseo Thinking Level") {
-            setItems(opts.map { it.label }.toTypedArray()) { _, which ->
-                RingForegroundService.instance?.updateSettings(
-                    latestState.settings.withActiveHostUpdated { it.copy(paseoThinkingLevel = opts[which].id) },
-                )
-            }
+        val sel = opts.indexOfFirst { it.id == activeHost.paseoThinkingLevel }
+        showSaturnListDialog("Paseo Thinking Level", opts.map { it.label }, selectedIndex = sel) { which ->
+            RingForegroundService.instance?.updateSettings(
+                latestState.settings.withActiveHostUpdated { it.copy(paseoThinkingLevel = opts[which].id) },
+            )
         }
     }
 
     private fun showTtsEnginePicker() {
+        val activeHost = latestState.settings.activeHostOrNull() ?: return
         val items = TtsEngineMode.entries
-        showDarkPicker("Voice Synthesis Engine") {
-            setItems(items.map { it.label }.toTypedArray()) { _, which ->
-                RingForegroundService.instance?.updateSettings(
-                    latestState.settings.withActiveHostUpdated { it.copy(paseoTtsMode = items[which]) },
-                )
-            }
+        val sel = items.indexOf(activeHost.paseoTtsMode)
+        showSaturnListDialog("Voice Synthesis Engine", items.map { it.label }, selectedIndex = sel) { which ->
+            RingForegroundService.instance?.updateSettings(
+                latestState.settings.withActiveHostUpdated { it.copy(paseoTtsMode = items[which]) },
+            )
         }
     }
 
@@ -2639,24 +2720,212 @@ class MainActivity : AppCompatActivity() {
         items: List<GestureAction> = GestureAction.entries,
         onSelect: (GestureAction) -> Unit,
     ) {
-        showDarkPicker(title) {
-            setItems(items.map { it.label }.toTypedArray()) { _, which -> onSelect(items[which]) }
-        }
+        showSaturnListDialog(title, items.map { it.label }) { which -> onSelect(items[which]) }
     }
 
     private fun showIntervalPicker(statTitle: String, onSelect: (Int) -> Unit) {
         val mins = RinglySettingsStore.INTERVAL_OPTIONS_MIN
-        val labels = mins.map { formatInterval(it) }.toTypedArray()
-        showDarkPicker("$statTitle Auto-Measure") {
-            setItems(labels) { _, which -> onSelect(mins[which]) }
-        }
+        val labels = mins.map { formatInterval(it) }
+        showSaturnListDialog("$statTitle Auto-Measure", labels) { which -> onSelect(mins[which]) }
     }
 
-    private fun showDarkPicker(title: String, configure: AlertDialog.Builder.() -> Unit) {
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(title)
-            .apply(configure)
-            .show()
+    /** Saturn-themed list picker replacing framework AlertDialog (zero purple buttons/accents). */
+    private fun showSaturnListDialog(
+        title: String,
+        labels: List<String>,
+        selectedIndex: Int = -1,
+        onSelect: (Int) -> Unit,
+    ) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = makeRoundedRect(COLOR_CARD, COLOR_TEAL_BORDER, 20)
+        }
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(
+            TextView(this).apply {
+                text = title
+                textSize = 16.5f
+                setTextColor(COLOR_TEXT)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            },
+        )
+        head.addView(
+            makeSecondaryButton("Close") { dialog.dismiss() }.apply {
+                minHeight = dp(34)
+                minimumHeight = dp(34)
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+            },
+        )
+        root.addView(head)
+
+        val listCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        labels.forEachIndexed { idx, label ->
+            val active = idx == selectedIndex
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(13), dp(11), dp(13), dp(11))
+                background = makeRippleSurface(
+                    if (active) COLOR_TAB_ACTIVE else COLOR_SURFACE,
+                    if (active) COLOR_EMERALD else COLOR_SURFACE_BORDER,
+                    12,
+                    COLOR_RIPPLE_CYAN,
+                )
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    onSelect(idx)
+                    dialog.dismiss()
+                }
+            }
+            row.addView(
+                TextView(this).apply {
+                    text = label
+                    textSize = 13.5f
+                    setTextColor(if (active) COLOR_EMERALD else COLOR_TEXT)
+                    typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                },
+            )
+            if (active) {
+                row.addView(
+                    TextView(this).apply {
+                        text = "✓"
+                        textSize = 13.5f
+                        setTextColor(COLOR_EMERALD)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(dp(8), 0, 0, 0)
+                    },
+                )
+            }
+            listCol.addView(row, marginLp(top = 6))
+        }
+
+        val scroll = ScrollView(this).apply {
+            addView(listCol)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        root.addView(scroll)
+
+        dialog.setContentView(root)
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.90f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        dialog.show()
+    }
+
+    /** Saturn-themed confirmation/action dialog replacing framework AlertDialog (zero purple). */
+    private fun showSaturnConfirmDialog(
+        title: String,
+        message: String,
+        positiveLabel: String,
+        destructive: Boolean = false,
+        neutralLabel: String? = null,
+        onNeutral: (() -> Unit)? = null,
+        negativeLabel: String = "Cancel",
+        onPositive: () -> Unit,
+    ) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            background = makeRoundedRect(COLOR_CARD, COLOR_TEAL_BORDER, 20)
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = title
+                    textSize = 18f
+                    setTextColor(COLOR_TEXT)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                },
+            )
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = message
+                    textSize = 13f
+                    setTextColor(COLOR_MUTED)
+                    setPadding(0, dp(8), 0, dp(16))
+                },
+            )
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        btnRow.addView(
+            makeSecondaryButton(negativeLabel) { dialog.dismiss() },
+            weightLp(1f, right = 8),
+        )
+        if (!neutralLabel.isNullOrBlank() && onNeutral != null) {
+            btnRow.addView(
+                makeSecondaryButton(neutralLabel) {
+                    dialog.dismiss()
+                    onNeutral()
+                },
+                weightLp(1f, right = 8),
+            )
+        }
+        val positiveBtn = if (destructive) {
+            Button(this).apply {
+                text = positiveLabel
+                isAllCaps = false
+                maxLines = 1
+                textSize = 13.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(COLOR_DANGER)
+                background = makeRippleSurface(
+                    withAlpha(COLOR_DANGER, 0x26),
+                    COLOR_DANGER,
+                    13,
+                    withAlpha(COLOR_DANGER, 0x55),
+                )
+                setPadding(dp(10), dp(11), dp(10), dp(11))
+                minHeight = dp(44)
+                minimumHeight = dp(44)
+                stateListAnimator = null
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    dialog.dismiss()
+                    onPositive()
+                }
+                attachPressScale(this)
+            }
+        } else {
+            makeGradientButton(positiveLabel, COLOR_EMERALD, COLOR_TEAL, COLOR_DARK_INK) {
+                dialog.dismiss()
+                onPositive()
+            }
+        }
+        btnRow.addView(positiveBtn, weightLp(1f))
+        root.addView(btnRow)
+
+        dialog.setContentView(root)
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.90f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        dialog.show()
     }
 
     // --- UI Component Builders ---
@@ -3045,32 +3314,33 @@ class MainActivity : AppCompatActivity() {
             if (granted) {
                 toast(message)
             } else {
-                AlertDialog.Builder(this)
-                    .setTitle("Shizuku READ_LOGS Grant")
-                    .setMessage(message)
-                    .setPositiveButton("Copy ADB Command") { _, _ -> copyAdbGrantCommand() }
-                    .setNegativeButton("Close", null)
-                    .show()
+                showSaturnConfirmDialog(
+                    title = "Shizuku READ_LOGS Grant",
+                    message = message,
+                    positiveLabel = "Copy ADB",
+                    negativeLabel = "Close",
+                    onPositive = { copyAdbGrantCommand() },
+                )
             }
         }
     }
 
     private fun showShizukuSetupDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("Enable 1x–4x Tap Capture Once")
-            .setMessage(
-                "Grant READ_LOGS once — Android keeps it across reboots and app updates.\n\n" +
-                    "• No PC: Install & start Shizuku (Wireless Debugging), then tap Grant via Shizuku.\n" +
-                    "• With PC: Run the ADB command once over USB.",
-            )
-            .setPositiveButton("Get Shizuku") { _, _ ->
+        showSaturnConfirmDialog(
+            title = "Enable 1x–4x Tap Capture Once",
+            message = "Grant READ_LOGS once — Android keeps it across reboots and app updates.\n\n" +
+                "• No PC: Install & start Shizuku (Wireless Debugging), then tap Grant via Shizuku.\n" +
+                "• With PC: Run the ADB command once over USB.",
+            positiveLabel = "Get Shizuku",
+            neutralLabel = "Copy ADB",
+            onNeutral = { copyAdbGrantCommand() },
+            negativeLabel = "Close",
+            onPositive = {
                 runCatching {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ShizukuPermissionHelper.SHIZUKU_WEBSITE)))
                 }
-            }
-            .setNeutralButton("Copy ADB") { _, _ -> copyAdbGrantCommand() }
-            .setNegativeButton("Close", null)
-            .show()
+            },
+        )
     }
 
     private fun copyAdbGrantCommand() {

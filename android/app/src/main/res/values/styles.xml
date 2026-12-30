@@ -4,8 +4,16 @@
         <item name="android:windowBackground">#050C0B</item>
         <item name="android:statusBarColor">#050C0B</item>
         <item name="android:navigationBarColor">#081412</item>
+        <item name="android:colorPrimary">#22D37A</item>
+        <item name="android:colorAccent">#22D37A</item>
+        <item name="android:colorControlActivated">#22D37A</item>
+        <item name="android:textColorHighlight">#4422D37A</item>
         <item name="colorPrimary">#22D37A</item>
+        <item name="colorOnPrimary">#041612</item>
         <item name="colorSecondary">#38BDF8</item>
+        <item name="colorOnSecondary">#041612</item>
         <item name="colorSurface">#0B1715</item>
+        <item name="colorOnSurface">#ECFDF8</item>
+        <item name="colorSurfaceContainerHigh">#0B1715</item>
     </style>
 </resources>

@@ -83,7 +83,6 @@ class Sr116ProtocolTest {
         assertEquals("/", defaultHost.paseoProjectPath)
         assertEquals(30, defaultHost.paseoAutoArchiveMin)
         assertEquals("archive", defaultHost.paseoAutoArchiveAction)
-        assertFalse(defaults.tapsOnlyWhenLocked)
         assertTrue(defaults.holdVoiceEnabled)
         assertTrue(GestureAction.SWITCH_PASEO_HOST in GestureAction.TAP_ACTIONS)
         assertEquals(GestureAction.TASKER_ONLY, defaults.holdStartAction)
@@ -366,15 +365,7 @@ class Sr116ProtocolTest {
     }
 
     @Test
-    fun lockScreenGatingAllows4xTapWhileBlocking1xTo3xUnlocked() {
-        assertTrue(RingForegroundService.shouldIgnoreTapForLockState(1, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = false))
-        assertTrue(RingForegroundService.shouldIgnoreTapForLockState(2, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = false))
-        assertTrue(RingForegroundService.shouldIgnoreTapForLockState(3, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = false))
-        assertFalse(RingForegroundService.shouldIgnoreTapForLockState(4, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = false))
-        assertFalse(RingForegroundService.shouldIgnoreTapForLockState(1, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = true))
-        assertFalse(RingForegroundService.shouldIgnoreTapForLockState(4, isManualTest = false, tapsOnlyWhenLocked = true, isDeviceLocked = true))
-        assertFalse(RingForegroundService.shouldIgnoreTapForLockState(1, isManualTest = true, tapsOnlyWhenLocked = true, isDeviceLocked = false))
-
+    fun identifiesFlashBucketTimestamps() {
         assertTrue(HealthRepository.isFlashBucketTimestamp(1_798_289_099_000L))
         assertFalse(HealthRepository.isFlashBucketTimestamp(1_798_288_810_310L))
     }

@@ -291,14 +291,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private val screenLockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
-            if (action == Intent.ACTION_SCREEN_OFF ||
-                action == Intent.ACTION_SCREEN_ON ||
-                action == Intent.ACTION_USER_PRESENT
-            ) {
-                syncShortVideoHidForLockState()
-                if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
-                    reconnectIfRingAvailableOnWake()
-                }
+            if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
+                reconnectIfRingAvailableOnWake()
             }
         }
     }
@@ -974,9 +968,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             if (ble.isConnected()) syncRingOnboardAutoVitals()
             rescheduleAutoVitalsMeasure()
         }
-        if (stamped.tapsOnlyWhenLocked != prev.tapsOnlyWhenLocked) {
-            syncShortVideoHidForLockState()
-        }
         if (stamped.stepsSyncIntervalMin != prev.stepsSyncIntervalMin) {
             reschedulePeriodicMonitors()
         }
@@ -1007,7 +998,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             put("tap2Action", cfg.tap2Action.id)
             put("tap3Action", cfg.tap3Action.id)
             put("tap4Action", cfg.tap4Action.id)
-            put("tapsOnlyWhenLocked", cfg.tapsOnlyWhenLocked)
             put("taskerBroadcastsEnabled", cfg.taskerBroadcastsEnabled)
             put("vitalsIntervalMin", cfg.vitalsIntervalMin)
             put("hrIntervalMin", cfg.vitalsIntervalMin)
@@ -1849,34 +1839,11 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
-    // --- Lock-Screen-Only Tap Gating (Hold always stays enabled) ---
-
-    private fun isDeviceLocked(): Boolean =
-        runCatching { keyguardManager.isKeyguardLocked || !powerManager.isInteractive }.getOrDefault(false)
-
-    private fun shouldEnableShortVideoHid(): Boolean {
-        val cfg = currentState().settings
-        return !cfg.tapsOnlyWhenLocked || isDeviceLocked()
-    }
-
-    private fun syncShortVideoHidForLockState() {
-        if (!ble.isConnected()) return
-        val want = shouldEnableShortVideoHid()
-        lastHidToggleAtMs = System.currentTimeMillis()
-        ble.enqueueCommand(Sr116Protocol.cmdSetShortVideoControl(want), silent = true)
-        appendLog("HID", "Lock-state HID 0x3B -> $want (tapsOnlyWhenLocked=${currentState().settings.tapsOnlyWhenLocked}, locked=${isDeviceLocked()})")
-    }
-
     // --- Ring Tap Gesture Router (1x, 2x, 3x, 4x) ---
 
     fun handleRingTap(tapCount: Int, source: String = "ring_hid") {
         val count = tapCount.coerceIn(1, 4)
         val cfg = currentState().settings
-        val isManualTest = source == "ui_test" || source == "adb_test"
-        if (shouldIgnoreTapForLockState(count, isManualTest, cfg.tapsOnlyWhenLocked, isDeviceLocked())) {
-            appendLog("TAP", "Ignored ${count}x tap while unlocked (tapsOnlyWhenLocked=true; 4x & Hold stay active)")
-            return
-        }
         val action = when (count) {
             1 -> cfg.tap1Action
             2 -> cfg.tap2Action
@@ -2345,9 +2312,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             ringAudioRejectedForConn = false
             mainHandler.postDelayed({
                 if (ble.isConnected()) {
-                    // Apply physical tap HID (0x3B), keep Camera Shake (0x46) off, and keep 0x001E onboard PPG enabled
-                    // so live & offline HR/SpO2 measurements always lock cleanly.
-                    syncShortVideoHidForLockState()
+                    // Keep physical tap HID (0x3B) always enabled (evgrab blocks Short Video swipes),
+                    // keep Camera Shake (0x46) off, and keep 0x001E onboard PPG enabled.
+                    lastHidToggleAtMs = System.currentTimeMillis()
+                    ble.enqueueCommand(Sr116Protocol.cmdSetShortVideoControl(true), silent = true)
                     ble.enqueueCommand(Sr116Protocol.cmdSetCameraControl(false))
                     ble.enqueueCommand(Sr116Protocol.cmdCloseHeartRate())
                     syncRingOnboardAutoVitals()
@@ -2742,9 +2710,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                 }
             }
             is Sr116Protocol.Packet.ShortVideoControl -> {
-                val want = shouldEnableShortVideoHid()
-                if (packet.enabled != want && ble.isConnected()) {
-                    ble.enqueueCommand(Sr116Protocol.cmdSetShortVideoControl(want), silent = true)
+                if (!packet.enabled && ble.isConnected()) {
+                    lastHidToggleAtMs = System.currentTimeMillis()
+                    ble.enqueueCommand(Sr116Protocol.cmdSetShortVideoControl(true), silent = true)
                 }
             }
             is Sr116Protocol.Packet.CameraControl -> {
@@ -2984,7 +2952,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                         GestureAction.fromId(o.optString("tap4Action", cur.tap4Action.id), cur.tap4Action),
                         cur.tap4Action,
                     ),
-                    tapsOnlyWhenLocked = o.optBoolean("tapsOnlyWhenLocked", cur.tapsOnlyWhenLocked),
                     taskerBroadcastsEnabled = o.optBoolean("taskerBroadcastsEnabled", cur.taskerBroadcastsEnabled),
                     vitalsIntervalMin = o.optInt("vitalsIntervalMin", o.optInt("hrIntervalMin", cur.vitalsIntervalMin)),
                     hrIntervalMin = o.optInt("vitalsIntervalMin", o.optInt("hrIntervalMin", cur.vitalsIntervalMin)),
@@ -3360,14 +3327,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         /** Keeps SR116 0x001E onboard PPG always enabled (clamped 15..240m; 240m in manual-only mode). */
         fun resolveRingOnboardAutoIntervalMin(vitalsIntervalMin: Int): Int =
             if (vitalsIntervalMin <= 0) 240 else vitalsIntervalMin.coerceIn(15, 240)
-
-        /** 1x–3x HID taps respect lock-screen gating; 4x tap (pure GATT) and Hold always work unlocked. */
-        fun shouldIgnoreTapForLockState(
-            tapCount: Int,
-            isManualTest: Boolean,
-            tapsOnlyWhenLocked: Boolean,
-            isDeviceLocked: Boolean,
-        ): Boolean = !isManualTest && tapCount in 1..3 && tapsOnlyWhenLocked && !isDeviceLocked
 
         fun formatNotificationHealthLine(
             hrBpm: Int?,

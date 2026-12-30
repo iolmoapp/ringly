@@ -46,7 +46,6 @@ export const syncedSettingsSchema = z.object({
   tap2Action: gestureActionSchema.catch("tasker_only"),
   tap3Action: gestureActionSchema.catch("tasker_only"),
   tap4Action: gestureActionSchema.catch("tasker_only"),
-  tapsOnlyWhenLocked: z.boolean().catch(false),
   taskerBroadcastsEnabled: z.boolean().catch(true),
 
   // Periodic health monitoring intervals (minutes; 0 = off) & daily Health Connect auto-export
@@ -81,7 +80,6 @@ export const DEFAULT_SYNCED_SETTINGS: Readonly<SyncedSettings> = {
   tap2Action: "tasker_only",
   tap3Action: "tasker_only",
   tap4Action: "tasker_only",
-  tapsOnlyWhenLocked: false,
   taskerBroadcastsEnabled: true,
   vitalsIntervalMin: 60,
   hrIntervalMin: 60,

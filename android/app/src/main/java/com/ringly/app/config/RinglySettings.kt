@@ -185,7 +185,6 @@ data class PlatformSettings(
     val tap2Action: GestureAction = GestureAction.TASKER_ONLY,
     val tap3Action: GestureAction = GestureAction.TASKER_ONLY,
     val tap4Action: GestureAction = GestureAction.TASKER_ONLY,
-    val tapsOnlyWhenLocked: Boolean = false,
     val taskerBroadcastsEnabled: Boolean = true,
 
     // Periodic health monitoring intervals (minutes; 0 = manual only) + daily Health Connect export
@@ -318,7 +317,6 @@ class RinglySettingsStore(private val context: Context) {
                 GestureAction.fromId(plainPrefs.getString(KEY_GESTURE_TAP4, null), GestureAction.TASKER_ONLY),
                 GestureAction.TASKER_ONLY,
             ),
-            tapsOnlyWhenLocked = plainPrefs.getBoolean(KEY_TAPS_ONLY_LOCKED, false),
             taskerBroadcastsEnabled = plainPrefs.getBoolean(KEY_TASKER_ENABLED, true),
             vitalsIntervalMin = unifiedVitalsInterval,
             hrIntervalMin = unifiedVitalsInterval,
@@ -358,7 +356,6 @@ class RinglySettingsStore(private val context: Context) {
             .putString(KEY_GESTURE_TAP2, settings.tap2Action.id)
             .putString(KEY_GESTURE_TAP3, settings.tap3Action.id)
             .putString(KEY_GESTURE_TAP4, settings.tap4Action.id)
-            .putBoolean(KEY_TAPS_ONLY_LOCKED, settings.tapsOnlyWhenLocked)
             .putBoolean(KEY_TASKER_ENABLED, settings.taskerBroadcastsEnabled)
             .putInt(KEY_VITALS_INTERVAL, settings.vitalsIntervalMin.coerceIn(0, 1440))
             .putInt(KEY_HR_INTERVAL, settings.vitalsIntervalMin.coerceIn(0, 1440))
@@ -445,7 +442,6 @@ class RinglySettingsStore(private val context: Context) {
         private const val KEY_GESTURE_TAP2 = "gesture_tap2"
         private const val KEY_GESTURE_TAP3 = "gesture_tap3"
         private const val KEY_GESTURE_TAP4 = "gesture_tap4"
-        private const val KEY_TAPS_ONLY_LOCKED = "taps_only_when_locked"
         private const val KEY_TASKER_ENABLED = "tasker_enabled"
         private const val KEY_VITALS_INTERVAL = "vitals_interval_min"
         private const val KEY_HR_INTERVAL = "hr_interval_min"

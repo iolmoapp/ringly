@@ -2363,24 +2363,7 @@ export function createRinglyScreen(
                     ))}
                   </View>
 
-                  <View style={{ flexDirection: "row", alignItems: "center", marginTop: 12, paddingVertical: 4 }}>
-                    <View style={{ flex: 1, marginRight: 10 }}>
-                      <Text style={{ color: C_TEXT, fontSize: 13 }}>
-                        Taps (1x–3x) only when screen is locked
-                      </Text>
-                      <Text style={{ color: C_MUTED, fontSize: 11, marginTop: 2 }}>
-                        Optional pocket safety — Shizuku already blocks Short Video swipes
-                      </Text>
-                    </View>
-                    <Switch
-                      value={synced.tapsOnlyWhenLocked}
-                      trackColor={{ false: C_SURFACE_BORDER, true: C_TEAL_DARK }}
-                      thumbColor={synced.tapsOnlyWhenLocked ? C_EMERALD : C_GREY_OFF}
-                      onValueChange={(v) => patchSettings({ tapsOnlyWhenLocked: v })}
-                    />
-                  </View>
-
-                  <View style={{ flexDirection: "row", alignItems: "center", marginTop: 6, paddingVertical: 4 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", marginTop: 10, paddingVertical: 4 }}>
                     <Text style={{ color: C_TEXT, fontSize: 13, flex: 1, marginRight: 10 }}>
                       Broadcast Tasker intents (com.ringly.TAP_1..4)
                     </Text>

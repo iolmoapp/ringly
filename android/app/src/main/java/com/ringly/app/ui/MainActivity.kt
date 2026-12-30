@@ -160,7 +160,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvRowTap2Val: TextView
     private lateinit var tvRowTap3Val: TextView
     private lateinit var tvRowTap4Val: TextView
-    private lateinit var swTapsOnlyWhenLocked: Switch
     private lateinit var swTasker: Switch
     private lateinit var btnFlashOverlayPerm: TextView
 
@@ -1366,43 +1365,6 @@ class MainActivity : AppCompatActivity() {
         tapCard.addView(row3, marginLp(top = 8))
         tapCard.addView(row4, marginLp(top = 8))
 
-        val lockRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(6), dp(2), dp(6))
-        }
-        val lockTextCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(10)
-            }
-        }
-        lockTextCol.addView(
-            TextView(this).apply {
-                text = "Taps (1x–3x) only when screen is locked"
-                textSize = 13f
-                setTextColor(COLOR_TEXT)
-            },
-        )
-        lockTextCol.addView(
-            TextView(this).apply {
-                text = "Optional pocket safety — Shizuku already blocks Short Video swipes"
-                textSize = 11f
-                setTextColor(COLOR_MUTED)
-                setPadding(0, dp(2), 0, 0)
-            },
-        )
-        swTapsOnlyWhenLocked = makeStyledSwitch { checked ->
-            if (!syncingControls) {
-                RingForegroundService.instance?.updateSettings(
-                    latestState.settings.copy(tapsOnlyWhenLocked = checked),
-                )
-            }
-        }
-        lockRow.addView(lockTextCol)
-        lockRow.addView(swTapsOnlyWhenLocked)
-        tapCard.addView(lockRow, marginLp(top = 10))
-
         val overlayRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2324,7 +2286,6 @@ class MainActivity : AppCompatActivity() {
             tvRowTap2Val.text = st.settings.tap2Action.label
             tvRowTap3Val.text = st.settings.tap3Action.label
             tvRowTap4Val.text = st.settings.tap4Action.label
-            swTapsOnlyWhenLocked.isChecked = st.settings.tapsOnlyWhenLocked
             swTasker.isChecked = st.settings.taskerBroadcastsEnabled
             val overlayGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
             btnFlashOverlayPerm.text = if (overlayGranted) "Active" else "Grant"

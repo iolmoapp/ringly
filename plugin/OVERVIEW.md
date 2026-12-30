@@ -9,7 +9,7 @@ All Paseo host and ring settings made in either the Paseo plugin or the Ringly A
 ## Setup
 
 1. Enable Ringly in Paseo and pair the [Ringly Android companion app](https://github.com/iolmoapp/ringly/releases) using your Paseo Relay pairing URL or direct host endpoint (stored encrypted in Android Keystore on the phone).
-2. Open the Ringly screen from the Paseo sidebar or Command Center to inspect ring telemetry (`Orbit`), configure searchable agent models, account selection, thinking level, project path, and idle chat expiry (`Platforms`), or customize ring tap mappings including `Switch Paseo Host` and Tasker intents (`Settings`).
+2. Open the Ringly screen from the Paseo sidebar or Command Center to inspect ring telemetry (`Orbit`), configure searchable agent models, account selection, thinking level, permission level (defaults to Full access across all harnesses), project path, and idle chat expiry (`Platforms`), or customize ring tap mappings including `Switch Paseo Host` and Tasker intents (`Settings`).
 3. Optional: configure speech-to-text and text-to-speech preferences in Paseo's Voice Mode settings or under Settings > Plugins > Ringly.
 
 Supported daemon operating systems: macOS, Linux, Windows, and Android (via [Paseolly](https://github.com/iolmoapp/paseolly)).

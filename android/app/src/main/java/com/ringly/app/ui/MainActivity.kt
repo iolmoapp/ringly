@@ -59,6 +59,7 @@ import androidx.lifecycle.lifecycleScope
 import com.ringly.app.config.GestureAction
 import com.ringly.app.config.MicSourceId
 import com.ringly.app.config.PaseoHostProfile
+import com.ringly.app.config.PermissionModeOption
 import com.ringly.app.config.RinglySettingsStore
 import com.ringly.app.config.SpeakPolicy
 import com.ringly.app.config.ThinkingOption
@@ -113,6 +114,7 @@ class MainActivity : AppCompatActivity() {
     private var rowPaseoAccount: View? = null
     private var tvPaseoAccountVal: TextView? = null
     private var tvPaseoThinkingVal: TextView? = null
+    private var tvPaseoPermissionVal: TextView? = null
     private var rowPaseoTts: View? = null
     private var tvPaseoTtsVal: TextView? = null
     private var tvPaseoProjectVal: TextView? = null
@@ -730,6 +732,7 @@ class MainActivity : AppCompatActivity() {
         rowPaseoAccount = null
         tvPaseoAccountVal = null
         tvPaseoThinkingVal = null
+        tvPaseoPermissionVal = null
         rowPaseoTts = null
         tvPaseoTtsVal = null
         tvPaseoProjectVal = null
@@ -946,6 +949,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 accRow.visibility = View.GONE
                 val (tRow, tVal) = makePickerRow("Paseo Thinking Level", "Auto") { showPaseoThinkingPicker() }
+                val (permRow, permVal) = makePickerRow("Permission Level", "Full access") { showPaseoPermissionModePicker() }
                 val (ttsRow, ttsVal) = makePickerRow("Voice Synthesis Engine", TtsEngineMode.PHONE_NEURAL.label) {
                     showTtsEnginePicker()
                 }
@@ -963,6 +967,7 @@ class MainActivity : AppCompatActivity() {
                 rowPaseoAccount = accRow
                 tvPaseoAccountVal = accVal
                 tvPaseoThinkingVal = tVal
+                tvPaseoPermissionVal = permVal
                 rowPaseoTts = ttsRow
                 tvPaseoTtsVal = ttsVal
                 tvPaseoProjectVal = projVal
@@ -973,6 +978,7 @@ class MainActivity : AppCompatActivity() {
                 card.addView(mRow, marginLp(top = 10))
                 card.addView(accRow, marginLp(top = 8))
                 card.addView(tRow, marginLp(top = 8))
+                card.addView(permRow, marginLp(top = 8))
                 card.addView(ttsRow, marginLp(top = 8))
                 card.addView(projRow, marginLp(top = 8))
                 card.addView(archRow, marginLp(top = 8))
@@ -2095,6 +2101,12 @@ class MainActivity : AppCompatActivity() {
                 val activeThinkingOpts = resolveThinkingOptions(st)
                 tvPaseoThinkingVal?.text = activeThinkingOpts.firstOrNull { it.id == activeHost.paseoThinkingLevel }?.label
                     ?: activeHost.paseoThinkingLevel.replaceFirstChar { it.uppercase() }
+                val activePermOpts = resolvePermissionModeOptions(st)
+                val effectivePermId =
+                    if (activePermOpts.any { it.id == activeHost.paseoPermissionMode }) activeHost.paseoPermissionMode
+                    else "full_access"
+                tvPaseoPermissionVal?.text =
+                    activePermOpts.firstOrNull { it.id == effectivePermId }?.label ?: "Full access"
                 rowPaseoTts?.visibility = if (activeHost.isLoopbackEndpoint()) View.GONE else View.VISIBLE
                 tvPaseoTtsVal?.text = activeHost.paseoTtsMode.label
                 val selProj = st.paseoProjects.firstOrNull { it.path == activeHost.paseoProjectPath }
@@ -2379,6 +2391,20 @@ class MainActivity : AppCompatActivity() {
         val opts = model?.thinkingOptions.orEmpty()
         if (opts.isEmpty()) return RinglySettingsStore.DEFAULT_THINKING_OPTIONS
         return if (opts.any { it.id == "auto" }) opts else listOf(ThinkingOption("auto", "Auto")) + opts
+    }
+
+    private fun resolvePermissionModeOptions(st: RinglyUiState): List<PermissionModeOption> {
+        val activeModel = st.settings.activeHostOrNull()?.paseoModel ?: "auto"
+        val model = st.paseoModels.firstOrNull { it.id == activeModel } ?: st.paseoModels.firstOrNull()
+        val effectiveRoot = (if (activeModel == "auto") st.paseoDefaultProvider else activeModel)
+            .trim()
+            .substringBefore("/")
+            .lowercase()
+        val opts = model?.modeOptions?.takeIf { it.isNotEmpty() }
+            ?: st.paseoProviderModes[effectiveRoot].orEmpty()
+        if (opts.isEmpty()) return RinglySettingsStore.DEFAULT_PERMISSION_MODE_OPTIONS
+        return if (opts.any { it.id == "full_access" }) opts
+        else RinglySettingsStore.DEFAULT_PERMISSION_MODE_OPTIONS + opts
     }
 
     private fun formatInterval(mins: Int): String = when {
@@ -2689,6 +2715,20 @@ class MainActivity : AppCompatActivity() {
         showSaturnListDialog("Paseo Thinking Level", opts.map { it.label }, selectedIndex = sel) { which ->
             RingForegroundService.instance?.updateSettings(
                 latestState.settings.withActiveHostUpdated { it.copy(paseoThinkingLevel = opts[which].id) },
+            )
+        }
+    }
+
+    private fun showPaseoPermissionModePicker() {
+        val activeHost = latestState.settings.activeHostOrNull() ?: return
+        val opts = resolvePermissionModeOptions(latestState)
+        val effectiveId =
+            if (opts.any { it.id == activeHost.paseoPermissionMode }) activeHost.paseoPermissionMode
+            else "full_access"
+        val sel = opts.indexOfFirst { it.id == effectiveId }.coerceAtLeast(0)
+        showSaturnListDialog("Permission Level", opts.map { it.label }, selectedIndex = sel) { which ->
+            RingForegroundService.instance?.updateSettings(
+                latestState.settings.withActiveHostUpdated { it.copy(paseoPermissionMode = opts[which].id) },
             )
         }
     }

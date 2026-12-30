@@ -4,7 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import type { PaseoApi, PaseoAgentHandle, PaseoWorkspace } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
-import type { PaseoAccountOption, PaseoProjectOption, RinglyConfig } from "../shared/contracts";
+import type {
+  PaseoAccountOption,
+  PaseoProjectOption,
+  PermissionModeOption,
+  RinglyConfig,
+} from "../shared/contracts";
 import { createLocalDaemonPool, type LocalDaemonClient } from "./local-daemon";
 import { readDaemonConfig } from "./speech";
 import {
@@ -241,6 +246,155 @@ export interface ProviderModelEntry {
   provider: string;
   thinkingOptions?: Array<{ id: string; label: string }>;
   defaultThinkingOptionId?: string;
+  modeOptions?: PermissionModeOption[];
+}
+
+interface RawProviderMode {
+  id: string;
+  label: string;
+  permissionTier?: string;
+  isUnattended?: boolean;
+}
+
+const DEFAULT_FULL_ACCESS_OPTION: PermissionModeOption = {
+  id: "full_access",
+  label: "Full access",
+  isFullAccess: true,
+};
+
+const FALLBACK_PROVIDER_MODES: Record<string, RawProviderMode[]> = {
+  claude: [
+    { id: "bypassPermissions", label: "Bypass", permissionTier: "dangerous", isUnattended: true },
+    { id: "auto", label: "Auto mode", permissionTier: "moderate" },
+    { id: "acceptEdits", label: "Accept File Edits", permissionTier: "moderate" },
+    { id: "default", label: "Always Ask", permissionTier: "safe" },
+    { id: "plan", label: "Plan Mode", permissionTier: "planning" },
+  ],
+  codex: [
+    { id: "full-access", label: "Full Access", permissionTier: "dangerous", isUnattended: true },
+    { id: "auto", label: "Default Permissions", permissionTier: "moderate" },
+    { id: "auto-review", label: "Auto-review", permissionTier: "moderate" },
+  ],
+  antigravity: [
+    { id: "full-access", label: "Full access", permissionTier: "dangerous", isUnattended: true },
+    { id: "auto", label: "Auto", permissionTier: "dangerous", isUnattended: false },
+    { id: "accept-edits", label: "Accept edits", permissionTier: "moderate" },
+    { id: "default", label: "Default", permissionTier: "safe" },
+    { id: "plan", label: "Plan", permissionTier: "safe" },
+  ],
+  antigravitly: [
+    { id: "full-access", label: "Full access", permissionTier: "dangerous", isUnattended: true },
+    { id: "agent", label: "Ask before edits", permissionTier: "moderate" },
+    { id: "chat", label: "Chat only", permissionTier: "safe" },
+  ],
+  opencode: [
+    { id: "build", label: "Build", permissionTier: "moderate" },
+    { id: "plan", label: "Plan", permissionTier: "planning" },
+  ],
+  pi: [],
+};
+
+function normalizeProviderRoot(providerSpec: string): string {
+  const root = providerSpec.trim().split("/")[0]?.toLowerCase() ?? "";
+  return root === "gemini" ? "antigravitly" : root;
+}
+
+function pickFullAccessNativeMode(providerRoot: string, rawModes: readonly RawProviderMode[]): RawProviderMode | null {
+  if (!rawModes.length) return null;
+  const unattended = rawModes.find((m) => m.isUnattended === true);
+  if (unattended) return unattended;
+  const namedFull = rawModes.find((m) => /(?:^|[-_])(full[-_]?access|bypass|yolo|unrestricted)/i.test(m.id));
+  if (namedFull) return namedFull;
+  const dangerous = rawModes.find((m) => m.permissionTier === "dangerous");
+  if (dangerous) return dangerous;
+  if (providerRoot === "opencode") {
+    return rawModes.find((m) => m.id === "build") ?? rawModes[0] ?? null;
+  }
+  return rawModes.find((m) => m.permissionTier !== "planning") ?? rawModes[0] ?? null;
+}
+
+function buildProviderModeOptions(providerRoot: string, rawModes: readonly RawProviderMode[]): PermissionModeOption[] {
+  const nativeFull = pickFullAccessNativeMode(providerRoot, rawModes);
+  const fullLabel = (() => {
+    if (!nativeFull) return "Full access";
+    const clean = nativeFull.label.trim();
+    if (!clean || /^full[\s_-]*access$/i.test(clean)) return "Full access";
+    return `Full access (${clean})`;
+  })();
+
+  const out: PermissionModeOption[] = [{ id: "full_access", label: fullLabel, isFullAccess: true }];
+  const seen = new Set<string>(["full_access"]);
+
+  for (const m of rawModes) {
+    const id = m.id.trim();
+    if (!id || seen.has(id)) continue;
+    // OpenCode's `build` is interactive unless auto_accept is enabled, so keep `build` selectable separately.
+    if (nativeFull && m.id === nativeFull.id && providerRoot !== "opencode") continue;
+    seen.add(id);
+    const label =
+      providerRoot === "opencode" && id === "build"
+        ? "Build (ask)"
+        : m.label.trim() || id;
+    out.push({ id, label });
+  }
+  return out;
+}
+
+async function listProviderModesSafe(paseo: PaseoApi, providerRoot: string): Promise<RawProviderMode[]> {
+  const fallback = FALLBACK_PROVIDER_MODES[providerRoot] ?? [];
+  if (!providerRoot) return fallback;
+  try {
+    const res = await Promise.race([
+      paseo.providers.listModes(providerRoot),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+    ]);
+    const list = (res?.modes ?? [])
+      .filter((m): m is RawProviderMode => typeof m?.id === "string" && m.id.trim().length > 0)
+      .map((m) => ({
+        id: m.id.trim(),
+        label: (m.label || m.id).trim(),
+        permissionTier: m.permissionTier,
+        isUnattended: m.isUnattended,
+      }));
+    return list.length > 0 ? list : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function resolveProviderModeForSpec(
+  paseo: PaseoApi,
+  providerSpec: string,
+  requestedMode?: string,
+): Promise<{ modeId?: string; providerOptions?: Record<string, unknown> }> {
+  const providerRoot = normalizeProviderRoot(providerSpec);
+  const rawModes = await listProviderModesSafe(paseo, providerRoot);
+  const nativeFull = pickFullAccessNativeMode(providerRoot, rawModes);
+  const trimmed = requestedMode?.trim() ?? "";
+  const lower = trimmed.toLowerCase();
+
+  const wantFullAccess = !trimmed || lower === "full_access" || lower === "auto";
+  if (wantFullAccess) {
+    return {
+      modeId: nativeFull?.id,
+      ...(providerRoot === "opencode" ? { providerOptions: { auto_accept: true } } : {}),
+    };
+  }
+
+  const matched = rawModes.find((m) => m.id === trimmed || m.id.toLowerCase() === lower);
+  if (matched) {
+    const isNativeFull = Boolean(nativeFull && matched.id === nativeFull.id && providerRoot !== "opencode");
+    return {
+      modeId: matched.id,
+      ...(providerRoot === "opencode" ? { providerOptions: { auto_accept: isNativeFull } } : {}),
+    };
+  }
+
+  // Switching harnesses invalidates another harness's specific modeId; default safely to Full access.
+  return {
+    modeId: nativeFull?.id,
+    ...(providerRoot === "opencode" ? { providerOptions: { auto_accept: true } } : {}),
+  };
 }
 
 export async function listAvailableProjects(paseo: PaseoApi): Promise<PaseoProjectOption[]> {
@@ -284,12 +438,14 @@ export async function listAvailableModels(
 ): Promise<{
   defaultProvider: string;
   models: ProviderModelEntry[];
+  providerModes: Record<string, PermissionModeOption[]>;
   accounts: PaseoAccountOption[];
   projects: PaseoProjectOption[];
 }> {
   const defaultProvider = await resolveOrchestratorProvider(paseo, config);
   const seen = new Set<string>();
   const models: ProviderModelEntry[] = [];
+  const providerModes: Record<string, PermissionModeOption[]> = {};
 
   const pushModel = (entry: ProviderModelEntry) => {
     const key = entry.id.trim();
@@ -310,6 +466,7 @@ export async function listAvailableModels(
       { id: "xhigh", label: "Extra High" },
     ],
     defaultThinkingOptionId: "auto",
+    modeOptions: [DEFAULT_FULL_ACCESS_OPTION],
   });
 
   try {
@@ -318,43 +475,48 @@ export async function listAvailableModels(
     await Promise.all(
       enabled.map(async (prov) => {
         const displayProv = displayHarnessName(prov);
-        try {
-          const res = await Promise.race([
+        const provRoot = normalizeProviderRoot(prov);
+        const [modelsRes, rawModes] = await Promise.all([
+          Promise.race([
             paseo.providers.listModels(prov),
             new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
-          ]);
-          const list =
-            (
-              res as {
-                models?: Array<{
-                  id?: string;
-                  label?: string;
-                  name?: string;
-                  thinkingOptions?: Array<{ id?: string; label?: string }>;
-                  defaultThinkingOptionId?: string;
-                }>;
-              } | null
-            )?.models ?? [];
-          for (const m of list.slice(0, 14)) {
-            if (!m?.id) continue;
-            const fullId = m.id.includes("/") ? m.id : `${prov}/${m.id}`;
-            const label = m.label || m.name || fullId;
-            const thinkingOptions = (m.thinkingOptions ?? [])
-              .filter((t): t is { id: string; label?: string } => typeof t?.id === "string" && t.id.length > 0)
-              .map((t) => ({ id: t.id, label: t.label || t.id }));
-            pushModel({
-              id: fullId,
-              label: `${displayProv}: ${label}`,
-              provider: displayProv,
-              thinkingOptions: thinkingOptions.length ? thinkingOptions : undefined,
-              defaultThinkingOptionId: m.defaultThinkingOptionId,
-            });
-          }
-          if (list.length === 0) {
-            pushModel({ id: prov, label: `${displayProv} (default)`, provider: displayProv });
-          }
-        } catch {
-          pushModel({ id: prov, label: `${displayProv} (default)`, provider: displayProv });
+          ]).catch(() => null),
+          listProviderModesSafe(paseo, provRoot),
+        ]);
+        const modeOptions = buildProviderModeOptions(provRoot, rawModes);
+        providerModes[prov] = modeOptions;
+        providerModes[displayProv] = modeOptions;
+
+        const list =
+          (
+            modelsRes as {
+              models?: Array<{
+                id?: string;
+                label?: string;
+                name?: string;
+                thinkingOptions?: Array<{ id?: string; label?: string }>;
+                defaultThinkingOptionId?: string;
+              }>;
+            } | null
+          )?.models ?? [];
+        for (const m of list.slice(0, 14)) {
+          if (!m?.id) continue;
+          const fullId = m.id.includes("/") ? m.id : `${prov}/${m.id}`;
+          const label = m.label || m.name || fullId;
+          const thinkingOptions = (m.thinkingOptions ?? [])
+            .filter((t): t is { id: string; label?: string } => typeof t?.id === "string" && t.id.length > 0)
+            .map((t) => ({ id: t.id, label: t.label || t.id }));
+          pushModel({
+            id: fullId,
+            label: `${displayProv}: ${label}`,
+            provider: displayProv,
+            thinkingOptions: thinkingOptions.length ? thinkingOptions : undefined,
+            defaultThinkingOptionId: m.defaultThinkingOptionId,
+            modeOptions,
+          });
+        }
+        if (list.length === 0) {
+          pushModel({ id: prov, label: `${displayProv} (default)`, provider: displayProv, modeOptions });
         }
       }),
     );
@@ -362,15 +524,22 @@ export async function listAvailableModels(
     // Keep default options.
   }
 
-  // Ensure resolved default model inherits its real thinking options onto the "auto" row.
+  // Ensure resolved default model inherits its real thinking & permission mode options onto the "auto" row.
   const defaultEntry = models.find((m) => m.id === defaultProvider);
-  if (defaultEntry?.thinkingOptions?.length && models[0]?.id === "auto") {
-    models[0].thinkingOptions = defaultEntry.thinkingOptions;
-    models[0].defaultThinkingOptionId = defaultEntry.defaultThinkingOptionId;
+  const defaultRoot = normalizeProviderRoot(defaultProvider);
+  const defaultModes = defaultEntry?.modeOptions ?? providerModes[defaultRoot];
+  if (models[0]?.id === "auto") {
+    if (defaultEntry?.thinkingOptions?.length) {
+      models[0].thinkingOptions = defaultEntry.thinkingOptions;
+      models[0].defaultThinkingOptionId = defaultEntry.defaultThinkingOptionId;
+    }
+    if (defaultModes?.length) {
+      models[0].modeOptions = defaultModes;
+    }
   }
 
   const [accounts, projects] = await Promise.all([listPaseoAccounts(), listAvailableProjects(paseo)]);
-  return { defaultProvider, models, accounts, projects };
+  return { defaultProvider, models, providerModes, accounts, projects };
 }
 
 function matchesProviderSpec(agent: { provider?: string; model?: string | null }, spec: string): boolean {
@@ -408,6 +577,30 @@ async function syncThinkingOnHandle(handle: PaseoAgentHandle, thinkingOptionId?:
     await handle.setOptions({ thinkingOptionId });
   } catch {
     // Provider may not support live thinkingOptionId switch; keep going cleanly.
+  }
+}
+
+async function syncModeOnHandle(
+  paseo: PaseoApi,
+  handle: PaseoAgentHandle,
+  requestedMode: string,
+): Promise<void> {
+  try {
+    const snap = await handle.refresh().catch(() => null);
+    const provider = snap?.agent?.provider;
+    if (!provider) return;
+    const resolved = await resolveProviderModeForSpec(paseo, provider, requestedMode);
+    const currentModeId = snap.agent.currentModeId ?? snap.agent.runtimeInfo?.modeId ?? null;
+    if (resolved.modeId && currentModeId !== resolved.modeId) {
+      await localDaemonPool
+        .call((daemon) => daemon.setAgentMode(handle.id, resolved.modeId!), 8_000)
+        .catch(() => undefined);
+    }
+    if (resolved.providerOptions && Object.keys(resolved.providerOptions).length > 0) {
+      await handle.setOptions(resolved.providerOptions).catch(() => undefined);
+    }
+  } catch {
+    // Provider may not support live mode switching; proceed cleanly.
   }
 }
 
@@ -655,6 +848,8 @@ export async function createAgentInRinglyWorkspace(params: {
   wantedProjectPath: string;
   projectId?: string;
   provider: string;
+  modeId?: string;
+  providerOptions?: Record<string, unknown>;
   thinkingOptionId?: string;
   systemPrompt?: string;
   agentMetadata?: Record<string, string>;
@@ -665,7 +860,9 @@ export async function createAgentInRinglyWorkspace(params: {
     title: agTitle,
     config: {
       provider: params.provider,
+      ...(params.modeId ? { modeId: params.modeId } : {}),
       ...(params.thinkingOptionId ? { thinkingOptionId: params.thinkingOptionId } : {}),
+      ...(params.providerOptions ? { options: params.providerOptions } : {}),
       ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
     },
     labels: {
@@ -761,6 +958,7 @@ export async function ensureOrchestratorAgent(
   modelOverride?: string,
   thinkingOverride?: string,
   accountOverride?: string,
+  modeOverride?: string,
 ): Promise<PaseoAgentHandle> {
   const synced = getSyncedSettings();
   const wantedModel = modelOverride?.trim() && modelOverride.trim() !== "auto" ? modelOverride.trim() : "";
@@ -769,6 +967,8 @@ export async function ensureOrchestratorAgent(
   const wantedProjectPath = synced.paseoProjectPath?.trim() || "/";
   const wantedThinking =
     normalizeThinkingLevel(thinkingOverride) ?? normalizeThinkingLevel(config.orchestratorThinkingLevel);
+  const wantedMode =
+    modeOverride?.trim() || synced.paseoPermissionMode?.trim() || config.orchestratorPermissionMode?.trim() || "full_access";
 
   // If the previous Ringly session expired past the countdown before this turn, archive it first
   // so this turn always opens a brand-new "Ringly" workspace + session rather than reusing it.
@@ -779,6 +979,7 @@ export async function ensureOrchestratorAgent(
     const explicit = await resolveLiveHandle(paseo, targetAgentId);
     if (explicit) {
       await syncThinkingOnHandle(explicit, wantedThinking);
+      await syncModeOnHandle(paseo, explicit, wantedMode);
       return explicit;
     }
   }
@@ -788,6 +989,7 @@ export async function ensureOrchestratorAgent(
     const pinned = await resolveLiveHandle(paseo, config.orchestratorAgentId);
     if (pinned) {
       await syncThinkingOnHandle(pinned, wantedThinking);
+      await syncModeOnHandle(paseo, pinned, wantedMode);
       return pinned;
     }
   }
@@ -806,6 +1008,7 @@ export async function ensureOrchestratorAgent(
         matchesAccountSpec(snap.agent, wantedAccount)
       ) {
         await syncThinkingOnHandle(saved, wantedThinking);
+        await syncModeOnHandle(paseo, saved, wantedMode);
         return saved;
       }
     } else {
@@ -817,6 +1020,7 @@ export async function ensureOrchestratorAgent(
   // 4. Open a new "Ringly" session inside an existing active/archived "Ringly" workspace (or create one if none exists).
   const provider = wantedModel || (await resolveOrchestratorProvider(paseo, config));
   const effectiveThinking = wantedThinking ?? (provider.startsWith("antigravity") ? "low" : undefined);
+  const resolvedMode = await resolveProviderModeForSpec(paseo, provider, wantedMode);
   const systemPrompt = config.systemPromptExtra.trim()
     ? `${BASE_VOICE_PROMPT}\n\nAdditional user instructions:\n${config.systemPromptExtra.trim()}`
     : BASE_VOICE_PROMPT;
@@ -838,6 +1042,8 @@ export async function ensureOrchestratorAgent(
     wantedProjectPath,
     projectId,
     provider,
+    modeId: resolvedMode.modeId,
+    providerOptions: resolvedMode.providerOptions,
     thinkingOptionId: effectiveThinking,
     systemPrompt,
     agentMetadata,
@@ -869,6 +1075,7 @@ export async function runOrchestratorTurn(params: {
   modelOverride?: string;
   thinkingOverride?: string;
   accountOverride?: string;
+  modeOverride?: string;
 }): Promise<{ agentId: string; replyText: string }> {
   const handle = await ensureOrchestratorAgent(
     params.paseo,
@@ -877,6 +1084,7 @@ export async function runOrchestratorTurn(params: {
     params.modelOverride,
     params.thinkingOverride,
     params.accountOverride,
+    params.modeOverride,
   );
   markOrchestratorTurnStarted(handle.id);
   const res = await handle.run(params.prompt, { timeoutMs: 90_000 }).finally(() => {

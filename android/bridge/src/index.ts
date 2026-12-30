@@ -356,6 +356,7 @@ const bridgeApi = {
     thinkingOverride = "",
     language = "",
     accountOverride = "",
+    modeOverride = "",
   ) {
     const conn = connections.get(hostId);
     if (!conn || conn.closed) {
@@ -373,6 +374,7 @@ const bridgeApi = {
         modelOverride: modelOverride || undefined,
         accountOverride: accountOverride || undefined,
         thinkingOverride: thinkingOverride || undefined,
+        modeOverride: modeOverride || undefined,
         language: language || undefined,
       })) as { turnId: string; transcript: string; status: string; error?: string };
 

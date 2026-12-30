@@ -31,6 +31,7 @@ type PickerModalState =
   | { kind: "paseoAutoArchive" }
   | { kind: "paseoAutoArchiveAction" }
   | { kind: "paseoThinking" }
+  | { kind: "paseoPermission" }
   | { kind: "ttsMode" }
   | { kind: "gesture"; slot: GestureSlotId; title: string }
   | { kind: "interval"; metric: HealthMetricId; title: string };
@@ -100,6 +101,10 @@ const DEFAULT_THINKING_OPTIONS = [
   { id: "medium", label: "Medium" },
   { id: "high", label: "High" },
   { id: "xhigh", label: "Extra High" },
+];
+
+const DEFAULT_PERMISSION_MODE_OPTIONS = [
+  { id: "full_access", label: "Full access", isFullAccess: true },
 ];
 
 const INTERVAL_OPTIONS = [0, 15, 30, 60, 120, 240];
@@ -668,6 +673,16 @@ export function createRinglyScreen(
       return opts.some((o) => o.id === "auto") ? opts : [{ id: "auto", label: "Auto" }, ...opts];
     }, [selectedModelEntry]);
 
+    const permissionModeOptions = useMemo(() => {
+      const opts =
+        selectedModelEntry?.modeOptions ??
+        providersQuery.data?.providerModes?.[effectiveProviderRoot];
+      if (!opts || opts.length === 0) return DEFAULT_PERMISSION_MODE_OPTIONS;
+      return opts.some((o) => o.id === "full_access")
+        ? opts
+        : [...DEFAULT_PERMISSION_MODE_OPTIONS, ...opts];
+    }, [selectedModelEntry, providersQuery.data?.providerModes, effectiveProviderRoot]);
+
     const patchSettings = (patch: Partial<SyncedSettings>) => {
       settingsMutation.mutate(patch);
     };
@@ -717,6 +732,11 @@ export function createRinglyScreen(
       IDLE_ACTION_OPTIONS.find((o) => o.id === synced.paseoAutoArchiveAction)?.label ?? "Archive chat";
     const paseoThinkingLabel =
       thinkingOptions.find((t) => t.id === synced.paseoThinkingLevel)?.label ?? synced.paseoThinkingLevel;
+    const effectivePermissionModeId = permissionModeOptions.some((o) => o.id === synced.paseoPermissionMode)
+      ? synced.paseoPermissionMode
+      : "full_access";
+    const paseoPermissionLabel =
+      permissionModeOptions.find((o) => o.id === effectivePermissionModeId)?.label ?? "Full access";
     const activeHostName = device?.activeHostName?.trim() || "Paseo Host";
     const configuredHostCount = device?.hostCount ?? 1;
 
@@ -1423,6 +1443,14 @@ export function createRinglyScreen(
           active: synced.paseoThinkingLevel === o.id,
           onSelect: () => patchSettings({ paseoThinkingLevel: o.id }),
         }));
+      } else if (picker.kind === "paseoPermission") {
+        title = "Permission Level";
+        items = permissionModeOptions.map((o) => ({
+          id: o.id,
+          label: o.label,
+          active: effectivePermissionModeId === o.id,
+          onSelect: () => patchSettings({ paseoPermissionMode: o.id }),
+        }));
       } else if (picker.kind === "gesture") {
         title = picker.title;
         const slot = picker.slot;
@@ -1898,6 +1926,11 @@ export function createRinglyScreen(
                       label="Paseo Thinking Level"
                       value={paseoThinkingLabel}
                       onPress={() => setPicker({ kind: "paseoThinking" })}
+                    />
+                    <PickerRow
+                      label="Permission Level"
+                      value={paseoPermissionLabel}
+                      onPress={() => setPicker({ kind: "paseoPermission" })}
                     />
                     <PickerRow
                       label="Voice Synthesis Engine"

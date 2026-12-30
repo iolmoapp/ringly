@@ -81,6 +81,12 @@ data class ThinkingOption(
     val label: String,
 )
 
+data class PermissionModeOption(
+    val id: String,
+    val label: String,
+    val isFullAccess: Boolean = false,
+)
+
 data class PaseoAccountOption(
     val id: String,
     val label: String,
@@ -101,6 +107,7 @@ data class PaseoModelOption(
     val provider: String,
     val thinkingOptions: List<ThinkingOption> = emptyList(),
     val defaultThinkingOptionId: String = "",
+    val modeOptions: List<PermissionModeOption> = emptyList(),
 )
 
 /**
@@ -120,6 +127,7 @@ data class PaseoHostProfile(
     val paseoAutoArchiveMin: Int = 30,
     val paseoAutoArchiveAction: String = "archive", // "archive" or "delete"
     val paseoThinkingLevel: String = "auto",
+    val paseoPermissionMode: String = "full_access",
     val paseoTtsMode: TtsEngineMode = TtsEngineMode.PHONE_NEURAL,
 ) {
     fun isLoopbackEndpoint(): Boolean {
@@ -137,6 +145,7 @@ data class PaseoHostProfile(
         .put("paseoAutoArchiveMin", paseoAutoArchiveMin)
         .put("paseoAutoArchiveAction", if (paseoAutoArchiveAction == "delete") "delete" else "archive")
         .put("paseoThinkingLevel", paseoThinkingLevel)
+        .put("paseoPermissionMode", paseoPermissionMode.ifBlank { "full_access" })
         .put("paseoTtsMode", paseoTtsMode.id)
 
     companion object {
@@ -161,6 +170,7 @@ data class PaseoHostProfile(
                 paseoAutoArchiveMin = o.optInt("paseoAutoArchiveMin", 30).coerceIn(0, 10080),
                 paseoAutoArchiveAction = if (o.optString("paseoAutoArchiveAction") == "delete") "delete" else "archive",
                 paseoThinkingLevel = o.optString("paseoThinkingLevel", "auto").ifBlank { "auto" },
+                paseoPermissionMode = o.optString("paseoPermissionMode", "full_access").ifBlank { "full_access" },
                 paseoTtsMode = TtsEngineMode.fromId(o.optString("paseoTtsMode", TtsEngineMode.PHONE_NEURAL.id)),
             )
         }
@@ -460,6 +470,10 @@ class RinglySettingsStore(private val context: Context) {
             ThinkingOption("medium", "Medium"),
             ThinkingOption("high", "High"),
             ThinkingOption("xhigh", "XHigh"),
+        )
+
+        val DEFAULT_PERMISSION_MODE_OPTIONS = listOf(
+            PermissionModeOption("full_access", "Full access", isFullAccess = true),
         )
 
         val INTERVAL_OPTIONS_MIN = listOf(0, 15, 30, 60, 120, 240, 360)

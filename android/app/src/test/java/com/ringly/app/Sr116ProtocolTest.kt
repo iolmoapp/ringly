@@ -124,15 +124,22 @@ class Sr116ProtocolTest {
         assertEquals("auto", updated.paseoHosts[1].paseoModel)
         assertEquals("claude/sonnet", updated.hostById("vps")?.paseoModel)
 
-        // Meta JSON omits pairingUrl and password
-        val meta1 = h1.toMetaJson()
+        // Meta JSON omits pairingUrl and password and defaults permission mode to full_access
+        assertEquals("full_access", h1.paseoPermissionMode)
+        val meta1 = h1.copy(paseoPermissionMode = "plan").toMetaJson()
         assertFalse(meta1.has("pairingUrl"))
         assertFalse(meta1.has("password"))
+        assertEquals("plan", meta1.getString("paseoPermissionMode"))
         val round1 = PaseoHostProfile.fromMetaJson(meta1, "https://relay.example/1", "s1")!!
         assertEquals("MacBook Pro", round1.name)
         assertEquals("MacBook Pro", round1.discoveredHostname)
         assertEquals("https://relay.example/1", round1.pairingUrl)
         assertEquals("s1", round1.password)
+        assertEquals("plan", round1.paseoPermissionMode)
+        // Missing paseoPermissionMode in older saved JSON defaults safely to full_access
+        meta1.remove("paseoPermissionMode")
+        val legacyRound = PaseoHostProfile.fromMetaJson(meta1, "https://relay.example/1", "s1")!!
+        assertEquals("full_access", legacyRound.paseoPermissionMode)
     }
 
     @Test

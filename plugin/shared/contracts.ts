@@ -27,6 +27,7 @@ export const syncedSettingsSchema = z.object({
   paseoAutoArchiveMin: z.number().int().min(0).max(10080).catch(30),
   paseoAutoArchiveAction: idleChatActionSchema.catch("archive"),
   paseoThinkingLevel: z.string().catch("auto"),
+  paseoPermissionMode: z.string().catch("full_access"),
   paseoSpeakPolicy: speakPolicySchema.catch("earbuds"),
   paseoTtsMode: ttsModeSchema.catch("phone_neural"),
   voiceLanguage: voiceLanguageSchema.catch("auto"),
@@ -68,6 +69,7 @@ export const DEFAULT_SYNCED_SETTINGS: Readonly<SyncedSettings> = {
   paseoAutoArchiveMin: 30,
   paseoAutoArchiveAction: "archive",
   paseoThinkingLevel: "auto",
+  paseoPermissionMode: "full_access",
   paseoSpeakPolicy: "earbuds",
   paseoTtsMode: "phone_neural",
   voiceLanguage: "auto",
@@ -92,6 +94,7 @@ export const DEFAULT_SYNCED_SETTINGS: Readonly<SyncedSettings> = {
 export const ringlyConfigSchema = z.object({
   orchestratorProvider: z.string().catch("auto"),
   orchestratorThinkingLevel: z.string().catch("auto"),
+  orchestratorPermissionMode: z.string().catch("full_access"),
   orchestratorAgentId: z.string().catch(""),
   sttModelOverride: z.string().catch("auto"),
   ttsSpeed: z.number().min(0.5).max(2.0).catch(1.05),
@@ -105,6 +108,7 @@ export type RinglyConfig = z.output<typeof ringlyConfigSchema>;
 export const DEFAULT_RINGLY_CONFIG: Readonly<RinglyConfig> = {
   orchestratorProvider: "auto",
   orchestratorThinkingLevel: "auto",
+  orchestratorPermissionMode: "full_access",
   orchestratorAgentId: "",
   sttModelOverride: "auto",
   ttsSpeed: 1.05,
@@ -236,6 +240,7 @@ export const pttTurnInputSchema = z.object({
   modelOverride: z.string().optional(),
   accountOverride: z.string().optional(),
   thinkingOverride: z.string().optional(),
+  modeOverride: z.string().optional(),
   language: z.string().optional(),
   skipTts: z.boolean().optional(),
 });
@@ -417,6 +422,14 @@ export const thinkingOptionSchema = z.object({
   label: z.string(),
 });
 
+export const permissionModeOptionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  isFullAccess: z.boolean().optional(),
+});
+
+export type PermissionModeOption = z.output<typeof permissionModeOptionSchema>;
+
 export const paseoAccountSchema = z.object({
   id: z.string(),
   label: z.string(),
@@ -447,8 +460,10 @@ export const ringlyProvidersListRpc = defineRpc({
         provider: z.string(),
         thinkingOptions: z.array(thinkingOptionSchema).optional(),
         defaultThinkingOptionId: z.string().optional(),
+        modeOptions: z.array(permissionModeOptionSchema).optional(),
       }),
     ),
+    providerModes: z.record(z.string(), z.array(permissionModeOptionSchema)).optional(),
     accounts: z.array(paseoAccountSchema).optional(),
     projects: z.array(paseoProjectSchema).optional(),
   }),

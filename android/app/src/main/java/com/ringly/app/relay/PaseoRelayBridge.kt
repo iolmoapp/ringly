@@ -16,6 +16,7 @@ import android.webkit.WebViewClient
 import com.ringly.app.config.PaseoAccountOption
 import com.ringly.app.config.PaseoModelOption
 import com.ringly.app.config.PaseoProjectOption
+import com.ringly.app.config.PermissionModeOption
 import com.ringly.app.config.ThinkingOption
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -62,6 +63,7 @@ class PaseoRelayBridge(
             hostId: String,
             defaultProvider: String,
             models: List<PaseoModelOption>,
+            providerModes: Map<String, List<PermissionModeOption>>,
             accounts: List<PaseoAccountOption>,
             projects: List<PaseoProjectOption>,
         )
@@ -228,6 +230,7 @@ class PaseoRelayBridge(
         thinkingOverride: String = "",
         language: String = "",
         accountOverride: String = "",
+        modeOverride: String = "",
     ) {
         acquireTurnWakeLock()
         mainHandler.post {
@@ -248,7 +251,8 @@ class PaseoRelayBridge(
                 append(JSONObject.quote(modelOverride)).append(",")
                 append(JSONObject.quote(thinkingOverride)).append(",")
                 append(JSONObject.quote(language)).append(",")
-                append(JSONObject.quote(accountOverride))
+                append(JSONObject.quote(accountOverride)).append(",")
+                append(JSONObject.quote(modeOverride))
                 append(");")
             }
             wv.evaluateJavascript(js, null)
@@ -382,6 +386,23 @@ class PaseoRelayBridge(
                                 }
                             }
                         }
+                        val mArr = o.optJSONArray("modeOptions")
+                        val mOpts = ArrayList<PermissionModeOption>()
+                        if (mArr != null) {
+                            for (j in 0 until mArr.length()) {
+                                val mo = mArr.optJSONObject(j) ?: continue
+                                val mid = mo.optString("id", "")
+                                if (mid.isNotBlank()) {
+                                    mOpts.add(
+                                        PermissionModeOption(
+                                            id = mid,
+                                            label = mo.optString("label", mid),
+                                            isFullAccess = mo.optBoolean("isFullAccess", mid == "full_access"),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
                         list.add(
                             PaseoModelOption(
                                 id = id,
@@ -389,8 +410,33 @@ class PaseoRelayBridge(
                                 provider = o.optString("provider", ""),
                                 thinkingOptions = tOpts,
                                 defaultThinkingOptionId = o.optString("defaultThinkingOptionId", ""),
+                                modeOptions = mOpts,
                             ),
                         )
+                    }
+                }
+                val pmMap = HashMap<String, List<PermissionModeOption>>()
+                val pmObj = root.optJSONObject("providerModes")
+                if (pmObj != null) {
+                    val keys = pmObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val arrModes = pmObj.optJSONArray(k) ?: continue
+                        val opts = ArrayList<PermissionModeOption>()
+                        for (j in 0 until arrModes.length()) {
+                            val mo = arrModes.optJSONObject(j) ?: continue
+                            val mid = mo.optString("id", "")
+                            if (mid.isNotBlank()) {
+                                opts.add(
+                                    PermissionModeOption(
+                                        id = mid,
+                                        label = mo.optString("label", mid),
+                                        isFullAccess = mo.optBoolean("isFullAccess", mid == "full_access"),
+                                    ),
+                                )
+                            }
+                        }
+                        if (opts.isNotEmpty()) pmMap[k.lowercase()] = opts
                     }
                 }
                 val accArr = root.optJSONArray("accounts")
@@ -427,7 +473,7 @@ class PaseoRelayBridge(
                         )
                     }
                 }
-                listener.onPaseoModels(hostId, defaultProv, list, accounts, projects)
+                listener.onPaseoModels(hostId, defaultProv, list, pmMap, accounts, projects)
             }.onFailure { err ->
                 Log.w(TAG, "Failed parsing Paseo models JSON ($hostId): ${err.message}")
             }

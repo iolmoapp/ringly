@@ -182,6 +182,7 @@ export default function contribute(server: PluginServerContext) {
       orchestratorProvider: synced.paseoModel !== "auto" ? synced.paseoModel : config.orchestratorProvider,
       orchestratorThinkingLevel:
         synced.paseoThinkingLevel !== "auto" ? synced.paseoThinkingLevel : config.orchestratorThinkingLevel,
+      orchestratorPermissionMode: synced.paseoPermissionMode || config.orchestratorPermissionMode || "full_access",
     };
     const [{ stt, tts }, orchestratorProvider] = await Promise.all([
       checkSpeechStatus(config.sttModelOverride),

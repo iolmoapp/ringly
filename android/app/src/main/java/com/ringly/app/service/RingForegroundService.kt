@@ -49,6 +49,7 @@ import com.ringly.app.config.PaseoAccountOption
 import com.ringly.app.config.PaseoHostProfile
 import com.ringly.app.config.PaseoModelOption
 import com.ringly.app.config.PaseoProjectOption
+import com.ringly.app.config.PermissionModeOption
 import com.ringly.app.config.PlatformSettings
 import com.ringly.app.config.RinglySettingsStore
 import com.ringly.app.config.SpeakPolicy
@@ -87,8 +88,15 @@ data class HostRuntimeState(
     val serverId: String = "",
     val defaultProvider: String = "",
     val models: List<PaseoModelOption> = listOf(
-        PaseoModelOption("auto", "Auto (Paseo default)", "auto", RinglySettingsStore.DEFAULT_THINKING_OPTIONS),
+        PaseoModelOption(
+            "auto",
+            "Auto (Paseo default)",
+            "auto",
+            RinglySettingsStore.DEFAULT_THINKING_OPTIONS,
+            modeOptions = RinglySettingsStore.DEFAULT_PERMISSION_MODE_OPTIONS,
+        ),
     ),
+    val providerModes: Map<String, List<PermissionModeOption>> = emptyMap(),
     val accounts: List<PaseoAccountOption> = emptyList(),
     val projects: List<PaseoProjectOption> = listOf(PaseoProjectOption("root", "/", "/")),
 )
@@ -114,8 +122,15 @@ data class RinglyUiState(
     val relayDetail: String = "",
     val paseoDefaultProvider: String = "",
     val paseoModels: List<PaseoModelOption> = listOf(
-        PaseoModelOption("auto", "Auto (Paseo default)", "auto", RinglySettingsStore.DEFAULT_THINKING_OPTIONS),
+        PaseoModelOption(
+            "auto",
+            "Auto (Paseo default)",
+            "auto",
+            RinglySettingsStore.DEFAULT_THINKING_OPTIONS,
+            modeOptions = RinglySettingsStore.DEFAULT_PERMISSION_MODE_OPTIONS,
+        ),
     ),
+    val paseoProviderModes: Map<String, List<PermissionModeOption>> = emptyMap(),
     val paseoAccounts: List<PaseoAccountOption> = emptyList(),
     val paseoProjects: List<PaseoProjectOption> = listOf(PaseoProjectOption("root", "/", "/")),
     val settings: PlatformSettings = PlatformSettings(),
@@ -145,6 +160,7 @@ data class RinglyUiState(
             relayDetail = hs.relayDetail,
             paseoDefaultProvider = hs.defaultProvider,
             paseoModels = hs.models,
+            paseoProviderModes = hs.providerModes,
             paseoAccounts = hs.accounts,
             paseoProjects = hs.projects,
         )
@@ -718,6 +734,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                     h.copy(
                         paseoModel = intent.getStringExtra(EXTRA_MODEL) ?: h.paseoModel,
                         paseoThinkingLevel = intent.getStringExtra(EXTRA_THINKING) ?: h.paseoThinkingLevel,
+                        paseoPermissionMode = intent.getStringExtra(EXTRA_PERMISSION_MODE) ?: h.paseoPermissionMode,
                         paseoTtsMode = intent.getStringExtra(EXTRA_TTS_MODE)?.let { TtsEngineMode.fromId(it) } ?: h.paseoTtsMode,
                     )
                 }
@@ -986,6 +1003,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             put("paseoAutoArchiveMin", host.paseoAutoArchiveMin)
             put("paseoAutoArchiveAction", host.paseoAutoArchiveAction)
             put("paseoThinkingLevel", host.paseoThinkingLevel)
+            put("paseoPermissionMode", host.paseoPermissionMode.ifBlank { "full_access" })
             put("paseoSpeakPolicy", cfg.outputPolicy.id)
             put("paseoTtsMode", host.paseoTtsMode.id)
             put("voiceLanguage", cfg.voiceLanguage)
@@ -2185,6 +2203,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             thinkingOverride = activeHost.paseoThinkingLevel,
             language = langParam,
             accountOverride = activeHost.paseoAccountId,
+            modeOverride = activeHost.paseoPermissionMode.ifBlank { "full_access" },
         )
     }
 
@@ -2797,6 +2816,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         hostId: String,
         defaultProvider: String,
         models: List<PaseoModelOption>,
+        providerModes: Map<String, List<PermissionModeOption>>,
         accounts: List<PaseoAccountOption>,
         projects: List<PaseoProjectOption>,
     ) {
@@ -2804,6 +2824,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             copy(
                 defaultProvider = defaultProvider.ifBlank { this.defaultProvider },
                 models = if (models.isNotEmpty()) models else this.models,
+                providerModes = if (providerModes.isNotEmpty()) providerModes else this.providerModes,
                 accounts = if (accounts.isNotEmpty()) accounts else this.accounts,
                 projects = if (projects.isNotEmpty()) projects else this.projects,
             )
@@ -2921,6 +2942,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                         paseoAutoArchiveAction = o.optString("paseoAutoArchiveAction", h.paseoAutoArchiveAction)
                             .let { if (it == "delete") "delete" else "archive" },
                         paseoThinkingLevel = o.optString("paseoThinkingLevel", h.paseoThinkingLevel).ifBlank { "auto" },
+                        paseoPermissionMode = o.optString("paseoPermissionMode", h.paseoPermissionMode).ifBlank { "full_access" },
                         paseoTtsMode = TtsEngineMode.fromId(o.optString("paseoTtsMode", h.paseoTtsMode.id)),
                     )
                 }.copy(
@@ -3305,6 +3327,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         const val EXTRA_ENABLED = "enabled"
         const val EXTRA_MODEL = "model"
         const val EXTRA_THINKING = "thinking"
+        const val EXTRA_PERMISSION_MODE = "permission_mode"
         const val EXTRA_SPEAK_POLICY = "speak_policy"
         const val EXTRA_TTS_MODE = "tts_mode"
         const val EXTRA_LANGUAGE = "language"

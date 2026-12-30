@@ -83,6 +83,8 @@ async function finishOrchestratorAndTts(params: {
     const effectiveModel = input.modelOverride?.trim() || synced.paseoModel || config.orchestratorProvider;
     const effectiveAccount = input.accountOverride?.trim() || synced.paseoAccountId || "auto";
     const effectiveThinking = input.thinkingOverride?.trim() || synced.paseoThinkingLevel || config.orchestratorThinkingLevel;
+    const effectiveMode =
+      input.modeOverride?.trim() || synced.paseoPermissionMode || config.orchestratorPermissionMode || "full_access";
     const agentStart = Date.now();
     const { agentId, replyText } = await runOrchestratorTurn({
       paseo,
@@ -92,6 +94,7 @@ async function finishOrchestratorAndTts(params: {
       modelOverride: effectiveModel,
       thinkingOverride: effectiveThinking,
       accountOverride: effectiveAccount,
+      modeOverride: effectiveMode,
     });
     agentMs = Date.now() - agentStart;
 

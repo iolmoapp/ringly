@@ -181,12 +181,34 @@ class Sr116ProtocolTest {
         assertTrue(RingHidTapMonitor.isRealSystemInputLogLine(motionDown))
         assertTrue(RingHidTapMonitor.isRealSystemInputLogLine(keyLogLine))
 
-        // Shizuku uid-2000 relay pre-filter forwards only actionable input lines
+        // Shizuku uid-2000 relay pre-filter forwards only actionable input & evgrab lines
         assertFalse(com.ringly.app.input.ShizukuGrantUserService.shouldForwardHidLogLine("--------- beginning of main"))
         assertFalse(com.ringly.app.input.ShizukuGrantUserService.shouldForwardHidLogLine(keyUpLine))
         assertTrue(com.ringly.app.input.ShizukuGrantUserService.shouldForwardHidLogLine(motionDown))
         assertTrue(com.ringly.app.input.ShizukuGrantUserService.shouldForwardHidLogLine(motionUp))
         assertTrue(com.ringly.app.input.ShizukuGrantUserService.shouldForwardHidLogLine(keyLogLine))
+        assertTrue(com.ringly.app.input.ShizukuGrantUserService.shouldForwardEvgrabLine("EVGRAB_READY"))
+        assertTrue(com.ringly.app.input.ShizukuGrantUserService.shouldForwardEvgrabLine("EVGRAB_MOTION dx=0 dy=-240 dur=122 moves=4 time=9900"))
+        assertFalse(com.ringly.app.input.ShizukuGrantUserService.shouldForwardEvgrabLine("random stderr line"))
+
+        // Linux evdev EVIOCGRAB parsing (suppresses SR116 Short Video Controls at kernel level)
+        assertEquals(RingHidTapMonitor.ParsedEvgrabEvent.Ready, RingHidTapMonitor.parseEvgrabLine("EVGRAB_READY"))
+        assertEquals(RingHidTapMonitor.ParsedEvgrabEvent.Fallback, RingHidTapMonitor.parseEvgrabLine("EVGRAB_FALLBACK"))
+        val evMotion = RingHidTapMonitor.parseEvgrabLine("EVGRAB_MOTION dx=4 dy=-310 dur=124 moves=5 time=55123")
+            as RingHidTapMonitor.ParsedEvgrabEvent.Motion
+        assertEquals(4, evMotion.dx)
+        assertEquals(-310, evMotion.dy)
+        assertEquals(124L, evMotion.durationMs)
+        assertEquals(5, evMotion.moves)
+        assertEquals(1, RingHidTapMonitor.classifyMotionGesture(evMotion.dx.toFloat(), evMotion.dy.toFloat(), evMotion.durationMs, evMotion.moves))
+
+        val evKey = RingHidTapMonitor.parseEvgrabLine("EVGRAB_KEY code=115 time=55200")
+            as RingHidTapMonitor.ParsedEvgrabEvent.Key
+        assertEquals(115, evKey.linuxKeyCode)
+        assertEquals(KeyEvent.KEYCODE_VOLUME_UP, evKey.androidKeyCode)
+        assertEquals(3, RingHidTapMonitor.classifyKeyCode(evKey.androidKeyCode))
+        assertEquals(KeyEvent.KEYCODE_VOLUME_DOWN, RingHidTapMonitor.mapLinuxKeyCode(114))
+        assertEquals(KeyEvent.KEYCODE_BACK, RingHidTapMonitor.mapLinuxKeyCode(158))
     }
 
     @Test

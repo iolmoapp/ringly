@@ -10,4 +10,5 @@ interface IShizukuGrantService {
     boolean startHidLogStream(IHidLogCallback callback) = 3;
     void stopHidLogStream() = 4;
     boolean isHidLogStreamRunning() = 5;
+    boolean startEvdevGrabStream(String evgrabPath, IHidLogCallback callback) = 6;
 }

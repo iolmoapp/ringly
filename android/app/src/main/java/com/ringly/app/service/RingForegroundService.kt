@@ -254,20 +254,17 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     private val hidPermissionWatchRunnable = object : Runnable {
         override fun run() {
-            if (!hidMonitor.isShizukuStreamActive()) {
+            val alive = hidMonitor.checkShizukuLiveness()
+            if (!alive) {
                 hidMonitor.tryAttachShizukuIfReady()
             }
-            if (!hidMonitor.isActive()) {
-                val started = hidMonitor.start()
-                if (started) {
-                    updateState { copy(physicalTapCaptureActive = true) }
-                    appendLog("HID", "Background 1x–3x tap capture active")
-                    return
-                }
+            val nowActive = hidMonitor.isActive()
+            val prev = currentState().physicalTapCaptureActive
+            if (nowActive != prev) {
+                updateState { copy(physicalTapCaptureActive = nowActive) }
+                scheduleHealthSync()
             }
-            if (!hidMonitor.isShizukuStreamActive()) {
-                mainHandler.postDelayed(this, 6_000L)
-            }
+            mainHandler.postDelayed(this, if (nowActive) 15_000L else 6_000L)
         }
     }
 
@@ -678,9 +675,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         ble.connectBestRing(savedAddr)
         reschedulePeriodicMonitors()
         mainHandler.postDelayed(hourlyAutoExportRunnable, 45_000L)
-        if (!hidStarted) {
-            mainHandler.postDelayed(hidPermissionWatchRunnable, 5_000L)
-        }
+        mainHandler.postDelayed(hidPermissionWatchRunnable, 5_000L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -849,16 +844,18 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     fun ensureHidMonitorStarted(fromForegroundUi: Boolean = false): Boolean {
         val prev = currentState().physicalTapCaptureActive
-        if (!hidMonitor.isShizukuStreamActive()) {
+        val alive = hidMonitor.checkShizukuLiveness()
+        if (!alive) {
             hidMonitor.tryAttachShizukuIfReady()
         }
-        val active = if (hidMonitor.isActive()) true else hidMonitor.start()
-        if (fromForegroundUi && active) {
+        val active = hidMonitor.isActive()
+        if (fromForegroundUi) {
             hidMonitor.onAppForegrounded()
         }
-        updateState { copy(physicalTapCaptureActive = active) }
-        if (active != prev) scheduleHealthSync()
-        return active
+        val finalActive = hidMonitor.isActive()
+        updateState { copy(physicalTapCaptureActive = finalActive) }
+        if (finalActive != prev) scheduleHealthSync()
+        return finalActive
     }
 
     fun onForegroundRingKeyDown(event: KeyEvent): Boolean {

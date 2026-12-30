@@ -63,7 +63,7 @@ object ShizukuPermissionHelper {
     }
 
     fun getState(context: Context): ShizukuGrantState {
-        if (hasReadLogs(context)) return ShizukuGrantState.ALREADY_GRANTED
+        // Shizuku must actually be running for background tap remapping & Short Video suppression.
         val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!binderAlive) {
             return if (isShizukuInstalled(context)) {

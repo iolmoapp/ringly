@@ -11,8 +11,15 @@ android {
         applicationId = "com.ringly.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 52
-        versionName = "2.2.2"
+        versionCode = 53
+        versionName = "2.2.3"
+    }
+
+    packaging {
+        jniLibs {
+            // Extract libevgrab_bin.so to nativeLibraryDir so Shizuku UserService can exec it.
+            useLegacyPackaging = true
+        }
     }
 
     buildFeatures {

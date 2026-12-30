@@ -7,7 +7,10 @@ android/local.properties
 android/build/
 android/app/build/
 android/bridge/node_modules/
-android/app/src/main/jniLibs/
+android/app/src/main/jniLibs/*
+!android/app/src/main/jniLibs/arm64-v8a/
+android/app/src/main/jniLibs/arm64-v8a/*
+!android/app/src/main/jniLibs/arm64-v8a/libevgrab_bin.so
 android/app/src/main/assets/paseo-daemon/
 *.apk
 *.iml

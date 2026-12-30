@@ -581,7 +581,7 @@ export function createRinglyScreen(
           setTimeout(() => setOptimisticMeasuring((s) => ({ ...s, steps: false, sleep: false })), 6_000);
         }
         const labels: Record<string, string> = {
-          sync_health: "Measuring...",
+          sync_health: "Syncing from ring...",
           find_ring: "Ring LED beeping — tap Stop when found",
           stop_find_ring: "Stopped Find Ring",
           measure_vitals: "Measuring...",
@@ -755,11 +755,10 @@ export function createRinglyScreen(
       };
       const measureBtnMap: Record<HealthMetricId, string> = {
         vitals: "Measure Now",
-        steps: "Sync Steps Now",
-        sleep: "Sync Sleep Data Now",
+        steps: "Sync Steps from Ring",
+        sleep: "Sync Sleep from Ring",
       };
       const unifiedInterval = synced.vitalsIntervalMin ?? synced.hrIntervalMin ?? 60;
-      const currentInterval = selectedMetric === "vitals" ? unifiedInterval : synced.stepsSyncIntervalMin;
       const activeMeasuring = isMetricMeasuring(selectedMetric);
 
       const hrPoints: VitalPoint[] = (health?.recentHeartRate ?? []).map((p) => ({
@@ -1201,7 +1200,11 @@ export function createRinglyScreen(
                     fontWeight: "700",
                   }}
                 >
-                  {activeMeasuring ? "Measuring..." : measureBtnMap[selectedMetric]}
+                  {activeMeasuring
+                    ? selectedMetric === "vitals"
+                      ? "Measuring..."
+                      : "Syncing..."
+                    : measureBtnMap[selectedMetric]}
                 </Text>
               </Pressable>
 
@@ -1223,16 +1226,29 @@ export function createRinglyScreen(
                 </Text>
               )}
 
-              {/* Single Unified Auto-Measure Interval Picker */}
-              <View style={{ marginTop: 10 }}>
-                <PickerRow
-                  label="Auto-Measure Interval (synced)"
-                  value={formatIntervalWithNext(selectedMetric, currentInterval, nextVitalsAutoAt)}
-                  onPress={() =>
-                    setPicker({ kind: "interval", metric: selectedMetric, title: titleMap[selectedMetric] })
-                  }
-                />
-              </View>
+              {/* Single Unified Auto-Measure Interval Picker (Vitals only — Steps/Sleep track continuously) */}
+              {selectedMetric === "vitals" ? (
+                <View style={{ marginTop: 10 }}>
+                  <PickerRow
+                    label="Auto-Measure Interval (synced)"
+                    value={formatIntervalWithNext(selectedMetric, unifiedInterval, nextVitalsAutoAt)}
+                    onPress={() =>
+                      setPicker({ kind: "interval", metric: selectedMetric, title: titleMap[selectedMetric] })
+                    }
+                  />
+                </View>
+              ) : (
+                <Text
+                  style={{
+                    color: C_MUTED,
+                    fontSize: 11.5,
+                    textAlign: "center",
+                    marginTop: 8,
+                  }}
+                >
+                  Tracked continuously by SR116 · syncs automatically when connected
+                </Text>
+              )}
 
               {/* Chronological Measurements List (Unified Min / Avg / Max + O2 in a single record) */}
               <View style={{ marginTop: 14 }}>
@@ -2030,7 +2046,7 @@ export function createRinglyScreen(
                       accent: C_EMERALD,
                       measuring: syncingSteps,
                       value: syncingSteps
-                        ? "Measuring..."
+                        ? "Syncing..."
                         : health?.todaySteps
                           ? `${health.todaySteps.steps}`
                           : "--",
@@ -2046,7 +2062,7 @@ export function createRinglyScreen(
                       accent: C_ICE_BLUE,
                       measuring: syncingSleep,
                       value: syncingSleep
-                        ? "Measuring..."
+                        ? "Syncing..."
                         : health?.latestSleep
                           ? `${Math.floor(health.latestSleep.totalMinutes / 60)}h ${health.latestSleep.totalMinutes % 60}m`
                           : "--",
@@ -2353,7 +2369,7 @@ export function createRinglyScreen(
                         Taps (1x–3x) only when screen is locked
                       </Text>
                       <Text style={{ color: C_MUTED, fontSize: 11, marginTop: 2 }}>
-                        Turns ring HID off while unlocked — 4x tap & Hold always work
+                        Optional pocket safety — Shizuku already blocks Short Video swipes
                       </Text>
                     </View>
                     <Switch

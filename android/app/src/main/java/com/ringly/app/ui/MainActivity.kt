@@ -196,25 +196,36 @@ class MainActivity : AppCompatActivity() {
 
     private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
         runOnUiThread {
-            render(latestState)
-            if (pendingShizukuAutoGrant && !shizukuGrantInFlight && !ShizukuPermissionHelper.hasReadLogs(this)) {
-                pendingShizukuAutoGrant = false
-                onGrantViaShizukuClicked()
+            RingForegroundService.instance?.ensureHidMonitorStarted(fromForegroundUi = isForeground)
+            render(RingForegroundService.state.value)
+            if (pendingShizukuAutoGrant && !shizukuGrantInFlight) {
+                val st = ShizukuPermissionHelper.getState(this)
+                if (st == ShizukuGrantState.READY || st == ShizukuGrantState.PERMISSION_REQUIRED) {
+                    pendingShizukuAutoGrant = false
+                    onGrantViaShizukuClicked()
+                }
             }
         }
     }
 
     private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
-        runOnUiThread { render(latestState) }
+        runOnUiThread {
+            RingForegroundService.instance?.ensureHidMonitorStarted(fromForegroundUi = false)
+            latestState = RingForegroundService.state.value
+            render(latestState)
+        }
     }
 
     private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode != ShizukuPermissionHelper.REQUEST_CODE_SHIZUKU) return@OnRequestPermissionResultListener
         runOnUiThread {
+            shizukuGrantInFlight = false
             if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                runShizukuReadLogsGrant()
+                RingForegroundService.instance?.ensureHidMonitorStarted(fromForegroundUi = true)
+                latestState = RingForegroundService.state.value
+                render(latestState)
+                toast("Shizuku tap capture enabled (Short Video Controls blocked)")
             } else {
-                shizukuGrantInFlight = false
                 render(latestState)
                 toast("Shizuku permission denied")
             }
@@ -526,7 +537,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 if (latestState.physicalTapCaptureActive) {
-                    toast("READ_LOGS allowed (1x–4x background taps active)")
+                    toast("Shizuku tap capture active (Short Video Controls blocked)")
                 } else {
                     onGrantViaShizukuClicked()
                 }
@@ -1208,14 +1219,10 @@ class MainActivity : AppCompatActivity() {
             }
             visibility = View.GONE
         }
-        btnShizukuGrant = makeGradientButton("Grant via Shizuku", COLOR_EMERALD, COLOR_CYAN, COLOR_DARK_INK) {
+        btnShizukuGrant = makeGradientButton("Enable via Shizuku", COLOR_EMERALD, COLOR_CYAN, COLOR_DARK_INK) {
             onGrantViaShizukuClicked()
         }
-        val btnCopyAdb = makeSecondaryButton("Copy ADB") {
-            copyAdbGrantCommand()
-        }
-        tapGrantRow.addView(btnShizukuGrant, weightLp(1.45f, right = 6))
-        tapGrantRow.addView(btnCopyAdb, weightLp(0.95f))
+        tapGrantRow.addView(btnShizukuGrant, weightLp(1f))
         hwCard.addView(tapGrantRow)
 
         val btnRow = LinearLayout(this).apply {
@@ -1379,7 +1386,7 @@ class MainActivity : AppCompatActivity() {
         )
         lockTextCol.addView(
             TextView(this).apply {
-                text = "Turns ring HID off while unlocked — 4x tap & Hold always work"
+                text = "Optional pocket safety — Shizuku already blocks Short Video swipes"
                 textSize = 11f
                 setTextColor(COLOR_MUTED)
                 setPadding(0, dp(2), 0, 0)
@@ -1829,11 +1836,11 @@ class MainActivity : AppCompatActivity() {
         if (metric == "vitals") root.addView(chartModeRow)
         root.addView(chartView)
 
-        // Single unified "Measure Now" button (HR + Oxygen together) or Sync button
+        // On-demand "Measure Now" (Vitals) or "Sync from Ring" (Steps / Sleep)
         val measureLabel = measureLabelFor(metric)
         val isMeasuringNow = isMetricMeasuring(latestState, metric)
         val measureBtn = makeGradientButton(
-            if (isMeasuringNow) "Measuring..." else measureLabel,
+            if (isMeasuringNow) activeProgressLabelFor(metric) else measureLabel,
             COLOR_EMERALD,
             COLOR_CYAN,
             COLOR_DARK_INK,
@@ -1845,7 +1852,13 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
             }
-            toast(if (ok) "Measuring..." else "Ring not connected")
+            toast(
+                when {
+                    !ok -> "Ring not connected"
+                    metric == "vitals" -> "Measuring..."
+                    else -> "Syncing from ring..."
+                },
+            )
         }
         val measureStatusTv = TextView(this).apply {
             textSize = 11.5f
@@ -1855,29 +1868,28 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
 
-        val currentInterval = if (metric == "vitals") cfg.vitalsIntervalMin else cfg.stepsSyncIntervalMin
+        var intRow: LinearLayout? = null
         var intValRef: TextView? = null
-        val (intRow, intVal) = makePickerRow(
-            "Auto-Measure Interval (synced)",
-            formatVitalsIntervalWithNext(metric, currentInterval, latestState.nextVitalsAutoAtMs),
-        ) {
-            showIntervalPicker(titleText) { mins ->
-                val cur = latestState.settings
-                val next = if (metric == "vitals") {
-                    cur.copy(vitalsIntervalMin = mins, hrIntervalMin = mins, spo2IntervalMin = mins)
-                } else {
-                    cur.copy(stepsSyncIntervalMin = mins)
+        if (metric == "vitals") {
+            val (row, intVal) = makePickerRow(
+                "Auto-Measure Interval (synced)",
+                formatVitalsIntervalWithNext(metric, cfg.vitalsIntervalMin, latestState.nextVitalsAutoAtMs),
+            ) {
+                showIntervalPicker(titleText) { mins ->
+                    val cur = latestState.settings
+                    val next = cur.copy(vitalsIntervalMin = mins, hrIntervalMin = mins, spo2IntervalMin = mins)
+                    svc.updateSettings(next)
+                    intValRef?.text = formatVitalsIntervalWithNext(metric, mins, latestState.nextVitalsAutoAtMs)
                 }
-                svc.updateSettings(next)
-                intValRef?.text = formatVitalsIntervalWithNext(metric, mins, latestState.nextVitalsAutoAtMs)
             }
+            intRow = row
+            intValRef = intVal
         }
-        intValRef = intVal
 
         activeHealthDialogMetric = metric
         activeHealthMeasureBtn = measureBtn
         activeHealthStatusTv = measureStatusTv
-        activeHealthIntervalTv = intVal
+        activeHealthIntervalTv = intValRef
         activeHealthDialogRefresher = { populateHealthContent() }
         lastDialogHealthRevision = latestState.healthRevision
         updateMeasureButtonVisual(measureBtn, metric, isMeasuringNow)
@@ -1885,7 +1897,19 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(measureBtn, marginLp(top = 12))
         root.addView(measureStatusTv)
-        root.addView(intRow, marginLp(top = 10))
+        if (intRow != null) {
+            root.addView(intRow, marginLp(top = 10))
+        } else {
+            root.addView(
+                TextView(this).apply {
+                    text = "Tracked continuously by SR116 · syncs automatically when connected"
+                    textSize = 11.5f
+                    setTextColor(COLOR_MUTED)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(4), dp(8), dp(4), 0)
+                },
+            )
+        }
         root.addView(readingsHeader)
         root.addView(readingsList)
 
@@ -2191,7 +2215,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            tvMetricSteps.text = if (st.syncingSteps) "Measuring..." else (st.todaySteps?.steps?.toString() ?: "--")
+            tvMetricSteps.text = if (st.syncingSteps) "Syncing..." else (st.todaySteps?.steps?.toString() ?: "--")
             tvMetricSteps.setTextColor(if (st.syncingSteps) COLOR_CYAN else COLOR_TEXT)
             tvMetricSteps.textSize = if (st.syncingSteps) 19f else 24f
             tvMetricStepsSub.text = if (st.syncingSteps) {
@@ -2201,7 +2225,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             tvMetricSleep.text = if (st.syncingSleep) {
-                "Measuring..."
+                "Syncing..."
             } else {
                 st.latestSleep?.let { "${it.totalMinutes / 60}h ${it.totalMinutes % 60}m" } ?: "--"
             }
@@ -2246,20 +2270,20 @@ class MainActivity : AppCompatActivity() {
                 st.firmware?.let { append(" · ").append(it) }
             }
             if (st.physicalTapCaptureActive) {
-                tvPhysicalTapStatus.text = "Physical 1x–4x Tap Capture: Active (SR116 HID)"
+                tvPhysicalTapStatus.text = "Physical 1x–4x Tap Capture: Active (Shizuku · Short Video blocked)"
                 tvPhysicalTapStatus.setTextColor(COLOR_EMERALD)
                 tapGrantRow.visibility = View.GONE
             } else {
                 val shizukuState = ShizukuPermissionHelper.getState(this)
                 tvPhysicalTapStatus.text = when (shizukuState) {
                     ShizukuGrantState.READY, ShizukuGrantState.PERMISSION_REQUIRED ->
-                        "Physical Tap Capture: Ready — tap Grant via Shizuku once"
+                        "Physical Tap Capture: Ready — tap Enable via Shizuku"
                     ShizukuGrantState.NOT_RUNNING ->
-                        "Physical Tap Capture: Start Shizuku or run ADB once"
+                        "Physical Tap Capture: Start Shizuku to enable 1x–3x taps"
                     ShizukuGrantState.UNSUPPORTED_VERSION ->
-                        "Physical Tap Capture: Update Shizuku (v11+) or run ADB once"
+                        "Physical Tap Capture: Update Shizuku (v11+) to enable"
                     else ->
-                        "Physical Tap Capture: Grant READ_LOGS once via Shizuku or ADB"
+                        "Physical Tap Capture: Install & start Shizuku to enable"
                 }
                 tvPhysicalTapStatus.setTextColor(
                     if (shizukuState == ShizukuGrantState.READY || shizukuState == ShizukuGrantState.PERMISSION_REQUIRED) {
@@ -2269,10 +2293,11 @@ class MainActivity : AppCompatActivity() {
                     },
                 )
                 btnShizukuGrant.text = when {
-                    shizukuGrantInFlight -> "Granting…"
+                    shizukuGrantInFlight -> "Enabling…"
                     shizukuState == ShizukuGrantState.NOT_RUNNING -> "Open Shizuku"
+                    shizukuState == ShizukuGrantState.NOT_INSTALLED -> "Get Shizuku"
                     shizukuState == ShizukuGrantState.UNSUPPORTED_VERSION -> "Update Shizuku"
-                    else -> "Grant via Shizuku"
+                    else -> "Enable via Shizuku"
                 }
                 btnShizukuGrant.isEnabled = !shizukuGrantInFlight
                 tapGrantRow.visibility = View.VISIBLE
@@ -2332,9 +2357,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun measureLabelFor(metric: String): String = when (metric) {
         "vitals" -> "Measure Now"
-        "steps" -> "Sync Steps Now"
-        else -> "Sync Sleep Data Now"
+        "steps" -> "Sync Steps from Ring"
+        else -> "Sync Sleep from Ring"
     }
+
+    private fun activeProgressLabelFor(metric: String): String =
+        if (metric == "vitals") "Measuring..." else "Syncing..."
 
     private fun isMetricMeasuring(st: RinglyUiState, metric: String): Boolean = when (metric) {
         "vitals" -> st.measuringHr || st.measuringSpo2
@@ -2367,7 +2395,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateMeasureButtonVisual(btn: Button, metric: String, measuring: Boolean) {
         if (measuring) {
-            btn.text = "Measuring..."
+            btn.text = activeProgressLabelFor(metric)
             btn.setTextColor(COLOR_CYAN)
             btn.background = makeRippleSurface(withAlpha(COLOR_CYAN, 0x22), COLOR_CYAN, 13, COLOR_RIPPLE_CYAN)
         } else {
@@ -3268,12 +3296,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun onGrantViaShizukuClicked() {
         when (ShizukuPermissionHelper.getState(this)) {
-            ShizukuGrantState.ALREADY_GRANTED -> {
-                RingForegroundService.instance?.ensureHidMonitorStarted()
+            ShizukuGrantState.ALREADY_GRANTED, ShizukuGrantState.READY -> {
+                RingForegroundService.instance?.ensureHidMonitorStarted(fromForegroundUi = true)
+                latestState = RingForegroundService.state.value
                 render(latestState)
-                toast("READ_LOGS already granted")
+                toast("Shizuku tap capture enabled (Short Video Controls blocked)")
             }
-            ShizukuGrantState.READY -> runShizukuReadLogsGrant()
             ShizukuGrantState.PERMISSION_REQUIRED -> {
                 shizukuGrantInFlight = true
                 render(latestState)
@@ -3288,7 +3316,7 @@ class MainActivity : AppCompatActivity() {
             ShizukuGrantState.NOT_RUNNING -> {
                 pendingShizukuAutoGrant = true
                 if (ShizukuPermissionHelper.launchShizukuApp(this)) {
-                    toast("Start Shizuku, then return — Ringly will grant automatically")
+                    toast("Start Shizuku, then return — Ringly will connect automatically")
                 } else {
                     pendingShizukuAutoGrant = false
                     showShizukuSetupDialog()
@@ -3296,7 +3324,7 @@ class MainActivity : AppCompatActivity() {
             }
             ShizukuGrantState.NOT_INSTALLED -> showShizukuSetupDialog()
             ShizukuGrantState.UNSUPPORTED_VERSION -> {
-                toast("Update Shizuku to v11+ to grant READ_LOGS")
+                toast("Update Shizuku to v11+ to enable tap remapping")
                 runCatching {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ShizukuPermissionHelper.SHIZUKU_WEBSITE)))
                 }
@@ -3304,36 +3332,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun runShizukuReadLogsGrant() {
-        shizukuGrantInFlight = true
-        render(latestState)
-        ShizukuPermissionHelper.grantReadLogsViaShizuku(this) { granted, message ->
-            shizukuGrantInFlight = false
-            RingForegroundService.instance?.ensureHidMonitorStarted()
-            render(latestState)
-            if (granted) {
-                toast(message)
-            } else {
-                showSaturnConfirmDialog(
-                    title = "Shizuku READ_LOGS Grant",
-                    message = message,
-                    positiveLabel = "Copy ADB",
-                    negativeLabel = "Close",
-                    onPositive = { copyAdbGrantCommand() },
-                )
-            }
-        }
-    }
-
     private fun showShizukuSetupDialog() {
         showSaturnConfirmDialog(
-            title = "Enable 1x–4x Tap Capture Once",
-            message = "Grant READ_LOGS once — Android keeps it across reboots and app updates.\n\n" +
-                "• No PC: Install & start Shizuku (Wireless Debugging), then tap Grant via Shizuku.\n" +
-                "• With PC: Run the ADB command once over USB.",
+            title = "Enable 1x–4x Tap Capture",
+            message = "Tap remapping & Short Video suppression run through Shizuku (no root, no AccessibilityService).\n\n" +
+                "Install & start Shizuku via Wireless Debugging, then return to Ringly.",
             positiveLabel = "Get Shizuku",
-            neutralLabel = "Copy ADB",
-            onNeutral = { copyAdbGrantCommand() },
             negativeLabel = "Close",
             onPositive = {
                 runCatching {
@@ -3341,12 +3345,6 @@ class MainActivity : AppCompatActivity() {
                 }
             },
         )
-    }
-
-    private fun copyAdbGrantCommand() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("Ringly READ_LOGS ADB", ShizukuPermissionHelper.ADB_GRANT_CMD))
-        toast("Copied ADB grant command")
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

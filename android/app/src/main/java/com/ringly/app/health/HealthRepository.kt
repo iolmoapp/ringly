@@ -172,11 +172,15 @@ class HealthRepository(context: Context) {
         val ts = if (timestampMs > 0L) timestampMs else System.currentTimeMillis()
 
         var backfilled = false
-        val hrBackfillTargetTs = findSessionBackfillTargetTs(
-            flashTsMs = ts,
-            sessionSpo2Timestamps = spo2s.values.filter { !isFlashBucketTimestamp(it.timestampMs) }.map { it.timestampMs },
-            existingHrTimestamps = heartRates.keys.toList(),
-        )
+        val hrBackfillTargetTs = when {
+            validHr && spo2s.containsKey(ts) && !heartRates.containsKey(ts) -> ts
+            validHr -> findSessionBackfillTargetTs(
+                flashTsMs = ts,
+                sessionSpo2Timestamps = spo2s.values.filter { !isFlashBucketTimestamp(it.timestampMs) }.map { it.timestampMs },
+                existingHrTimestamps = heartRates.keys.toList(),
+            )
+            else -> null
+        }
         if (hrBackfillTargetTs != null && validHr) {
             val wasManual = spo2s[hrBackfillTargetTs]?.manual == true
             heartRates[hrBackfillTargetTs] = HeartRatePoint(
@@ -190,12 +194,16 @@ class HealthRepository(context: Context) {
             backfilled = true
         }
 
-        // Symmetric backfill: if a recent live session captured HR without SpO2, fill O2 into that same row.
-        val spo2BackfillTargetTs = findSessionBackfillTargetTs(
-            flashTsMs = ts,
-            sessionSpo2Timestamps = heartRates.values.filter { !isFlashBucketTimestamp(it.timestampMs) }.map { it.timestampMs },
-            existingHrTimestamps = spo2s.keys.toList(),
-        )
+        // Symmetric backfill: if a recent session or onboard reading captured HR without SpO2, fill O2 into that same row.
+        val spo2BackfillTargetTs = when {
+            validSpo2 && heartRates.containsKey(ts) && !spo2s.containsKey(ts) -> ts
+            validSpo2 -> findSessionBackfillTargetTs(
+                flashTsMs = ts,
+                sessionSpo2Timestamps = heartRates.values.filter { !isFlashBucketTimestamp(it.timestampMs) }.map { it.timestampMs },
+                existingHrTimestamps = spo2s.keys.toList(),
+            )
+            else -> null
+        }
         if (spo2BackfillTargetTs != null && validSpo2) {
             val wasManual = heartRates[spo2BackfillTargetTs]?.manual == true
             spo2s[spo2BackfillTargetTs] = Spo2Point(
@@ -673,19 +681,39 @@ class HealthRepository(context: Context) {
             tsMs > 0L && (tsMs % 1_000L) == 0L && ((tsMs / 1_000L) % 60L) == 59L
 
         /**
-         * Finds a recent manual or automatic SpO2-only session within the same 5-minute SR116 flash bucket
-         * (e.g., session at 13:40 -> flash bucket at 13:44:59) so flash HR backfills cleanly into that row.
+         * Finds a recent unpaired HR-only or SpO2-only session within the same 5-minute SR116 flash bucket
+         * (e.g., session at 00:44:16 -> flash bucket at 00:44:59) without letting an unrelated already-complete
+         * nearby session block backfill.
          */
         fun findSessionBackfillTargetTs(
             flashTsMs: Long,
             sessionSpo2Timestamps: List<Long>,
             existingHrTimestamps: List<Long>,
         ): Long? {
+            val primarySet = sessionSpo2Timestamps.toSet()
+            val partnerSet = existingHrTimestamps.toSet()
+            val claimedPartners = HashSet<Long>()
+            val pairedPrimaries = HashSet<Long>()
+            for (p in sessionSpo2Timestamps) {
+                if (p in partnerSet) {
+                    pairedPrimaries.add(p)
+                    claimedPartners.add(p)
+                }
+            }
+            for (p in sessionSpo2Timestamps) {
+                if (p in pairedPrimaries) continue
+                val nearbyMatch = existingHrTimestamps
+                    .filter { it !in claimedPartners && it !in primarySet && kotlin.math.abs(it - p) <= 45_000L }
+                    .minByOrNull { kotlin.math.abs(it - p) }
+                if (nearbyMatch != null) {
+                    pairedPrimaries.add(p)
+                    claimedPartners.add(nearbyMatch)
+                }
+            }
             return sessionSpo2Timestamps
                 .filter { sessionTs ->
-                    val delta = flashTsMs - sessionTs
-                    delta in -60_000L..(5 * 60_000L + 30_000L) &&
-                        existingHrTimestamps.none { kotlin.math.abs(it - sessionTs) <= 120_000L }
+                    sessionTs !in pairedPrimaries &&
+                        (flashTsMs - sessionTs) in -60_000L..(5 * 60_000L + 30_000L)
                 }
                 .maxOrNull()
         }

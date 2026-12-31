@@ -424,6 +424,33 @@ class Sr116ProtocolTest {
         assertFalse(RingForegroundService.shouldStartPendingManualVitalsOnConnect(now - 31_000L, now))
         assertFalse(RingForegroundService.shouldStartPendingManualVitalsOnConnect(now + 1_000L, now))
 
+        // Backfilling an unpaired onboard reading (00:44:16) must NOT be blocked by an unrelated complete session 106s earlier (00:42:30).
+        val t004230 = 1_798_674_150_059L
+        val t004416 = 1_798_674_256_000L
+        val t004459 = 1_798_674_299_000L
+        assertEquals(
+            t004416,
+            HealthRepository.findSessionBackfillTargetTs(
+                flashTsMs = t004459,
+                sessionSpo2Timestamps = listOf(t004230, t004416),
+                existingHrTimestamps = listOf(t004230),
+            ),
+        )
+
+        // Post-session trailing packets: ignore duplicates, backfill missing partner metric, pass through fresh onboard packets.
+        assertEquals(
+            RingForegroundService.PostSessionVitalAction.IGNORE_TRAILING_ECHO,
+            RingForegroundService.classifyPostSessionVital(now + 15_000L, now, now - 40_000L, alreadyHasMetric = true),
+        )
+        assertEquals(
+            RingForegroundService.PostSessionVitalAction.BACKFILL_SESSION,
+            RingForegroundService.classifyPostSessionVital(now + 15_000L, now, now - 40_000L, alreadyHasMetric = false),
+        )
+        assertEquals(
+            RingForegroundService.PostSessionVitalAction.UNSOLICITED,
+            RingForegroundService.classifyPostSessionVital(now + 35_000L, now, now - 40_000L, alreadyHasMetric = false),
+        )
+
         val t1959 = 1_798_311_599_462L
         val t2059 = 1_798_315_169_000L
         val t2110 = 1_798_315_800_000L

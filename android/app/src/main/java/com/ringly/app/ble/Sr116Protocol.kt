@@ -309,7 +309,7 @@ object Sr116Protocol {
                 val rawVal = p.get().toInt() and 0xFF
                 when (rawVal) {
                     1 -> Packet.ButtonEvent(rawVal, pressed = true, gestureCode = null)
-                    2 -> Packet.ButtonEvent(rawVal, pressed = false, gestureCode = null)
+                    0, 2 -> Packet.ButtonEvent(rawVal, pressed = false, gestureCode = null)
                     else -> Packet.ButtonEvent(rawVal, pressed = null, gestureCode = rawVal)
                 }
             } else null

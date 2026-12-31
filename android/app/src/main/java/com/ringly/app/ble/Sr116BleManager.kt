@@ -276,12 +276,31 @@ class Sr116BleManager(
         return true
     }
 
-    /** Urgent writes (like start/stop ring mic on button press) jump straight ahead. */
+    /** Urgent writes (like start/stop ring mic on button press) run immediately and queue on GATT busy. */
     fun sendImmediate(cmd: ByteArray): Boolean {
         val g = gatt ?: return false
         val ch = writeChar ?: return false
         listener.onRawLog("TX!", Sr116Protocol.toHex(cmd))
-        return performWrite(g, ch, cmd)
+        if (Looper.myLooper() == handler.looper && !writeInFlight && performWrite(g, ch, cmd)) {
+            return true
+        }
+        handler.post {
+            val curG = gatt ?: return@post
+            val curCh = writeChar ?: return@post
+            if (!connected) return@post
+            if (!writeInFlight && performWrite(curG, curCh, cmd)) {
+                writeInFlight = true
+                handler.removeCallbacks(queueDrainRunnable)
+                handler.postDelayed(queueDrainRunnable, 320L)
+            } else {
+                writeQueue.offer(cmd)
+                if (!drainingQueue) {
+                    drainingQueue = true
+                    drainCommandQueue()
+                }
+            }
+        }
+        return true
     }
 
     private fun drainCommandQueue() {

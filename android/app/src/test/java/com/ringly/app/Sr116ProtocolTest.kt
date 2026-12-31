@@ -37,6 +37,10 @@ class Sr116ProtocolTest {
         val releaseRaw = Sr116Protocol.buildPacket(Sr116Protocol.CMD_BUTTON_EVENT, 1, 1, byteArrayOf(2))
         val release = Sr116Protocol.parsePacket(releaseRaw) as Sr116Protocol.Packet.ButtonEvent
         assertEquals(false, release.pressed)
+
+        val releaseZeroRaw = Sr116Protocol.buildPacket(Sr116Protocol.CMD_BUTTON_EVENT, 1, 1, byteArrayOf(0))
+        val releaseZero = Sr116Protocol.parsePacket(releaseZeroRaw) as Sr116Protocol.Packet.ButtonEvent
+        assertEquals(false, releaseZero.pressed)
     }
 
     @Test

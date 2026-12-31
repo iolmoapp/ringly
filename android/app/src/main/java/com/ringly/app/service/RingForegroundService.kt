@@ -204,13 +204,14 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private var activeFlashView: View? = null
     private val dismissFlashRunnable = Runnable { dismissActiveFlash() }
 
-    private var pttSessionActive = false
+    @Volatile private var pttSessionActive = false
     private var pttActiveMicSource: MicSourceId = MicSourceId.PHONE
     private var pttRingMicFailedToFallback = false
     private var pttStartedAtMs = 0L
     private var ringMicStage = 0
     private var ringAudioRejectedForConn = false
     private var loggedFirstRingOpus = false
+    private var lastUnexpectedAudioLogAtMs = 0L
     private var lastCapturedPcmForSttFallback: ByteArray? = null
     private var lastCapturedSourceForSttFallback: String = "phone_mic"
     private var healthSyncDirty = false
@@ -279,7 +280,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             if (!shouldKeepForegroundAlive()) return
             if (!isPersistentNotificationShowing()) {
                 appendLog("NOTIF", "Persistent notification dismissed while active — restoring")
-                startForegroundCompat(forceNotify = true)
+                startForegroundCompat(requireMicType = pttSessionActive, forceNotify = true)
             }
             mainHandler.postDelayed(this, NOTIFICATION_WATCHDOG_MS)
         }
@@ -462,6 +463,14 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     private val ringMicFallbackRunnable = Runnable {
         if (pttSessionActive && pttActiveMicSource == MicSourceId.RING && !pttRingMicFailedToFallback && audio.getRingFrameCount() == 0) {
             fallbackFromRingMic("Ring mic silent -> falling back to next mic")
+        }
+    }
+
+    // Safety cap: if a BLE button-release packet is ever dropped, auto-finish PTT instead of locking out future holds.
+    private val pttMaxDurationRunnable = Runnable {
+        if (pttSessionActive) {
+            appendLog("PTT", "Max hold duration (${PTT_MAX_HOLD_MS / 1000L}s) reached — auto-stopping")
+            stopPushToTalk(fromRing = false)
         }
     }
 
@@ -774,11 +783,17 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         if (shouldKeepForegroundAlive()) {
             connectingGraceActive = false
             mainHandler.removeCallbacks(offlineDismissRunnable)
-            startForegroundCompat(forceNotify = intent?.action == ACTION_RESTORE_NOTIFICATION)
+            startForegroundCompat(
+                requireMicType = pttSessionActive,
+                forceNotify = intent?.action == ACTION_RESTORE_NOTIFICATION,
+            )
         } else if (startedAsFgs) {
             // Required by startForegroundService() contract; disappears after 8s if ring does not connect.
             connectingGraceActive = true
-            startForegroundCompat(forceNotify = intent?.action == ACTION_RESTORE_NOTIFICATION)
+            startForegroundCompat(
+                requireMicType = pttSessionActive,
+                forceNotify = intent?.action == ACTION_RESTORE_NOTIFICATION,
+            )
             mainHandler.removeCallbacks(offlineDismissRunnable)
             mainHandler.postDelayed(offlineDismissRunnable, 8_000L)
         } else {
@@ -855,7 +870,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                             appendLog("ERR", "TEST_AUDIO_PTT file not found: $audioPath")
                             return@launch
                         }
-                        val pcm = file.readBytes()
+                        val pcm = runCatching { file.readBytes() }.getOrElse { err ->
+                            appendLog("ERR", "TEST_AUDIO_PTT read failed: ${err.message}")
+                            return@launch
+                        }
                         mainHandler.post {
                             dispatchCapturedPcm(pcm, source, (pcm.size / 32L).coerceAtLeast(100L))
                         }
@@ -2240,9 +2258,28 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         ringMicStage = 0
         val nextMic = pickMicSource(currentState().settings, allowRingMic = false)
         pttActiveMicSource = nextMic
+        if (shouldKeepForegroundAlive()) {
+            startForegroundCompat(requireMicType = true)
+        }
         audio.beginPhoneMicCapture(preferEarbudsMic = (nextMic == MicSourceId.EARBUDS))
         appendLog("MIC", "$reason -> ${nextMic.label}")
         updateState { copy(pttStatusText = "Listening (${nextMic.label})…") }
+    }
+
+    private fun cancelActivePttSession(reason: String) {
+        if (!pttSessionActive) return
+        pttSessionActive = false
+        ringMicStage = 0
+        pttRingMicFailedToFallback = false
+        mainHandler.removeCallbacks(ringMicFallbackRunnable)
+        mainHandler.removeCallbacks(pttMaxDurationRunnable)
+        runCatching { audio.finishRingMicCapture() }
+        runCatching { audio.finishPhoneMicCapture() }
+        appendLog("PTT", "Cancelled active session ($reason)")
+        updateState { copy(pttActive = false, pttStatusText = "Ready — hold ring button to speak") }
+        if (shouldKeepForegroundAlive()) {
+            startForegroundCompat(requireMicType = false)
+        }
     }
 
     fun startPushToTalk(fromRing: Boolean) {
@@ -2292,6 +2329,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         loggedFirstRingOpus = false
         ringMicStage = 0
         pttStartedAtMs = System.currentTimeMillis()
+        mainHandler.removeCallbacks(pttMaxDurationRunnable)
+        mainHandler.postDelayed(pttMaxDurationRunnable, PTT_MAX_HOLD_MS)
+        // Promote FGS to MICROPHONE before opening AudioRecord so Android 14+ never zeroes background mic frames.
+        if (shouldKeepForegroundAlive()) {
+            startForegroundCompat(requireMicType = true)
+        }
         audio.stopPlayback()
         audio.playToneStart()
 
@@ -2320,9 +2363,6 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         if (cfg.taskerBroadcastsEnabled) {
             if (!fromRing) emitTaskerBroadcast(ACTION_TASKER_HOLD_START, mapOf("from_ring" to "false"))
             emitTaskerBroadcast(ACTION_TASKER_PTT, mapOf("event" to "ptt_down", "from_ring" to fromRing.toString()))
-        }
-        if (shouldKeepForegroundAlive()) {
-            startForegroundCompat(requireMicType = true)
         }
         refreshNotification()
     }
@@ -2360,6 +2400,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         pttSessionActive = false
         ringMicStage = 0
         mainHandler.removeCallbacks(ringMicFallbackRunnable)
+        mainHandler.removeCallbacks(pttMaxDurationRunnable)
         audio.playToneStop()
 
         if (cfg.taskerBroadcastsEnabled) {
@@ -2372,6 +2413,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             ble.sendImmediate(Sr116Protocol.cmdControlAudioMode(Sr116Protocol.AUDIO_STOP))
             mainHandler.postDelayed({
                 val ringPcm = audio.finishRingMicCapture()
+                if (shouldKeepForegroundAlive() && !pttSessionActive) startForegroundCompat(requireMicType = false)
                 dispatchCapturedPcm(ringPcm, "ring_mic", holdDurationMs)
             }, 180L)
             updateState { copy(pttActive = false, pttStatusText = "Finishing ring audio…") }
@@ -2383,6 +2425,9 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             audio.finishRingMicCapture()
         }
         val pcmBytes = audio.finishPhoneMicCapture()
+        if (shouldKeepForegroundAlive()) {
+            startForegroundCompat(requireMicType = false)
+        }
         updateState { copy(pttActive = false) }
         dispatchCapturedPcm(pcmBytes, "phone_mic", holdDurationMs)
     }
@@ -2522,6 +2567,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         val wasMeasuringOnDisconnect = !connected && vitalsPhase != VitalsPhase.IDLE
         var resumeNote = ""
         if (!connected) {
+            cancelActivePttSession("ble_disconnected")
             stopFindRing()
             releaseVitalsWakeLock()
             mainHandler.removeCallbacks(notificationWatchdogRunnable)
@@ -2633,17 +2679,19 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             }
             is Sr116Protocol.Packet.ButtonEvent -> {
                 appendLog("BTN", "raw=${packet.rawValue} pressed=${packet.pressed} gesture=${packet.gestureCode}")
-                when (packet.pressed) {
-                    true -> startPushToTalk(fromRing = true)
-                    false -> stopPushToTalk(fromRing = true)
-                    null -> {
-                        val count = when (packet.gestureCode) {
-                            2 -> 2
-                            3 -> 3
-                            4 -> 4
-                            else -> 1
+                mainHandler.post {
+                    when (packet.pressed) {
+                        true -> startPushToTalk(fromRing = true)
+                        false -> stopPushToTalk(fromRing = true)
+                        null -> {
+                            val count = when (packet.gestureCode) {
+                                2 -> 2
+                                3 -> 3
+                                4 -> 4
+                                else -> 1
+                            }
+                            handleRingTap(count, source = "ring_gatt_0x28")
                         }
-                        handleRingTap(count, source = "ring_gatt_0x28")
                     }
                 }
             }
@@ -2654,6 +2702,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
                         appendLog("AUD", "Ring Opus stream active (${packet.opusFrames.size} frames/pkt)")
                     }
                     audio.appendRingOpusFrames(packet.opusFrames)
+                } else if (!pttSessionActive && packet.opusFrames.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastUnexpectedAudioLogAtMs >= 5_000L) {
+                        lastUnexpectedAudioLogAtMs = now
+                        appendLog("AUD", "Unsolicited ring audio cmd=0x%02X frames=%d while idle".format(packet.command, packet.opusFrames.size))
+                    }
                 }
             }
             is Sr116Protocol.Packet.AudioState -> {
@@ -3633,7 +3687,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             return
         }
         if (!isForegroundActive) {
-            startForegroundCompat()
+            startForegroundCompat(requireMicType = pttSessionActive)
             return
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -3652,6 +3706,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         private const val REPLY_NOTIFICATION_ID = 4102
         private const val VITALS_RESULT_NOTIFICATION_ID = 4106
         private const val NOTIFICATION_WATCHDOG_MS = 3_000L
+        private const val PTT_MAX_HOLD_MS = 60_000L
         private const val SPO2_SETTLE_MS = 4_000L
         private const val SPO2_PHASE_CAP_MS = 50_000L
         private const val SPO2_RETRY_CAP_MS = 40_000L

@@ -401,9 +401,28 @@ class Sr116ProtocolTest {
         assertTrue(RingForegroundService.shouldDropGattOnInputRemoval(screenInteractive = false, gattReallyConnected = false, msSinceHidToggle = 5_000L))
         assertFalse(RingForegroundService.shouldDropGattOnInputRemoval(screenInteractive = true, gattReallyConnected = true, msSinceHidToggle = 500L))
 
+        assertEquals(true to 60, RingForegroundService.resolveRingOnboardAutoConfig(60))
+        assertEquals(true to 15, RingForegroundService.resolveRingOnboardAutoConfig(15))
+        assertEquals(true to 240, RingForegroundService.resolveRingOnboardAutoConfig(360))
+        assertEquals(false to 30, RingForegroundService.resolveRingOnboardAutoConfig(0))
         assertEquals(60, RingForegroundService.resolveRingOnboardAutoIntervalMin(60))
         assertEquals(15, RingForegroundService.resolveRingOnboardAutoIntervalMin(15))
-        assertEquals(240, RingForegroundService.resolveRingOnboardAutoIntervalMin(0))
+        assertEquals(0, RingForegroundService.resolveRingOnboardAutoIntervalMin(0))
+
+        // Auto-vitals scheduling never fires 60s after app open when prior anchor expired or manual-only.
+        val now = 1_800_000_000_000L
+        assertEquals(0L, RingForegroundService.computeNextAutoVitalsAtMs(now, intervalMin = 0, anchorMs = now - 3_600_000L))
+        assertEquals(now + 60 * 60_000L, RingForegroundService.computeNextAutoVitalsAtMs(now, intervalMin = 60, anchorMs = 0L))
+        assertEquals(now + 60 * 60_000L, RingForegroundService.computeNextAutoVitalsAtMs(now, intervalMin = 60, anchorMs = now - 2 * 3_600_000L))
+        assertEquals(now + 40 * 60_000L, RingForegroundService.computeNextAutoVitalsAtMs(now, intervalMin = 60, anchorMs = now - 20 * 60_000L))
+        assertEquals(now + 15 * 60_000L, RingForegroundService.computeNextAutoVitalsAtMs(now, intervalMin = 15, anchorMs = now - 15 * 60_000L))
+
+        // Only a fresh explicit manual request (<= 30s) may start once BLE connects.
+        assertFalse(RingForegroundService.shouldStartPendingManualVitalsOnConnect(0L, now))
+        assertTrue(RingForegroundService.shouldStartPendingManualVitalsOnConnect(now - 5_000L, now))
+        assertTrue(RingForegroundService.shouldStartPendingManualVitalsOnConnect(now - 30_000L, now))
+        assertFalse(RingForegroundService.shouldStartPendingManualVitalsOnConnect(now - 31_000L, now))
+        assertFalse(RingForegroundService.shouldStartPendingManualVitalsOnConnect(now + 1_000L, now))
 
         val t1959 = 1_798_311_599_462L
         val t2059 = 1_798_315_169_000L

@@ -62,6 +62,8 @@ class RingReconnectReceiver : BroadcastReceiver() {
 
             RingForegroundService.ACTION_AUTO_MEASURE_VITALS -> {
                 if (savedAddr.isNullOrBlank()) return
+                val intervalMin = runCatching { RinglySettingsStore(context).load().vitalsIntervalMin }.getOrDefault(0)
+                if (intervalMin <= 0) return
                 startServiceFgs(context, RingForegroundService.ACTION_AUTO_MEASURE_VITALS, savedAddr)
             }
         }

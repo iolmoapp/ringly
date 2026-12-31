@@ -242,7 +242,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     @Volatile private var manualRingDisconnect = false
     @Volatile private var connectingGraceActive = false
     @Volatile private var autoMissRetryCount = 0
-    @Volatile private var pendingVitalsManual: Boolean? = null
+    @Volatile private var pendingManualVitalsRequestedAtMs = 0L
     private val hrOtherCmds = ArrayList<String>()
     private val hrSessionSamples = ArrayList<Int>()
     private val spo2SessionSamples = ArrayList<Int>()
@@ -502,10 +502,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
     }
 
-    // Fallback safety re-enable ONLY if Pass 1 HR returned 0 samples (0x001E is already kept enabled on connect!).
+    // Temporarily enables 0x001E PPG subsystem for manual-only HR measurements or Pass 1 empty HR retries.
     private val hrAutoEnableRunnable = Runnable {
         if (vitalsPhase == VitalsPhase.HR && ble.isConnected()) {
-            syncRingOnboardAutoVitals()
+            val mins = currentState().settings.vitalsIntervalMin
+            val interval = if (mins > 0) mins.coerceIn(15, 240) else 30
+            ble.enqueueCommand(Sr116Protocol.cmdSetAutoHeartRate(enabled = true, intervalMinutes = interval))
             mainHandler.removeCallbacks(hrStartDelayedRunnable)
             mainHandler.postDelayed(hrStartDelayedRunnable, 2_500L)
         }
@@ -553,6 +555,42 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         if (ble.isConnected() && vitalsPhase == VitalsPhase.IDLE) {
             appendLog("VITALS", "Polling 0x0024 flash bucket after 5m boundary for HR backfill")
             ble.enqueueCommand(Sr116Protocol.cmdGetHealthHistory(0))
+        }
+    }
+
+    private val restoreOnboardAutoVitalsRunnable = Runnable {
+        if (ble.isConnected() && vitalsPhase == VitalsPhase.IDLE) {
+            syncRingOnboardAutoVitals()
+        }
+    }
+
+    private val postConnectInitRunnable = Runnable {
+        if (ble.isConnected()) {
+            // Keep physical tap HID (0x3B) always enabled (evgrab blocks Short Video swipes),
+            // keep Camera Shake (0x46) off, and sync 0x001E strictly to the user's configured interval.
+            lastHidToggleAtMs = System.currentTimeMillis()
+            ble.enqueueCommand(Sr116Protocol.cmdSetShortVideoControl(true), silent = true)
+            ble.enqueueCommand(Sr116Protocol.cmdSetCameraControl(false))
+            ble.enqueueCommand(Sr116Protocol.cmdCloseHeartRate())
+            syncRingOnboardAutoVitals()
+        }
+    }
+
+    private val postConnectManualVitalsRunnable = Runnable {
+        if (!ble.isConnected() || vitalsPhase != VitalsPhase.IDLE || pttSessionActive) return@Runnable
+        val reqAt = pendingManualVitalsRequestedAtMs
+        pendingManualVitalsRequestedAtMs = 0L
+        if (shouldStartPendingManualVitalsOnConnect(reqAt, System.currentTimeMillis())) {
+            startVitalsMeasurement(manual = true)
+        }
+    }
+
+    private val postConnectSyncRunnable = Runnable {
+        if (!ble.isConnected()) return@Runnable
+        syncAllHealthHistory()
+        if (pendingManualVitalsRequestedAtMs > 0L) {
+            mainHandler.removeCallbacks(postConnectManualVitalsRunnable)
+            mainHandler.postDelayed(postConnectManualVitalsRunnable, 3_500L)
         }
     }
 
@@ -790,14 +828,22 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             ACTION_SYNC_HEALTH -> syncAllHealthHistory()
             ACTION_MEASURE_VITALS, ACTION_MEASURE_HR, ACTION_MEASURE_SPO2 -> startVitalsMeasurement(manual = true)
             ACTION_AUTO_MEASURE_VITALS -> {
+                if (currentState().settings.vitalsIntervalMin <= 0) {
+                    rescheduleAutoVitalsMeasure()
+                    return START_STICKY
+                }
                 if (vitalsPhase != VitalsPhase.IDLE) return START_STICKY
                 if (ble.isConnected()) {
                     triggerScheduledAutoVitals()
-                } else {
+                } else if (!manualRingDisconnect) {
                     connectRing(intent.getStringExtra(EXTRA_ADDRESS))
                     mainHandler.postDelayed({
-                        if (vitalsPhase == VitalsPhase.IDLE) triggerScheduledAutoVitals()
+                        if (vitalsPhase == VitalsPhase.IDLE && currentState().settings.vitalsIntervalMin > 0) {
+                            triggerScheduledAutoVitals()
+                        }
                     }, 5_000L)
+                } else {
+                    rescheduleAutoVitalsMeasure(anchorMs = System.currentTimeMillis())
                 }
             }
             ACTION_RESTORE_NOTIFICATION -> {
@@ -1365,6 +1411,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     fun disconnectRing() {
         manualRingDisconnect = true
+        pendingManualVitalsRequestedAtMs = 0L
         connectingGraceActive = false
         mainHandler.removeCallbacks(offlineDismissRunnable)
         stopFindRing()
@@ -1404,16 +1451,15 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
     // --- Unified On-Demand & Anchored Periodic Vitals (Heart Rate + Blood Oxygen) ---
 
     /**
-     * Keeps SR116's onboard 0x001E PPG subsystem enabled at the user's configured cadence so:
-     * 1) Both live 0x0017 (SpO2) and 0x0007 (HR) always lock reliably without mid-measurement 0x001E flash stalls, AND
-     * 2) Even when Bluetooth/phone connection is offline, the ring autonomously logs HR + SpO2 in flash (0x0024)
-     *    and transfers them over Bluetooth as soon as it reconnects.
+     * Syncs SR116's onboard 0x001E PPG scheduler strictly to the user's configured interval:
+     * disabled in manual-only mode (0) so the ring never self-triggers vitals, and enabled at the
+     * configured cadence when periodic auto-measuring is programmed.
      */
     private fun syncRingOnboardAutoVitals() {
         if (!ble.isConnected()) return
-        val interval = resolveRingOnboardAutoIntervalMin(currentState().settings.vitalsIntervalMin)
-        ble.enqueueCommand(Sr116Protocol.cmdSetAutoHeartRate(enabled = true, intervalMinutes = interval))
-        appendLog("VITALS", "Configured SR116 onboard 0x001E (enabled=true, interval=${interval}m)")
+        val (enabled, interval) = resolveRingOnboardAutoConfig(currentState().settings.vitalsIntervalMin)
+        ble.enqueueCommand(Sr116Protocol.cmdSetAutoHeartRate(enabled = enabled, intervalMinutes = interval))
+        appendLog("VITALS", "Configured SR116 onboard 0x001E (enabled=$enabled, interval=${interval}m)")
     }
 
     private fun acquireVitalsWakeLock() {
@@ -1461,17 +1507,16 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
         val mins = currentState().settings.vitalsIntervalMin
         if (mins <= 0) {
+            autoMissRetryCount = 0
             updateState { copy(nextVitalsAutoAtMs = 0L) }
             scheduleHealthSync()
             return
         }
 
         val now = System.currentTimeMillis()
-        val intervalMs = mins * 60_000L
         val effectiveAnchor = anchorMs
             ?: maxOf(store.getLastVitalsMeasureAtMs(), health.latestVitalTimestampMs())
-        val rawNext = if (effectiveAnchor > 0L) effectiveAnchor + intervalMs else now + intervalMs
-        val nextAt = if (rawNext <= now + 15_000L) now + 60_000L else rawNext
+        val nextAt = computeNextAutoVitalsAtMs(now, mins, effectiveAnchor)
         val delayMs = (nextAt - now).coerceAtLeast(15_000L)
 
         mainHandler.postDelayed(autoVitalsRunnable, delayMs)
@@ -1495,15 +1540,11 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             return
         }
         if (!ble.isConnected()) {
-            // Queue auto measurement to run immediately over Bluetooth as soon as the ring connects!
-            pendingVitalsManual = false
-            if (!manualRingDisconnect) connectRing()
-            val retryAt = System.currentTimeMillis() + 5 * 60_000L
-            mainHandler.removeCallbacks(autoVitalsRunnable)
-            mainHandler.postDelayed(autoVitalsRunnable, 5 * 60_000L)
-            scheduleExactOrInexactAlarm(retryAt, autoVitalsAlarmPendingIntent())
-            updateState { copy(nextVitalsAutoAtMs = retryAt) }
-            appendLog("VITALS", "Auto vitals due while offline — queued for immediate Bluetooth reconnect")
+            // Do not queue an ambush measurement for next app open; ring onboard 0x001E logs offline flash data.
+            val now = System.currentTimeMillis()
+            store.setLastVitalsMeasureAtMs(now)
+            rescheduleAutoVitalsMeasure(anchorMs = now)
+            appendLog("VITALS", "Auto vitals skipped while ring offline — rescheduled next interval")
             return
         }
         startVitalsMeasurement(manual = false)
@@ -1526,18 +1567,22 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
 
     fun startVitalsMeasurement(manual: Boolean = true): Boolean {
         if (!ble.isConnected()) {
-            pendingVitalsManual = manual
-            if (!manualRingDisconnect) {
+            if (manual && !manualRingDisconnect) {
+                pendingManualVitalsRequestedAtMs = System.currentTimeMillis()
                 connectRing()
                 updateState { copy(vitalsMeasureStatus = "Connecting ring over Bluetooth to measure…") }
-                appendLog("VITALS", "Queued vitals measurement (manual=$manual) until BLE connects")
+                appendLog("VITALS", "Queued manual vitals measurement until BLE connects")
                 return true
             }
-            updateState { copy(vitalsMeasureStatus = "Ring disconnected — tap Connect to measure") }
+            pendingManualVitalsRequestedAtMs = 0L
+            if (manual) {
+                updateState { copy(vitalsMeasureStatus = "Ring disconnected — tap Connect to measure") }
+            }
             return false
         }
         if (vitalsPhase != VitalsPhase.IDLE) return true
-        pendingVitalsManual = null
+        pendingManualVitalsRequestedAtMs = 0L
+        mainHandler.removeCallbacks(restoreOnboardAutoVitalsRunnable)
         vitalsPhase = VitalsPhase.SPO2
         vitalsSessionManual = manual
         vitalsSessionRecordTs = 0L
@@ -1626,10 +1671,14 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             finalizeVitalsMeasurement(reason = "disconnected")
             return
         }
-        // Let SpO2 red/IR LEDs power down 700ms, then start standalone 0x0007 HR directly (0x001E stays enabled on connect).
+        // When periodic 0x001E is already on, start 0x0007 directly; in manual-only mode, enable 0x001E transiently first.
         mainHandler.removeCallbacks(hrAutoEnableRunnable)
         mainHandler.removeCallbacks(hrStartDelayedRunnable)
-        mainHandler.postDelayed(hrStartDelayedRunnable, 700L)
+        if (currentState().settings.vitalsIntervalMin > 0) {
+            mainHandler.postDelayed(hrStartDelayedRunnable, 700L)
+        } else {
+            mainHandler.postDelayed(hrAutoEnableRunnable, 500L)
+        }
     }
 
     private fun handleHrPassCompleted(reason: String, ringEnded: Boolean) {
@@ -1710,7 +1759,11 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         if (ble.isConnected()) {
             ble.enqueueCommand(Sr116Protocol.cmdCloseHeartRate())
             ble.enqueueCommand(Sr116Protocol.cmdOpenCloseSpo2(false))
-            // Keep 0x001E onboard PPG enabled so future live & offline ring readings lock reliably!
+            if (currentState().settings.vitalsIntervalMin <= 0) {
+                // Delay 0x001E(false) by 400ms so Bluetrum flash write never collides with optical LED shutdown.
+                mainHandler.removeCallbacks(restoreOnboardAutoVitalsRunnable)
+                mainHandler.postDelayed(restoreOnboardAutoVitalsRunnable, 400L)
+            }
         }
 
         val hrRawCollected = synchronized(hrSessionSamples) {
@@ -1810,7 +1863,8 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             autoMissRetryCount = 0
             rescheduleAutoVitalsMeasure(anchorMs = now)
         } else if (!wasManual && autoMissRetryCount < 1 && currentState().settings.vitalsIntervalMin > 0) {
-            // Auto run missed optical lock (e.g. hand moving) — schedule one quiet retry in 10 minutes.
+            // Auto run missed optical lock (e.g. hand moving) — persist attempt anchor & schedule one quiet retry in 10m.
+            store.setLastVitalsMeasureAtMs(now)
             autoMissRetryCount += 1
             val retryAt = now + 10 * 60_000L
             mainHandler.removeCallbacks(autoVitalsRunnable)
@@ -1819,6 +1873,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             updateState { copy(nextVitalsAutoAtMs = retryAt) }
             appendLog("VITALS", "Auto run missed lock — scheduled single retry in 10m")
         } else {
+            store.setLastVitalsMeasureAtMs(now)
             autoMissRetryCount = 0
             rescheduleAutoVitalsMeasure(anchorMs = now)
         }
@@ -2277,6 +2332,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             stopFindRing()
             releaseVitalsWakeLock()
             mainHandler.removeCallbacks(notificationWatchdogRunnable)
+            mainHandler.removeCallbacks(postConnectInitRunnable)
+            mainHandler.removeCallbacks(postConnectSyncRunnable)
+            mainHandler.removeCallbacks(postConnectManualVitalsRunnable)
+            mainHandler.removeCallbacks(restoreOnboardAutoVitalsRunnable)
             clearVitalsTimers()
             mainHandler.removeCallbacks(flashBackfillRunnable)
             mainHandler.removeCallbacks(stepsSyncTimeoutRunnable)
@@ -2284,11 +2343,10 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             if (wasMeasuringOnDisconnect) {
                 val hadSamples = synchronized(hrSessionSamples) { hrSessionSamples.isNotEmpty() } ||
                     synchronized(spo2SessionSamples) { spo2SessionSamples.isNotEmpty() }
-                if (!hadSamples && pendingVitalsManual == null) {
-                    pendingVitalsManual = vitalsSessionManual
-                    resumeNote = "Ring disconnected — will measure automatically on reconnect"
-                } else if (hadSamples) {
-                    resumeNote = "Saved partial vitals before disconnect"
+                resumeNote = if (hadSamples) {
+                    "Saved partial vitals before disconnect"
+                } else {
+                    "Ring disconnected — measurement cancelled"
                 }
             }
             vitalsPhase = VitalsPhase.IDLE
@@ -2353,35 +2411,12 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         }
         if (connected) {
             ringAudioRejectedForConn = false
-            mainHandler.postDelayed({
-                if (ble.isConnected()) {
-                    // Keep physical tap HID (0x3B) always enabled (evgrab blocks Short Video swipes),
-                    // keep Camera Shake (0x46) off, and keep 0x001E onboard PPG enabled.
-                    lastHidToggleAtMs = System.currentTimeMillis()
-                    ble.enqueueCommand(Sr116Protocol.cmdSetShortVideoControl(true), silent = true)
-                    ble.enqueueCommand(Sr116Protocol.cmdSetCameraControl(false))
-                    ble.enqueueCommand(Sr116Protocol.cmdCloseHeartRate())
-                    syncRingOnboardAutoVitals()
-                }
-            }, 800L)
-            mainHandler.postDelayed({
-                syncAllHealthHistory()
-                // Run any queued manual/auto measurement (or overdue auto vitals) after offline history sync completes!
-                mainHandler.postDelayed({
-                    if (!ble.isConnected() || vitalsPhase != VitalsPhase.IDLE || pttSessionActive) return@postDelayed
-                    val queued = pendingVitalsManual
-                    if (queued != null) {
-                        pendingVitalsManual = null
-                        startVitalsMeasurement(manual = queued)
-                    } else {
-                        val intervalMin = currentState().settings.vitalsIntervalMin
-                        val lastAt = maxOf(store.getLastVitalsMeasureAtMs(), health.latestVitalTimestampMs())
-                        if (intervalMin > 0 && lastAt > 0L && System.currentTimeMillis() - lastAt >= intervalMin * 60_000L) {
-                            startVitalsMeasurement(manual = false)
-                        }
-                    }
-                }, 3_500L)
-            }, 1_200L)
+            mainHandler.removeCallbacks(postConnectInitRunnable)
+            mainHandler.removeCallbacks(postConnectSyncRunnable)
+            mainHandler.removeCallbacks(postConnectManualVitalsRunnable)
+            mainHandler.removeCallbacks(restoreOnboardAutoVitalsRunnable)
+            mainHandler.postDelayed(postConnectInitRunnable, 800L)
+            mainHandler.postDelayed(postConnectSyncRunnable, 1_200L)
         }
     }
 
@@ -3334,6 +3369,7 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
         private const val SPO2_RETRY_CAP_MS = 35_000L
         private const val HR_SETTLE_MS = 12_000L
         private const val HR_PHASE_CAP_MS = 45_000L
+        private const val PENDING_MANUAL_VITALS_TTL_MS = 30_000L
         private const val ACTION_NOTIFICATION_DISMISSED = "com.ringly.action.NOTIFICATION_DISMISSED"
 
         const val ACTION_CONFIGURE_RELAY = "com.ringly.action.CONFIGURE_RELAY"
@@ -3386,9 +3422,27 @@ class RingForegroundService : Service(), Sr116BleManager.Listener, PaseoRelayBri
             return !gattReallyConnected || screenInteractive
         }
 
-        /** Keeps SR116 0x001E onboard PPG always enabled (clamped 15..240m; 240m in manual-only mode). */
+        /** Configures SR116 0x001E onboard PPG strictly from user cadence (disabled in manual-only mode). */
+        fun resolveRingOnboardAutoConfig(vitalsIntervalMin: Int): Pair<Boolean, Int> =
+            if (vitalsIntervalMin <= 0) false to 30 else true to vitalsIntervalMin.coerceIn(15, 240)
+
         fun resolveRingOnboardAutoIntervalMin(vitalsIntervalMin: Int): Int =
-            if (vitalsIntervalMin <= 0) 240 else vitalsIntervalMin.coerceIn(15, 240)
+            if (vitalsIntervalMin <= 0) 0 else vitalsIntervalMin.coerceIn(15, 240)
+
+        /**
+         * Computes the next scheduled auto-vitals epoch ms without firing immediately on app open when
+         * a previous anchor is already stale/expired. Returns 0L when auto-measuring is disabled.
+         */
+        fun computeNextAutoVitalsAtMs(nowMs: Long, intervalMin: Int, anchorMs: Long): Long {
+            if (intervalMin <= 0) return 0L
+            val intervalMs = intervalMin * 60_000L
+            val rawNext = if (anchorMs > 0L) anchorMs + intervalMs else nowMs + intervalMs
+            return if (rawNext <= nowMs + 15_000L) nowMs + intervalMs else rawNext
+        }
+
+        /** Only a fresh explicit user-triggered manual request may auto-start once BLE finishes connecting. */
+        fun shouldStartPendingManualVitalsOnConnect(requestedAtMs: Long, nowMs: Long): Boolean =
+            requestedAtMs > 0L && nowMs >= requestedAtMs && (nowMs - requestedAtMs) <= PENDING_MANUAL_VITALS_TTL_MS
 
         fun formatNotificationHealthLine(
             hrBpm: Int?,
